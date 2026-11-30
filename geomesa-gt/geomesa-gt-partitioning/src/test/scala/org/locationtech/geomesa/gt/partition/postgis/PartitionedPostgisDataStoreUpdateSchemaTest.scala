@@ -1513,6 +1513,37 @@ class PartitionedPostgisDataStoreUpdateSchemaTest extends TestWithSharedPostgisC
       }
     }
 
+    "get the current view for a schema" in {
+      WithClose(datastore()) { ds =>
+        val sft = this.sft("update-schema-current-view")
+        val renamed = s"${sft.getTypeName}-renamed"
+        ds.getCurrentView(sft.getTypeName) must throwAn[java.io.IOException]
+        try {
+          ds.createSchema(sft)
+          // the initial view has the same name as the feature type
+          ds.getCurrentView(sft.getTypeName) mustEqual sft.getTypeName
+
+          // renaming the feature type doesn't change the view
+          ds.updateSchema(sft.getTypeName, SimpleFeatureTypes.renameSft(ds.getSchema(sft.getTypeName), renamed))
+          ds.getCurrentView(renamed) mustEqual sft.getTypeName
+          ds.getCurrentView(sft.getTypeName) must throwAn[java.io.IOException]
+
+          // modifying the attributes creates a new generation, backed by a new view
+          ds.updateSchema(renamed, SimpleFeatureTypes.createType(renamed, updatedSpec))
+          val view = ds.getCurrentView(renamed)
+          view must not(beEqualTo(sft.getTypeName))
+          view must not(beEqualTo(renamed))
+          view mustEqual typeInfo(ds, renamed).tables.view.name.raw
+          exists(ds, TableIdentifier(this.schema, view)) must beTrue
+
+          // a new data store instance returns the same view
+          WithClose(datastore())(_.getCurrentView(renamed) mustEqual view)
+        } finally {
+          typeNames(ds, sft.getTypeName).foreach(ds.removeSchema)
+        }
+      }
+    }
+
     "reject unsupported schema updates" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "update-schema-invalid") { sft =>

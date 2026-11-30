@@ -147,6 +147,22 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
   def getDataSource: DataSource = delegate.getDataSource
 
   /**
+   * Gets the name of the current view backing a feature type, which may be different from the feature type name
+   * if the feature type has been renamed or had attributes added or removed through `updateSchema`.
+   *
+   * @param typeName name of the feature type
+   * @return name of the view, without the database schema (use `getDatabaseSchema` for the schema)
+   */
+  @throws(classOf[IOException])
+  def getCurrentView(typeName: String): String = {
+    loadSchema(typeName) match {
+      case null => throw new IOException(s"Schema '$typeName' does not exist")
+      case s: Passthrough => s.sft.getTypeName
+      case s: Mapped => s.mapping.view
+    }
+  }
+
+  /**
    * Re-create the PLPG/SQL procedures associated with a feature type. This can be used
    * to 'upgrade in place' if the code is changed.
    *
