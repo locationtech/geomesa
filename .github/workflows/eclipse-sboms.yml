@@ -101,7 +101,7 @@ jobs:
           echo "Product version is: $VERSION"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
       - name: Upload sbom
-        uses: eclipse-csi/workflows/upload-sbom@d83da6f2897e985d9d2b9541174c7ee5ee6d88ad # there are no tags, this is main as of 09/23/26
+        uses: eclipse-csi/workflows/upload-sbom@d2d3dbbc0a1907f41892c1698b3c6353235c87cb # there are no tags, this is main as of 09/23/26
         with:
           sbom-file: ./target/bom.json
           product-name: ${{ matrix.product.name || matrix.product.selector }}
