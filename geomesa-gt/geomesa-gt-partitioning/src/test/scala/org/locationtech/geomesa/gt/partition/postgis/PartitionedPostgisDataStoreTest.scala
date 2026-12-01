@@ -10,6 +10,7 @@ package org.locationtech.geomesa.gt.partition.postgis
 
 import org.geotools.api.data._
 import org.geotools.data.collection.ListFeatureCollection
+import org.geotools.data.DefaultTransaction
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.util.factory.Hints
 import org.locationtech.geomesa.features.ScalaSimpleFeature
@@ -18,6 +19,8 @@ import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, ObjectType, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.WithClose
+
+import java.io.Flushable
 
 class PartitionedPostgisDataStoreTest extends TestWithSharedPostgisContainer {
 
@@ -180,6 +183,28 @@ class PartitionedPostgisDataStoreTest extends TestWithSharedPostgisContainer {
               ids must haveLength(features.length - 1 + generated.length)
               ids must not(contain("fid1"))
               ids must not(containAnyOf(written.map(_.getID)))
+            }
+          }
+        }
+      }
+    }
+
+    "flush append writers" in {
+      // the default geometry in the second spec isn't the first geometry, so features are re-typed by the store
+      val specs = Seq("" -> spec, "-mapped" -> s"loc:Point:srid=4326,$spec")
+      foreach(specs) { case (suffix, spec) =>
+        WithClose(datastore(params ++ Map("Batch insert size" -> "10"))) { ds =>
+          testSchema(ds, s"writer-flush$suffix", spec) { sft =>
+            WithClose(new DefaultTransaction()) { tx =>
+              WithClose(ds.getFeatureWriterAppend(sft.getTypeName, tx)) { writer =>
+                writer must beAnInstanceOf[Flushable]
+                FeatureUtils.write(writer, features(sft).head, useProvidedFid = true)
+                writer.asInstanceOf[Flushable].flush()
+                tx.commit()
+                WithClose(ds.getFeatureReader(new Query(sft.getTypeName), Transaction.AUTO_COMMIT)) { reader =>
+                  reader.hasNext must beTrue
+                }
+              }
             }
           }
         }

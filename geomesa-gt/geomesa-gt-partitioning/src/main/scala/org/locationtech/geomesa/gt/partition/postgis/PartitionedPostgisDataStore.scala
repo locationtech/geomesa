@@ -42,7 +42,7 @@ import org.locationtech.geomesa.utils.io.WithClose
 import org.locationtech.geomesa.utils.json.JsonPathPropertyNameResolver
 
 import java.awt.RenderingHints
-import java.io.IOException
+import java.io.{Flushable, IOException}
 import java.sql.{Connection, SQLException}
 import java.util.concurrent.CompletionException
 import java.util.concurrent.locks.ReentrantLock
@@ -789,6 +789,11 @@ object PartitionedPostgisDataStore extends LazyLogging {
     }
   }
 
+  private def flush(writer: FeatureWriter[SimpleFeatureType, SimpleFeature]): Unit = writer match {
+    case f: Flushable => f.flush()
+    case _ => // no-op
+  }
+
   /**
    * Converts an underlying schema into the user-facing type, by removing visibility, re-naming it, and
    * restoring the default geometry
@@ -1293,7 +1298,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
    * @param view name of the view
    */
   private class FidFeatureWriter(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], view: String)
-      extends FeatureWriter[SimpleFeatureType, SimpleFeature] {
+      extends FeatureWriter[SimpleFeatureType, SimpleFeature] with Flushable {
 
     private val prefix = s"$view."
     // wrappers for the features re-used by the jdbc writer, keyed by identity
@@ -1312,6 +1317,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
     }
     override def write(): Unit = delegate.write()
     override def remove(): Unit = delegate.remove()
+    override def flush(): Unit = PartitionedPostgisDataStore.flush(delegate)
     override def close(): Unit = delegate.close()
   }
 
@@ -1408,7 +1414,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
    * attributes (including visibility) back into it before persisting.
    */
   private class MappedFeatureWriter(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], mapping: Mapping)
-      extends FeatureWriter[SimpleFeatureType, SimpleFeature] {
+      extends FeatureWriter[SimpleFeatureType, SimpleFeature] with Flushable {
 
     private var delegateFeature: SimpleFeature = _
     private var userFeature: ModifiedAttributesFeature = _
@@ -1447,6 +1453,8 @@ object PartitionedPostgisDataStore extends LazyLogging {
     }
 
     override def remove(): Unit = delegate.remove()
+
+    override def flush(): Unit = PartitionedPostgisDataStore.flush(delegate)
 
     override def close(): Unit = delegate.close()
   }
