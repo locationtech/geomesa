@@ -29,3 +29,14 @@ and process list, the password argument may be omitted, which will trigger a pro
 
 The consistency level used for reads can be set with ``--consistency`` (e.g. ``LOCAL_QUORUM``), which corresponds to the
 data store parameter ``cassandra.query.consistency``. See :ref:`cassandra_parameters` for the accepted values.
+
+Statistics
+----------
+
+The ``stats-bounds``, ``stats-count``, ``stats-histogram`` and ``stats-top-k`` commands are described in
+:ref:`cli_analytic`. The Cassandra data store does not cache statistics yet, so these commands need the ``--no-cache``
+argument, which calculates the statistics by running a query against the data. Without it, they report that no
+statistics are available.
+
+For ``stats-top-k``, ``-k`` sets the number of top values to show, so the key space must be specified with the long
+form ``--key-space``.

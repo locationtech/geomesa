@@ -13,7 +13,7 @@ import org.locationtech.geomesa.tools.{CatalogParam, DataStoreCommand}
 
 trait CassandraDataStoreCommand extends DataStoreCommand[CassandraDataStore] {
 
-  override def params: CassandraConnectionParams with CatalogParam
+  override def params: BaseCassandraConnectionParams with CatalogParam
 
   override def connection: Map[String, String] = Map(
     CassandraDataStoreFactory.Params.CatalogParam.getName          -> params.catalog,
