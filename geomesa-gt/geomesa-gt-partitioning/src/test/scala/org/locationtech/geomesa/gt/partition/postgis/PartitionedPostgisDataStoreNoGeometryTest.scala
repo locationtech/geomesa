@@ -67,6 +67,43 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
       }
     }
 
+  /**
+   * Runs a test with the scheduled jobs for a feature type disabled, so that they can't run the maintenance
+   * procedures while the test is running them. The jobs are made inactive as they're inserted, which covers the
+   * jobs created with the schema and any jobs that the procedures schedule later on. Disabling the jobs after
+   * they've been created would leave a window where they could run.
+   *
+   * @param ds data store
+   * @param typeName feature type name, which must not have been created yet
+   * @param fn test
+   */
+  private def withoutScheduledJobs[T](ds: PartitionedPostgisDataStore, typeName: String)(fn: => T): T = {
+    val id = typeName.replaceAll("[^a-zA-Z0-9]", "_")
+    def execute(statements: String*): Unit =
+      WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+        WithClose(cx.createStatement())(st => statements.foreach(st.execute))
+      }
+    execute(
+      s"""CREATE OR REPLACE FUNCTION "${this.schema}"."${id}_disable_jobs"() RETURNS trigger LANGUAGE plpgsql AS
+         |  $$BODY$$
+         |    BEGIN
+         |      IF NEW.jobname LIKE '$typeName-%' THEN
+         |        NEW.active := false;
+         |      END IF;
+         |      RETURN NEW;
+         |    END;
+         |  $$BODY$$;""".stripMargin,
+      s"""CREATE TRIGGER "${id}_disable_jobs" BEFORE INSERT OR UPDATE ON cron.job
+         |  FOR EACH ROW EXECUTE FUNCTION "${this.schema}"."${id}_disable_jobs"();""".stripMargin
+    )
+    try { fn } finally {
+      execute(
+        s"""DROP TRIGGER IF EXISTS "${id}_disable_jobs" ON cron.job;""",
+        s"""DROP FUNCTION IF EXISTS "${this.schema}"."${id}_disable_jobs"();"""
+      )
+    }
+  }
+
   // the names of the main partition tables, in order
   private def partitions(cx: Connection, info: TypeInfo): Seq[String] =
     strings(cx,
@@ -193,9 +230,11 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
 
     "merge write ahead partitions and compact spill partitions without a geometry" in {
       WithClose(datastore()) { ds =>
+        withoutScheduledJobs(ds, "no-geom-merge") {
         testSchema(ds, "no-geom-merge", noGeomSpec) { sft =>
           val typeName = sft.getTypeName
           val info = TypeInfo(this.schema, sft)
+          info.typeIdentifier mustEqual typeName // the scheduled jobs are named after the type identifier
           // fixed dates, so that we control which tables the rows end up in. the procedures take the current time
           // as an argument - rows that are more than a partition older go to the main partitions, and anything
           // more recent goes to the (10 minute) write ahead partitions
@@ -233,9 +272,12 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
             def sortQueue(): Seq[String] =
               strings(cx, s"SELECT partition_name FROM ${info.tables.sortQueue.name.qualified} ORDER BY 1")
             def ids(): Seq[String] = query(ds, typeName).map(_.getID)
-            // stop the scheduled jobs from running the procedures while we're calling them
-            def pauseJobs(): Unit =
-              call(s"UPDATE cron.job SET active = false WHERE jobname LIKE '${info.typeIdentifier}-%'")
+            // the scheduled jobs would run the procedures with the current time, which would move our rows - they're
+            // created inactive (see withoutScheduledJobs), including the ones that the procedures schedule
+            def jobs(): Seq[String] =
+              strings(cx, s"SELECT jobname FROM cron.job WHERE jobname LIKE '${info.typeIdentifier}-%' ORDER BY 1")
+            def activeJobs(): Seq[String] =
+              strings(cx, s"SELECT jobname FROM cron.job WHERE jobname LIKE '${info.typeIdentifier}-%' AND active ORDER BY 1")
             // write ahead partitions that have been merged are detached and dropped by a scheduled job, and nothing
             // else is merged into their main partition until they're gone - do that directly so we don't have to wait
             def cleanMigrations(): Unit = {
@@ -247,10 +289,10 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
                 call(s"ALTER TABLE ${info.tables.writeAheadPartitions.name.qualified} DETACH PARTITION $source")
               }
               call(s"CALL ${info.schema.quoted}.${CleanWriteAheadMigrations.name(info).quoted}()")
-              pauseJobs()
             }
 
-            pauseJobs()
+            jobs() must not(beEmpty)
+            activeJobs() must beEmpty
 
             // 1. the rows are too recent for a main partition, so they go to write ahead partitions
             write(ds, typeName, first)
@@ -270,8 +312,9 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
             count(cx, info.tables.view) mustEqual 5
             ids() mustEqual Seq("a", "b", "c", "d", "e")
             sortQueue() must beEmpty
-
-            pauseJobs() // merging schedules a job to detach the write ahead partitions
+            // merging schedules a job to detach the write ahead partitions
+            jobs() must contain(CleanWriteAheadMigrations.detachJobName(info).raw)
+            activeJobs() must beEmpty
 
             // 3. rows that show up after their main partition was created go to a new spill partition, so that the
             // main partition stays sorted (CREATE TABLE AS SELECT ... ORDER BY)
@@ -304,7 +347,7 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
             count(cx, info.tables.writeAheadPartitions) mustEqual 2
             stored(spillPartition) mustEqual Seq("g", "h", "f", "j", "i")
             merge("2020-01-01 02:30:00")
-            pauseJobs()
+            activeJobs() must beEmpty
             children(info.tables.spillPartitions) mustEqual Seq(spillPartition)
             stored(spillPartition) mustEqual Seq("g", "h", "f", "j", "i", "l", "k")
             stored(mainPartition) mustEqual Seq("b", "d", "e", "c", "a")
@@ -334,6 +377,7 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
             writer.remove()
           }
           query(ds, typeName).map(_.getID) mustEqual expected.map(_.getID).filter(_ != "g")
+        }
         }
       }
     }

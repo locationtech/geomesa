@@ -419,6 +419,13 @@ package object dialect {
     val sort: String = geom.fold(dtg.quoted)(g => s"_st_sortablehash(${g.quoted})")
 
     /**
+     * The sql expressions that identify a row when rows are being sorted, for use in a `DISTINCT ON` clause - the
+     * sort expression (which has to come first, to match the `ORDER BY`), followed by the primary key. Without a
+     * geometry the sort expression is the date, which is already part of the primary key, so it's only listed once.
+     */
+    val distinct: String = (Seq(sort, fid.quoted, dtg.quoted)).distinct.mkString(", ")
+
+    /**
      * Returns the columns for a particular table
      *
      * @param table table id
