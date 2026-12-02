@@ -47,12 +47,13 @@ class SimpleFeatureIcebergSchema private (val sft: SimpleFeatureType, val schema
   import scala.collection.JavaConverters._
 
   /**
-   * The name of the default geometry attribute, if it is required in every feature - i.e. if the geometry column,
-   * and the bounding box and z-value columns derived from it, are all required in the iceberg schema. This is the
-   * case for any table created since the default geometry became required, but not for tables created before that.
+   * The names of any geometry attributes that are required in every feature - i.e. the geometry column, and the
+   * bounding box and z-value columns derived from it, are all required in the iceberg schema
    */
-  lazy val requiredGeometry: Option[String] =
-    Option(sft.getGeometryDescriptor).map(_.getLocalName).filter(SimpleFeatureIcebergSchema.isRequired(sft, schema, _))
+  lazy val requiredGeometries: Seq[String] =
+    sft.getAttributeDescriptors.asScala.toSeq.collect {
+      case d: GeometryDescriptor if SimpleFeatureIcebergSchema.isRequired(d, schema) => d.getLocalName
+    }
 
   /**
    * Gets the schema needed for reading a file
@@ -265,7 +266,8 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
   def apply(table: Table, namespace: Option[String] = None): SimpleFeatureIcebergSchema = {
     val sft = {
       val typeName = table.properties().get("geomesa.sft.name")
-      val attributes = table.schema().columns().asScala.flatMap(deriveDescriptor(_, table.properties()))
+      val attributes =
+        table.schema().columns().asScala.flatMap(deriveDescriptor(_, table.properties())).map(requireGeometry(_, table.schema()))
       val b = new SimpleFeatureTypeBuilder()
       b.setNamespaceURI(namespace.orNull) // important to set this null if not defined so it doesn't default to gml namespace
       b.setName(typeName)
@@ -273,7 +275,7 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
       attributes.find(d => d.getUserData.get(AttributeOptions.OptDefault) == "true" && d.isInstanceOf[GeometryDescriptor]).foreach { d =>
         b.setDefaultGeometry(d.getLocalName)
       }
-      val sft = requireDefaultGeometry(b.buildFeatureType(), table.schema())
+      val sft = b.buildFeatureType()
       table.properties().asScala.foreach { case (k, v) =>
         if (k.startsWith(IcebergCatalog.UserDataPrefix)) {
           sft.getUserData.put(k.substring(IcebergCatalog.UserDataPrefix.length), v)
@@ -312,50 +314,55 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
   /**
    * Checks if a geometry attribute is required, i.e. if all of its columns are required in the iceberg schema
    *
-   * @param sft simple feature type
+   * @param d geometry attribute
    * @param schema iceberg schema, which may be a projection
-   * @param attribute geometry attribute name
    * @return
    */
-  private def isRequired(sft: SimpleFeatureType, schema: Schema, attribute: String): Boolean =
-    geometryColumns(sft.getDescriptor(attribute)).map(schema.findField).forall(f => f != null && f.isRequired)
+  private def isRequired(d: GeometryDescriptor, schema: Schema): Boolean =
+    geometryColumns(d).map(schema.findField).forall(f => f != null && f.isRequired)
 
   /**
-   * The attributes loaded from a table are always nillable, as the column specs don't track it. If the default
-   * geometry is required in the table, then update it to be not nillable, so that the constraint is visible.
+   * The attributes loaded from a table are always nillable, as the column specs don't track it, and they may or
+   * may not be flagged as required. If a geometry is required in the table, then update it to be not nillable
+   * and flagged as required, so that the constraint is visible - otherwise, make sure that it isn't flagged.
    *
-   * @param sft simple feature type loaded from a table
+   * @param d attribute loaded from a table
    * @param schema table schema
    * @return
    */
-  private def requireDefaultGeometry(sft: SimpleFeatureType, schema: Schema): SimpleFeatureType = {
-    Option(sft.getGeometryDescriptor).filter(d => isRequired(sft, schema, d.getLocalName)).fold(sft) { d =>
-      val attribute = new AttributeTypeBuilder()
-      attribute.init(d)
-      attribute.setNillable(false)
-      attribute.setMinOccurs(1)
-      val required = attribute.buildDescriptor(d.getName, d.getType)
-      required.getUserData.putAll(d.getUserData)
-      val builder = new SimpleFeatureTypeBuilder()
-      builder.init(sft)
-      builder.set(sft.indexOf(d.getLocalName), required)
-      builder.buildFeatureType()
+  private def requireGeometry(d: AttributeDescriptor, schema: Schema): AttributeDescriptor = {
+    d match {
+      case g: GeometryDescriptor if isRequired(g, schema) =>
+        val attribute = new AttributeTypeBuilder()
+        attribute.init(g)
+        attribute.setNillable(false)
+        attribute.setMinOccurs(1)
+        val required = attribute.buildDescriptor(g.getName, g.getType)
+        required.getUserData.putAll(g.getUserData)
+        required.getUserData.put(AttributeOptions.OptRequired, "true")
+        required
+
+      case g: GeometryDescriptor =>
+        g.getUserData.remove(AttributeOptions.OptRequired)
+        g
+
+      case _ => d
     }
   }
 
   /**
    * Get a schema based on a simple feature type. Encoding can be configured through `encoding` in a geometry-attribute's user data.
    *
-   * The default geometry is required in every feature, regardless of whether the attribute is nillable, so the
-   * geometry column and the bounding box and z-value columns derived from it are created as required fields. Any
-   * other geometries are optional, along with their derived columns.
+   * By default a geometry may be null. If a geometry attribute is required (i.e. it is flagged with the `required`
+   * attribute option, or it is not nillable), then the geometry column and the bounding box and z-value columns
+   * derived from it are created as required fields - they're always populated together, so they're required together.
    *
    * Note: this should only be called for creating a new schema, for an existing table the field ids will not be correct
    *
    * @param sft simple feature type
    * @return
    */
-  def create(sft: SimpleFeatureType): Schema = create(sft, requireDefaultGeometry = true)
+  def create(sft: SimpleFeatureType): Schema = create(sft, allowRequired = true)
 
   /**
    * Get a schema based on a simple feature type. Encoding can be configured through `encoding` in a geometry-attribute's user data.
@@ -363,13 +370,11 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
    * Note: this should only be called for creating a new schema, for an existing table the field ids will not be correct
    *
    * @param sft simple feature type
-   * @param requireDefaultGeometry create the default geometry (and its derived columns) as required fields - this
-   *                               should only be disabled for schemas that aren't used to create a new table for
-   *                               writing, as the default geometry is otherwise required in every feature
+   * @param allowRequired create any required geometries (and their derived columns) as required fields - if
+   *                      disabled, then all geometries are optional, regardless of the attributes
    * @return
    */
-  def create(sft: SimpleFeatureType, requireDefaultGeometry: Boolean): Schema = {
-    val defaultGeometry = if (requireDefaultGeometry) { Option(sft.getGeometryDescriptor).map(_.getLocalName) } else { None }
+  def create(sft: SimpleFeatureType, allowRequired: Boolean): Schema = {
     val builder = Seq.newBuilder[NestedField]
     // note: we have to use unique field ids, but iceberg will throw them out and regenerate them when creating a table
     val fieldIds = new AtomicInteger(1)
@@ -385,7 +390,7 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
         require(d.getEncoding.map(GeometryEncoding.apply).forall(_ == GeometryEncoding.GeoParquetWkb),
           "Only WKB encoding is supported for Geometry types")
         // not yet supported in spark or trino: GeometryType.crs84()
-        val required = defaultGeometry.contains(d.getLocalName)
+        val required = allowRequired && d.isRequired()
         builder += buildField(name.column, fieldIds.getAndIncrement(), BinaryType.get(), required)
         builder += BoundingBoxField.icebergSchema(name.column, fieldIds, required)
         builder += ZValueField.icebergSchema(name.column, objectType(1), fieldIds, required)

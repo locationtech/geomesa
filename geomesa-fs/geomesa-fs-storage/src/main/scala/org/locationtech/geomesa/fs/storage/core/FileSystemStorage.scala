@@ -78,8 +78,8 @@ case class FileSystemStorage(
   import scala.collection.JavaConverters._
 
   val sft: SimpleFeatureType = SimpleFeatureTypes.immutable(schema.sft)
-  // index and name of the default geometry, if it's required in every feature
-  private val requiredGeometry: Option[(Int, String)] = schema.requiredGeometry.map(g => sft.indexOf(g) -> g)
+  // index and name of any geometries that are required in every feature
+  private val requiredGeometries: Array[(Int, String)] = schema.requiredGeometries.map(g => sft.indexOf(g) -> g).toArray
   private[core] val partitionSpecId: Int = table.spec().specId()
   val sizer: FileSize = new FileSize(table)
   val metadata: DataFiles = new FsDataFiles()
@@ -359,17 +359,19 @@ case class FileSystemStorage(
   }
 
   /**
-   * Verifies that a feature has a default geometry, if it's required by the table. This should be checked before a
-   * feature is written, so that an invalid feature is rejected with a meaningful error, and without failing the
+   * Verifies that a feature has any geometries that are required by the table. This is checked before a feature
+   * is written, so that an invalid feature is rejected with a meaningful error, and without failing the
    * transaction that it's being written in.
    *
    * @param feature feature being written
    */
-  private[core] def requireGeometry(feature: SimpleFeature): Unit = {
-    requiredGeometry.foreach { case (i, name) =>
-      if (feature.getAttribute(i) == null) {
-        throw SimpleFeatureSchema.missingGeometry(feature, name)
+  private def requireGeometries(feature: SimpleFeature): Unit = {
+    var i = 0
+    while (i < requiredGeometries.length) {
+      if (feature.getAttribute(requiredGeometries(i)._1) == null) {
+        throw SimpleFeatureSchema.missingGeometry(feature, requiredGeometries(i)._2)
       }
+      i += 1
     }
   }
 
@@ -581,7 +583,7 @@ case class FileSystemStorage(
         // check up front, so that an invalid feature is rejected without failing the transaction
         requireVisibilities(feature)
       }
-      requireGeometry(feature)
+      requireGeometries(feature)
       try { delegate.write(feature) } catch {
         // the file may be missing features or have a partial write, so the transaction can't be committed
         case NonFatal(e) => transaction.failed(e); throw e

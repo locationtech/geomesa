@@ -27,9 +27,9 @@ For example, a table with a ``location`` column (point geometries) and a ``path`
     ─┬─ __path_xz2__         VARCHAR (hex-encoded z-value)
      └─ __path_bbox__        ROW[xmin, ymin, xmax, ymax]
 
-A geometry and its companion columns are always populated together. For tables created through the FileSystem data
-store, the default geometry and its companion columns are declared as required (``NOT NULL``) in the Iceberg schema,
-while any other geometries and their companion columns are optional - see :ref:`fsds_default_geometry`.
+A geometry and its companion columns are always populated together. By default they are optional, but for tables created
+through the FileSystem data store, a geometry can be flagged as required, in which case the geometry and its companion
+columns are all declared as required (``NOT NULL``) in the Iceberg schema - see :ref:`fsds_required_geometry`.
 
 Spatial Partitioning
 --------------------

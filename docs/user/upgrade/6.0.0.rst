@@ -102,29 +102,18 @@ from the connection pool at the same time, so the ``max connections`` data store
 any data store that is used for those operations - otherwise they will fail. Data stores that only read or write
 features are not affected.
 
-Default Geometry Required in the Partitioned PostGIS and FileSystem Data Stores
--------------------------------------------------------------------------------
+Partitioned PostGIS Not-Null Attributes
+---------------------------------------
 
-In the partitioned PostGIS and FileSystem data stores, a feature type's default geometry is now required in every
-feature, regardless of whether the attribute is nillable. A feature type either has a default geometry that is
-populated in every feature, or it has no geometry at all - data that has no location should use a feature type without
-a geometry. When a schema is created:
-
-* In the partitioned PostGIS data store, the column for the default geometry is created as ``NOT NULL``. See
-  :ref:`postgis_default_geometry` for details.
-* In the FileSystem data store, the column for the default geometry is declared as required in the Iceberg table
-  schema and in the Parquet files written for it, along with the bounding box and Z-index columns that are derived
-  from the geometry. See :ref:`fsds_default_geometry` for details.
-
-In both data stores, the feature type returned by ``getSchema`` reports the default geometry as required, and writing
-a feature without a default geometry will fail. Other geometry attributes are not affected. Existing tables are not
-altered, so schemas created by earlier versions keep accepting features without a default geometry, and are reported
-accordingly.
-
-In earlier versions of the partitioned PostGIS data store, a geometry that was explicitly declared as not nillable
-was created without its geometry type and SRID, and any attribute that was explicitly declared as not nillable would
-prevent data from being moved out of the write ahead tables. For existing schemas with such attributes,
+In earlier versions of the partitioned PostGIS data store, an attribute that was explicitly declared as not nillable
+would prevent data from being moved out of the write ahead tables, as partitions were created without the ``NOT NULL``
+constraints of their parent tables. In addition, a geometry that was declared as not nillable was created without
+its geometry type and SRID. Both issues have been fixed. For existing schemas with such attributes,
 :ref:`postgis_partition_upgrade` will fix the partition maintenance procedures.
+
+A geometry attribute can now also be made required through the ``required`` attribute option, in both the partitioned
+PostGIS and FileSystem data stores - see :ref:`postgis_required_geometry` and :ref:`fsds_required_geometry`. Geometries
+that are not flagged are not affected.
 
 ``AuthorizationsProvider`` API Update
 -------------------------------------

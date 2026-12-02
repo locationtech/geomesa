@@ -131,7 +131,7 @@ object SimpleFeatureParquetSchema extends LazyLogging {
         SftNameKey -> name,
         SftSpecKey -> spec,
       ) ++ Option(conf.get(PartitionKey)).map(PartitionKey -> _)
-      val parquet = schema(sft, Option(conf.get(RequiredGeometryKey)))
+      val parquet = schema(sft, Option(conf.get(RequiredGeometryKey)).toSeq.flatMap(_.split(",")).toSet)
       val messageType = {
         val base = parquet.toMessageType(sft.getTypeName)
         // if an iceberg name mapping is provided, stamp the table's field ids onto the schema by name,
@@ -163,11 +163,11 @@ object SimpleFeatureParquetSchema extends LazyLogging {
    * consistent, but the schema may be reduced (e.g. on read) based on the filter sft
    *
    * @param sft simple feature type
-   * @param requiredGeometry column name of the default geometry, if it is required - the geometry and the fields
-   *                         derived from it are always populated together, so they are required together
+   * @param requiredGeometries column names of any geometries that are required - a geometry and the fields
+   *                           derived from it are always populated together, so they are required together
    * @return
    */
-  private def schema(sft: SimpleFeatureType, requiredGeometry: Option[String]): ParquetFields = {
+  private def schema(sft: SimpleFeatureType, requiredGeometries: Set[String]): ParquetFields = {
     val builder = Seq.newBuilder[Type]
     builder +=
       Types.required(PrimitiveTypeName.BINARY)
@@ -183,7 +183,7 @@ object SimpleFeatureParquetSchema extends LazyLogging {
       val objectType = ObjectType.selectType(d)
       if (objectType.head == ObjectType.GEOMETRY) {
         val encoding = d.getEncoding.fold[GeometryEncoding](GeometryEncoding.GeoParquetWkb)(GeometryEncoding.apply)
-        val required = requiredGeometry.contains(name.column)
+        val required = requiredGeometries.contains(name.column)
         val repetition = if (required) { Repetition.REQUIRED } else { Repetition.OPTIONAL }
         builder += encoding.schema(objectType(1), repetition).named(name.column)
         builder += BoundingBoxField.parquetSchema(name.column, required)

@@ -56,7 +56,11 @@ case class XZ2Scheme(attribute: String, index: Int, bits: Int) extends SpatialSc
   override val column: String = ZValueField.xz2FieldName(ColumnName.encode(attribute))
 
   override def getPartition(feature: SimpleFeature): PartitionKey = {
-    val envelope = feature.getAttribute(index).asInstanceOf[Geometry].getEnvelopeInternal
+    val geom = feature.getAttribute(index).asInstanceOf[Geometry]
+    if (geom == null) {
+      throw SpatialScheme.missingGeometry(feature, attribute)
+    }
+    val envelope = geom.getEnvelopeInternal
     PartitionKey(name, xz2.hexEncode(envelope.getMinX, envelope.getMinY, envelope.getMaxX, envelope.getMaxY).take(digits))
   }
 

@@ -119,29 +119,50 @@ The top-level element in the Avro schema must be a record, array or map type.
 
     Any values that do not match the structural type schema will not be persisted.
 
-.. _fsds_default_geometry:
+.. _fsds_required_geometry:
 
-Configuring the Default Geometry
---------------------------------
+Requiring a Geometry
+--------------------
 
-A feature type does not have to have a geometry, but if it does, then its default geometry is required in every
-feature. When a schema is created, the column for the default geometry is declared as required in the Iceberg table
-schema, along with the bounding box and Z-index columns that are derived from it (see :ref:`trino_companion_columns`),
-regardless of whether the attribute is nillable. The Parquet files written for the table declare the same columns as
-required. As a result:
+By default, a geometry attribute may be ``null``, unless it is used in a spatial partition scheme - a feature can't be
+assigned to a spatial partition without the geometry being partitioned on, and writing it will fail.
 
-* the feature type returned by the data store reports the default geometry as required (i.e. not nillable)
-* writing a feature without a default geometry will fail, with an error identifying the feature and the attribute
-* other query engines can rely on the default geometry, its bounding box and its Z-index being populated in every row
+A geometry can be made required in every feature by setting the attribute option ``required`` to ``true`` when the
+schema is created:
 
-Any other geometry attributes may be ``null``, in which case their bounding box and Z-index are ``null`` as well.
-For data that has no location, use a feature type without a geometry.
+.. tabs::
 
-The requirement applies to schemas created with GeoMesa 6.0.0 or later. Existing tables are never altered, as Iceberg
-does not allow an optional column to be made required, so a table that was created with an optional default geometry
-keeps accepting features without one, and its feature type is reported accordingly. Updating a schema does not change
-whether its default geometry is required. A geometry that is added to an existing schema is always optional, as
-the existing features don't have a value for it.
+    .. code-tab:: java
+
+        // as a spec string
+        SimpleFeatureTypes.createType("example", "name:String,dtg:Date,*geom:Point:srid=4326:required=true");
+        // or as user data on an existing attribute
+        sft.getDescriptor("geom").getUserData().put("required", "true");
+
+    .. code-tab:: javascript TypeSafe Config
+
+        geomesa.sfts.example = {
+          attributes = [
+            { name = "name", type = "String" }
+            { name = "dtg",  type = "Date" }
+            { name = "geom", type = "Point", srid = "4326", default = "true", required = "true" }
+          ]
+        }
+
+An attribute that is declared as not nillable (which can only be done programmatically) is treated the same way. For
+a required geometry:
+
+* the geometry column is declared as required in the Iceberg table schema, along with the bounding box and Z-index
+  columns that are derived from it (see :ref:`trino_companion_columns`) - they are always populated together, so they
+  are required together. The Parquet files written for the table declare the same columns as required.
+* the feature type returned by the data store reports the attribute as not nillable, with the ``required`` option set
+* writing a feature without the geometry will fail, with an error identifying the feature and the attribute
+* other query engines can rely on the geometry, its bounding box and its Z-index being populated in every row
+
+The option can be set on any geometry attribute, not just the default geometry. It is fixed when the schema is
+created: Iceberg does not allow an optional column to be made required, so a geometry can't be made required
+afterwards, and a required geometry can't be added to an existing schema. A geometry that was created as required
+stays required when the schema is updated.
 
 Configuring Geometry Encoding
 -----------------------------

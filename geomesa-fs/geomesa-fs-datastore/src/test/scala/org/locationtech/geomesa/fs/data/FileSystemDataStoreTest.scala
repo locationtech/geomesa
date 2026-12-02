@@ -9,6 +9,7 @@
 package org.locationtech.geomesa.fs.data
 
 import com.google.gson.JsonParser
+import com.typesafe.config.ConfigFactory
 import com.typesafe.scalalogging.LazyLogging
 import org.geotools.api.data.{DataStoreFinder, Query, SimpleFeatureStore, Transaction}
 import org.geotools.api.feature.`type`.AttributeDescriptor
@@ -165,9 +166,57 @@ class FileSystemDataStoreTest extends SpecificationWithJUnit with FsContainerTes
       }
     }
 
-    "require the default geometry in every feature" in {
+    "not require a geometry by default" in {
+      val params = newParams()
+      WithClose(DataStoreFinder.getDataStore(params.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        ds.createSchema(sft)
+        def verify(sft: SimpleFeatureType): MatchResult[Any] =
+          foreach(sft.getAttributeDescriptors.asScala)(d => (d.getMinOccurs <= 0 || d.isNillable) must beTrue)
+        verify(ds.getSchema(sft.getTypeName))
+        verify(ds.getFeatureSource(sft.getTypeName).getSchema)
+        // half of the features don't have a geometry
+        val missing = features.map { f =>
+          val copy = ScalaSimpleFeature.copy(f)
+          if (f.getID.toInt % 2 == 0) {
+            copy.setAttribute("geom", null)
+          }
+          copy
+        }
+        WithClose(ds.getFeatureWriterAppend(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+          missing.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+        }
+        WithClose(DataStoreFinder.getDataStore(params.asJava)) { ds2 =>
+          verify(ds2.getSchema(sft.getTypeName))
+          val fs = ds2.getFeatureSource(sft.getTypeName)
+          def results(filter: String): List[SimpleFeature] = {
+            val query = new Query(sft.getTypeName, ECQL.toFilter(filter))
+            CloseableIterator(fs.getFeatures(query).features()).map(ScalaSimpleFeature.copy).toList.sortBy(_.getID)
+          }
+          results("INCLUDE") mustEqual missing
+          results("bbox(geom, 5, 5, 15, 15)") mustEqual missing.filter(_.getDefaultGeometry != null)
+          results("geom IS NULL") mustEqual missing.filter(_.getDefaultGeometry == null)
+          fs.getCount(Query.ALL) mustEqual 10
+        }
+      }
+    }
+
+    "require a geometry that is flagged as required in every feature" in {
       def nullable(d: AttributeDescriptor): Boolean = d.getMinOccurs <= 0 || d.isNillable
-      // note: attributes created from a spec string are nillable
+      // the same feature type, with the geometry flagged as required, as a spec string and as a type config
+      val fromSpec = SimpleFeatureTypes.createType("parquet", "name:String,age:Int,dtg:Date,*geom:Point:srid=4326:required=true")
+      val fromConfig = SimpleFeatureTypes.createType(ConfigFactory.parseString(
+        """{
+          |  type-name = "parquet"
+          |  attributes = [
+          |    { name = "name", type = "String" }
+          |    { name = "age",  type = "Int" }
+          |    { name = "dtg",  type = "Date" }
+          |    { name = "geom", type = "Point", srid = "4326", default = "true", required = "true" }
+          |  ]
+          |}""".stripMargin), path = None)
+      foreach(Seq(fromSpec, fromConfig)) { sft =>
+      sft.setScheme("daily")
+      // note: attributes created from a spec string or type config are always nillable
       nullable(sft.getGeometryDescriptor) must beTrue
       val params = newParams()
       WithClose(DataStoreFinder.getDataStore(params.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
@@ -220,6 +269,7 @@ class FileSystemDataStoreTest extends SpecificationWithJUnit with FsContainerTes
         ds.update(sft.getTypeName).columns().add(SimpleFeatureTypes.createDescriptor("height:Float")).apply()
         verify(ds.getSchema(sft.getTypeName))
         ds.getSchema(sft.getTypeName).getDescriptor("height") must not(beNull)
+      }
       }
     }
 

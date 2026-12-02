@@ -102,7 +102,7 @@ class ConverterCatalog(val conf: Map[String, String]) extends StorageCatalog wit
         val tableProps = IcebergCatalog.sftTableProperties(sft) ++ Map(TableProperties.FORMAT_VERSION -> "3")
         val tableId = TableIdentifier.of(ns, "converter")
         // note: the table isn't written to, and converted features may not have a geometry
-        val tableSchema = SimpleFeatureIcebergSchema.create(sft, requireDefaultGeometry = false)
+        val tableSchema = SimpleFeatureIcebergSchema.create(sft, allowRequired = false)
         catalog.createTable(tableId, tableSchema, PartitionSpec.unpartitioned(), null, tableProps.asJava)
       }
       val schema = SimpleFeatureIcebergSchema(table, conf.get(StorageCatalog.NamespaceConfigKey))

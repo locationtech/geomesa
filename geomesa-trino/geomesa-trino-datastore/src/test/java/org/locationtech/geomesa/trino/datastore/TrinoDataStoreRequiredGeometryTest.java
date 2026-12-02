@@ -8,11 +8,6 @@
 
 package org.locationtech.geomesa.trino.datastore;
 
-import org.apache.iceberg.CatalogUtil;
-import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.catalog.Namespace;
-import org.apache.iceberg.catalog.TableIdentifier;
 import org.geotools.api.data.DataStore;
 import org.geotools.api.data.DataStoreFinder;
 import org.geotools.api.data.Query;
@@ -30,10 +25,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
 import org.locationtech.geomesa.curve.Z2SFC$;
 import org.locationtech.geomesa.features.ScalaSimpleFeature;
-import org.locationtech.geomesa.fs.data.FileSystemDataStore;
-import org.locationtech.geomesa.fs.storage.core.iceberg.IcebergCatalog;
-import org.locationtech.geomesa.fs.storage.core.iceberg.SimpleFeatureIcebergSchema;
-import org.locationtech.geomesa.fs.storage.core.schemes.PartitionSchemeFactory$;
 import org.locationtech.geomesa.trino.datastore.testcontainers.GeoMesaTrinoContainer;
 import org.locationtech.geomesa.trino.datastore.testcontainers.IcebergRestContainer;
 import org.locationtech.geomesa.trino.datastore.testcontainers.SeaweedFsContainer;
@@ -44,7 +35,6 @@ import org.testcontainers.containers.Network;
 import org.testcontainers.trino.TrinoContainer;
 import org.testcontainers.utility.MountableFile;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -56,9 +46,9 @@ import java.util.Map;
 import java.util.stream.IntStream;
 
 /**
- * Tables whose default geometry (and the columns derived from it) are required, written through the file system
- * data store and read (and re-written) through Trino, alongside a table created the way it was before the
- * default geometry was required, i.e. with an optional geometry.
+ * A table with a geometry that is flagged as required (along with the columns derived from it), written through the
+ * file system data store and read (and re-written) through Trino, alongside a table with the default behavior, i.e.
+ * with an optional geometry, that has features without a geometry.
  */
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 public class TrinoDataStoreRequiredGeometryTest {
@@ -89,14 +79,15 @@ public class TrinoDataStoreRequiredGeometryTest {
                     .withNetwork(network)
                     .withNetworkAliases("rest-catalog");
 
-    private static final String spec = "name:String,dtg:Date,*geom:Point:srid=4326,track:LineString:srid=4326";
-
-    // the default geometry is required, the second geometry is optional
+    // the default geometry is flagged as required, the second geometry is optional
     private static final SimpleFeatureType sft =
-            SimpleFeatureTypes.createType("required-geom", spec + ";geomesa.fs.scheme='daily,z2:bits=4'");
+            SimpleFeatureTypes.createType("required-geom",
+                    "name:String,dtg:Date,*geom:Point:srid=4326:required=true,track:LineString:srid=4326;geomesa.fs.scheme='daily,z2:bits=4'");
 
-    // a table created with an optional default geometry
-    private static final SimpleFeatureType optionalSft = SimpleFeatureTypes.createType("optional-geom", spec);
+    // the default, without any required geometries, and without a spatial partition
+    private static final SimpleFeatureType optionalSft =
+            SimpleFeatureTypes.createType("optional-geom",
+                    "name:String,dtg:Date,*geom:Point:srid=4326,track:LineString:srid=4326;geomesa.fs.scheme='daily'");
 
     private static final List<SimpleFeature> features = features(sft, false);
     // note: every third feature doesn't have a default geometry
@@ -136,53 +127,21 @@ public class TrinoDataStoreRequiredGeometryTest {
                         "fs.s3.secret-access-key=admin",
                         "fs.s3.force-path-style=true");
 
-        var fsds = (FileSystemDataStore) DataStoreFinder.getDataStore(Map.of("fs.config.properties", fsProps));
+        var fsds = DataStoreFinder.getDataStore(Map.of("fs.config.properties", fsProps));
         try {
             fsds.createSchema(sft);
             try (var writer = fsds.getFeatureWriterAppend(sft.getTypeName(), Transaction.AUTO_COMMIT)) {
                 features.forEach(f -> FeatureUtils.write(writer, f, true));
             }
-            createOptionalTable(fsds);
-        } finally {
-            fsds.dispose();
-        }
-        // note: re-load the data store, to pick up the table that was created outside of it
-        var reloaded = DataStoreFinder.getDataStore(Map.of("fs.config.properties", fsProps));
-        try {
-            try (var writer = reloaded.getFeatureWriterAppend(optionalSft.getTypeName(), Transaction.AUTO_COMMIT)) {
+            fsds.createSchema(optionalSft);
+            try (var writer = fsds.getFeatureWriterAppend(optionalSft.getTypeName(), Transaction.AUTO_COMMIT)) {
                 optionalFeatures.forEach(f -> FeatureUtils.write(writer, f, true));
             }
         } finally {
-            reloaded.dispose();
+            fsds.dispose();
         }
 
         trino.start();
-    }
-
-    /**
-     * Creates a table the way that it was created before the default geometry was required, i.e. with an
-     * optional geometry, bounding box and z-value
-     *
-     * @param fsds data store, used for the catalog configuration
-     */
-    @SuppressWarnings("deprecation")
-    private static void createOptionalTable(FileSystemDataStore fsds) throws IOException {
-        var props = new HashMap<String, String>();
-        props.put("io-impl", "org.apache.iceberg.aws.s3.S3FileIO");
-        props.put("file-format", "PARQUET");
-        props.putAll(scala.collection.JavaConverters.mapAsJavaMap(fsds.storage(sft.getTypeName()).conf()));
-        var catalog = CatalogUtil.buildIcebergCatalog("geomesa", props, null);
-        try {
-            var schema = SimpleFeatureIcebergSchema.create(optionalSft, false);
-            var spec = PartitionSchemeFactory$.MODULE$.load(optionalSft, "daily").spec(PartitionSpec.builderFor(schema)).build();
-            var tableProps = new HashMap<>(scala.collection.JavaConverters.mapAsJavaMap(IcebergCatalog.sftTableProperties(optionalSft)));
-            tableProps.put(TableProperties.FORMAT_VERSION, "3");
-            catalog.createTable(TableIdentifier.of(Namespace.of("geomesa"), "optional_geom"), schema, spec, null, tableProps);
-        } finally {
-            if (catalog instanceof Closeable c) {
-                c.close();
-            }
-        }
     }
 
     @AfterAll
@@ -351,7 +310,7 @@ public class TrinoDataStoreRequiredGeometryTest {
             st.execute("INSERT INTO \"required_geom\" " + columns + " VALUES " +
                     "('trino-0', 'trino', " + dtg + ", " + point + ", " + bbox + ", " + z2 + ")");
             Assertions.assertEquals(features.size() + 1, count(st, "SELECT count(*) FROM \"required_geom\""));
-            // the table with an optional geometry still accepts rows without one
+            // the table with an optional geometry accepts rows without one
             st.execute("INSERT INTO \"optional_geom\" " + columns + " VALUES ('trino-null', 'trino', " + dtg + ", NULL, NULL, NULL)");
             st.execute("DELETE FROM \"optional_geom\" WHERE \"__fid__\" = 'trino-null'");
             // re-write the data files through trino

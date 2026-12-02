@@ -112,6 +112,11 @@ class IcebergSchemaEvolution(catalog: Catalog, tableId: TableIdentifier) extends
   private object IcebergColumnUpdate extends CatalogUpdate.ColumnUpdate {
 
     override def add(attribute: AttributeDescriptor): CatalogUpdate = {
+      if (classOf[Geometry].isAssignableFrom(attribute.getType.getBinding) && attribute.isRequired()) {
+        // the existing features won't have a value
+        throw new UnsupportedOperationException(
+          s"Attribute '${attribute.getLocalName}' can not be added as a required attribute")
+      }
       stage { tx =>
         colsFor(attribute).foldLeft(tx.updateSchema())((update, col) => update.addColumn(col.name(), col.`type`())).commit()
         val (columnSpecProp, columnSpec) = attributeProperty(attribute)
@@ -147,6 +152,11 @@ class IcebergSchemaEvolution(catalog: Catalog, tableId: TableIdentifier) extends
               s"Attribute '${existing.getLocalName}' can not be changed from ${existing.getType.getBinding.getSimpleName} " +
                 s"to ${update.getType.getBinding.getSimpleName}: the only supported geometry change is widening non-point " +
                 "types to mixed Geometry")
+          }
+          // existing data may contain nulls, so this isn't safe
+          if (update.isRequired() && !existing.isRequired()) {
+            throw new UnsupportedOperationException(
+              s"Attribute '${existing.getLocalName}' can't be changed from optional to required")
           }
           // the stored data is always wkb, so the encoding can't be changed
           update.getEncoding.foreach { encoding =>
@@ -412,8 +422,8 @@ object IcebergSchemaEvolution {
     sftBuilder.setName("")
     sftBuilder.add(column)
     val sft = sftBuilder.buildFeatureType()
-    // note: columns can only be added as optional, so don't require the geometry even though it's the default for this sft
-    SimpleFeatureIcebergSchema.create(sft, requireDefaultGeometry = false).columns().asScala.drop(2).toSeq // drop fid + vis
+    // note: columns can only be added as optional, and existing columns can't be changed to required
+    SimpleFeatureIcebergSchema.create(sft, allowRequired = false).columns().asScala.drop(2).toSeq // drop fid + vis
   }
 
   private def bloomFilterKeys(attribute: String): Seq[String] =

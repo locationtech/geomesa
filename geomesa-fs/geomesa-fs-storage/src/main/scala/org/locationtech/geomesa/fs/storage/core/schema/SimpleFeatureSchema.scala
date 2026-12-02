@@ -20,21 +20,18 @@ object SimpleFeatureSchema {
   val SftNameKey            = "geomesa.fs.sft.name"
   val SftSpecKey            = "geomesa.fs.sft.spec"
   val PartitionKey          = "geomesa.fs.partition"
-  // column name of the default geometry, if it is required (i.e. can't be null) in the table being written to
+  // comma-separated column names of any geometries that are required (i.e. can't be null) in the table being written to
   val RequiredGeometryKey   = "geomesa.fs.geom.required"
   // serialized iceberg name mapping, used to stamp iceberg field ids onto written parquet files
   val IcebergNameMappingKey = "geomesa.iceberg.name.mapping"
 
   /**
-   * Gets the error for a feature that doesn't have a value for its default geometry, when the geometry is required
+   * Gets the error for a feature that doesn't have a value for a required geometry
    *
    * @param feature feature
-   * @param attribute name of the default geometry attribute
+   * @param attribute name of the geometry attribute
    * @return
    */
-  def missingGeometry(feature: SimpleFeature, attribute: String): IllegalArgumentException = {
-    new IllegalArgumentException(
-      s"Feature '${feature.getID}' has a null value for attribute '$attribute', but the default geometry is required " +
-          "in every feature")
-  }
+  def missingGeometry(feature: SimpleFeature, attribute: String): IllegalArgumentException =
+    new IllegalArgumentException(s"Feature '${feature.getID}' has a null value for required attribute '$attribute'")
 }

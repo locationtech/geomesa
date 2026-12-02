@@ -92,8 +92,10 @@ object ParquetFileSystemWriter extends LazyLogging {
     // stamp the written parquet files with the table's iceberg field ids (by name) so reads resolve by id
     val nameMapping = Map(SimpleFeatureSchema.IcebergNameMappingKey -> NameMappingParser.toJson(MappingUtil.create(schema.schema)))
     val sft = SimpleFeatureParquetSchema.sftConf(schema.sft)
-    // declare the default geometry (and the fields derived from it) as required, if they are required in the table
-    val geom = schema.requiredGeometry.map(g => SimpleFeatureSchema.RequiredGeometryKey -> ColumnName.encode(g)).toMap
+    // declare any geometries (and the fields derived from them) as required, if they are required in the table
+    val geom = Some(schema.requiredGeometries.map(ColumnName.encode)).filter(_.nonEmpty).map { cols =>
+      SimpleFeatureSchema.RequiredGeometryKey -> cols.mkString(",")
+    }
     apply(conf ++ nameMapping ++ sft ++ geom, IcebergOutput(io, file), observer, schema.sft.isVisibilityRequired)
   }
 
