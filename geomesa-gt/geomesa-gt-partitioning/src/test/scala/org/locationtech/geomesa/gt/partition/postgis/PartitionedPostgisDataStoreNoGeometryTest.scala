@@ -191,6 +191,153 @@ class PartitionedPostgisDataStoreNoGeometryTest extends TestWithSharedPostgisCon
       }
     }
 
+    "merge write ahead partitions and compact spill partitions without a geometry" in {
+      WithClose(datastore()) { ds =>
+        testSchema(ds, "no-geom-merge", noGeomSpec) { sft =>
+          val typeName = sft.getTypeName
+          val info = TypeInfo(this.schema, sft)
+          // fixed dates, so that we control which tables the rows end up in. the procedures take the current time
+          // as an argument - rows that are more than a partition older go to the main partitions, and anything
+          // more recent goes to the (10 minute) write ahead partitions
+          def feature(id: String, minute: Int, second: Int): SimpleFeature = {
+            val builder = new SimpleFeatureBuilder(sft)
+            builder.set("name", id)
+            builder.set("age", minute)
+            builder.set("dtg", java.util.Date.from(java.time.Instant.parse(f"2020-01-01T00:$minute%02d:$second%02d.000Z")))
+            val sf = builder.buildFeature(id)
+            sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+            sf
+          }
+          // note: written out of date order, so that we can verify that the procedures sort them
+          val first = Seq(feature("a", 45, 0), feature("b", 5, 0), feature("c", 35, 0), feature("d", 15, 0), feature("e", 25, 0))
+          val late = Seq(feature("f", 50, 0), feature("g", 10, 0), feature("h", 30, 0))
+          val latest = Seq(feature("i", 40, 0), feature("j", 20, 0))
+          val last = Seq(feature("k", 55, 0), feature("l", 2, 0))
+          val mainPartition = s"${info.tables.mainPartitions.name.raw}_2020_01_01_00"
+          val spillPartition = s"${info.tables.spillPartitions.name.raw}_2020_01_01_00"
+
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            def call(sql: String): Unit = WithClose(cx.createStatement())(_.execute(sql))
+            def children(parent: TableConfig): Seq[String] =
+              strings(cx,
+                "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid " +
+                    s"WHERE i.inhparent = ${parent.name.asRegclass} ORDER BY 1")
+            // the feature ids in a table, in the order that they're stored
+            def stored(table: String): Seq[String] =
+              strings(cx, s"""SELECT ${info.cols.fid.quoted} FROM "${this.schema}"."$table" ORDER BY ctid""")
+            def roll(): Unit = call(s"CALL ${info.schema.quoted}.${RollWriteAheadLog.name(info).quoted}()")
+            def partition(time: String): Unit =
+              call(s"CALL ${info.schema.quoted}.${PartitionWriteAheadLog.name(info).quoted}('$time')")
+            def merge(time: String): Unit =
+              call(s"CALL ${info.schema.quoted}.${MergeWriteAheadPartitions.name(info).quoted}('$time')")
+            def sortQueue(): Seq[String] =
+              strings(cx, s"SELECT partition_name FROM ${info.tables.sortQueue.name.qualified} ORDER BY 1")
+            def ids(): Seq[String] = query(ds, typeName).map(_.getID)
+            // stop the scheduled jobs from running the procedures while we're calling them
+            def pauseJobs(): Unit =
+              call(s"UPDATE cron.job SET active = false WHERE jobname LIKE '${info.typeIdentifier}-%'")
+            // write ahead partitions that have been merged are detached and dropped by a scheduled job, and nothing
+            // else is merged into their main partition until they're gone - do that directly so we don't have to wait
+            def cleanMigrations(): Unit = {
+              val attached = strings(cx,
+                s"SELECT m.source_partition FROM ${info.tables.writeAheadMigrations.name.qualified} m " +
+                    "JOIN pg_inherits i ON i.inhrelid = to_regclass(m.source_partition) " +
+                    s"WHERE i.inhparent = ${info.tables.writeAheadPartitions.name.asRegclass} ORDER BY 1")
+              attached.foreach { source =>
+                call(s"ALTER TABLE ${info.tables.writeAheadPartitions.name.qualified} DETACH PARTITION $source")
+              }
+              call(s"CALL ${info.schema.quoted}.${CleanWriteAheadMigrations.name(info).quoted}()")
+              pauseJobs()
+            }
+
+            pauseJobs()
+
+            // 1. the rows are too recent for a main partition, so they go to write ahead partitions
+            write(ds, typeName, first)
+            roll()
+            partition("2020-01-01 01:30:00")
+            count(cx, info.tables.writeAhead) mustEqual 0
+            count(cx, info.tables.writeAheadPartitions) mustEqual 5
+            children(info.tables.writeAheadPartitions) must haveLength(5)
+            children(info.tables.mainPartitions) must beEmpty
+            ids() mustEqual Seq("a", "b", "c", "d", "e")
+
+            // 2. the write ahead partitions are merged into a new main partition, in date order
+            // (CREATE TABLE AS SELECT DISTINCT ON ... ORDER BY)
+            merge("2020-01-01 02:30:00")
+            children(info.tables.mainPartitions) mustEqual Seq(mainPartition)
+            stored(mainPartition) mustEqual Seq("b", "d", "e", "c", "a")
+            count(cx, info.tables.view) mustEqual 5
+            ids() mustEqual Seq("a", "b", "c", "d", "e")
+            sortQueue() must beEmpty
+
+            pauseJobs() // merging schedules a job to detach the write ahead partitions
+
+            // 3. rows that show up after their main partition was created go to a new spill partition, so that the
+            // main partition stays sorted (CREATE TABLE AS SELECT ... ORDER BY)
+            write(ds, typeName, late)
+            roll()
+            partition("2020-01-01 02:30:00")
+            children(info.tables.spillPartitions) mustEqual Seq(spillPartition)
+            stored(spillPartition) mustEqual Seq("g", "h", "f")
+            stored(mainPartition) mustEqual Seq("b", "d", "e", "c", "a")
+            sortQueue() mustEqual Seq(spillPartition)
+            count(cx, info.tables.view) mustEqual 8
+            ids() mustEqual Seq("a", "b", "c", "d", "e", "f", "g", "h")
+
+            // 4. further rows are added to the existing spill partition (INSERT ... ORDER BY ... ON CONFLICT DO NOTHING)
+            write(ds, typeName, latest)
+            roll()
+            partition("2020-01-01 02:30:00")
+            children(info.tables.spillPartitions) mustEqual Seq(spillPartition)
+            stored(spillPartition) mustEqual Seq("g", "h", "f", "j", "i")
+            count(cx, info.tables.view) mustEqual 10
+            ids() mustEqual Seq("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
+
+            // 5. write ahead partitions are merged into the existing spill partition
+            // (INSERT ... SELECT ... ORDER BY ... ON CONFLICT DO NOTHING, from the merge procedure)
+            cleanMigrations()
+            count(cx, info.tables.writeAheadPartitions) mustEqual 0
+            write(ds, typeName, last)
+            roll()
+            partition("2020-01-01 01:30:00")
+            count(cx, info.tables.writeAheadPartitions) mustEqual 2
+            stored(spillPartition) mustEqual Seq("g", "h", "f", "j", "i")
+            merge("2020-01-01 02:30:00")
+            pauseJobs()
+            children(info.tables.spillPartitions) mustEqual Seq(spillPartition)
+            stored(spillPartition) mustEqual Seq("g", "h", "f", "j", "i", "l", "k")
+            stored(mainPartition) mustEqual Seq("b", "d", "e", "c", "a")
+            count(cx, info.tables.view) mustEqual 12
+            ids() mustEqual Seq("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l")
+
+            // 6. compacting the partition merges in the spill partition, and sorts all the rows by date
+            WithClose(cx.prepareCall(s"call ${CompactPartitions.name(info).quoted}(?);")) { st =>
+              st.setTimestamp(1, java.sql.Timestamp.valueOf("2020-01-01 00:30:00"))
+              st.execute()
+            }
+            children(info.tables.mainPartitions) mustEqual Seq(mainPartition)
+            children(info.tables.spillPartitions) must beEmpty
+            stored(mainPartition) mustEqual Seq("l", "b", "g", "d", "j", "e", "h", "c", "i", "a", "f", "k")
+            count(cx, info.tables.mainPartitions) mustEqual 12
+            count(cx, info.tables.view) mustEqual 12
+          }
+
+          // the features are unchanged, and can still be queried and modified
+          val expected = (first ++ late ++ latest ++ last).sortBy(_.getID)
+          query(ds, typeName).map(compFromDb) mustEqual expected.map(compWithFid(_, sft))
+          query(ds, typeName, "age < 20").map(_.getID) mustEqual Seq("b", "d", "g", "l")
+          query(ds, typeName, "dtg DURING 2020-01-01T00:19:00.000Z/2020-01-01T00:31:00.000Z").map(_.getID) mustEqual Seq("e", "h", "j")
+          WithClose(ds.getFeatureWriter(typeName, ECQL.toFilter("IN('g')"), Transaction.AUTO_COMMIT)) { writer =>
+            writer.hasNext must beTrue
+            writer.next()
+            writer.remove()
+          }
+          query(ds, typeName).map(_.getID) mustEqual expected.map(_.getID).filter(_ != "g")
+        }
+      }
+    }
+
     "age-off features without a geometry" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "no-geom-age-off", s"$noGeomSpec,${SftUserData.MaxPartitions.key}=2") { sft =>

@@ -54,7 +54,7 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
       val none = info("name:String,dtg:Date")
       none.cols.geom must beNone
       none.cols.sort mustEqual "\"dtg\""
-      // only the default geometry gets spatial indices
+      // each geometry attribute gets a gist and a brin index, so without a geometry there aren't any spatial indices
       none.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must beEmpty
       geom.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must haveLength(2)
     }
