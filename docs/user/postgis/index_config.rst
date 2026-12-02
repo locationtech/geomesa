@@ -20,27 +20,44 @@ The default date attribute is the attribute that will be used for sorting data i
 
 The default date cannot be changed after the schema has been created.
 
-.. _postgis_default_geometry:
+.. _postgis_required_geometry:
 
-Configuring the Default Geometry
---------------------------------
+Requiring a Geometry
+--------------------
 
-The default geometry is the attribute that will be used for sorting the data in each partition. A feature type's
-default geometry is required in every feature:
+By default, a geometry attribute may be ``null``. A geometry can be made required in every feature by setting the
+attribute option ``required`` to ``true`` when the schema is created:
 
-* the column for the default geometry is always created as ``NOT NULL``, even if the attribute is nillable
-* the feature type returned by the data store reports the default geometry as required (i.e. not nillable)
-* writing a feature without a default geometry will fail, as will any insert or update made directly through SQL
+.. tabs::
 
-Any other geometry attributes may be ``null``, unless the attribute is explicitly declared as not nillable. For
-data that has no location, use a feature type without a geometry - see :ref:`postgis_no_geometry`.
+    .. code-tab:: java
 
-The requirement applies to schemas created with GeoMesa 6.0.0 or later. Existing tables are never altered, so a
-schema that was created by an earlier version keeps the constraints that it was created with, and is reported
-accordingly: its default geometry is only required if the attribute was explicitly declared as not nillable. This
-includes any new generations of the schema that are created by updating it - see :ref:`postgis_update_schema`.
+        // as a spec string
+        SimpleFeatureTypes.createType("example", "name:String,dtg:Date,*geom:Point:srid=4326:required=true");
+        // or as user data on an existing attribute
+        sft.getDescriptor("geom").getUserData().put("required", "true");
 
-The default geometry cannot be changed after the schema has been created.
+    .. code-tab:: javascript TypeSafe Config
+
+        geomesa.sfts.example = {
+          attributes = [
+            { name = "name", type = "String" }
+            { name = "dtg",  type = "Date" }
+            { name = "geom", type = "Point", srid = "4326", default = "true", required = "true" }
+          ]
+        }
+
+An attribute that is declared as not nillable (which can only be done programmatically) is treated the same way. For
+a required geometry:
+
+* the column is created as ``NOT NULL``
+* the feature type returned by the data store reports the attribute as not nillable, with the ``required`` option set
+* writing a feature without the geometry will fail, as will any insert or update made directly through SQL
+
+The option can be set on any geometry attribute, not just the default geometry. It is fixed when the schema is
+created: existing tables are never altered, so a geometry can't be made required (or optional) afterwards, and a
+required geometry can't be added to an existing schema. A geometry that was created as required stays required when
+the schema is updated, regardless of the updated feature type - see :ref:`postgis_update_schema`.
 
 .. _postgis_no_geometry:
 
@@ -53,8 +70,8 @@ A feature type must have a default date, but it does not have to have a geometry
 * the rows in each partition are sorted by date instead of by the default geometry
 * ``pg.partitions.dtg-index.covering`` has no effect, as there is no geometry to carry in the date index
 
-Use a feature type without a geometry for data that has no location. A feature type with a geometry must have
-a default geometry in every feature - see :ref:`postgis_default_geometry`.
+Use a feature type without a geometry for data that has no location. To ensure that a feature type with a geometry
+has a geometry in every feature, the geometry can be flagged as required - see :ref:`postgis_required_geometry`.
 
 A geometry cannot be added to a feature type that was created without one - see :ref:`postgis_update_schema`.
 

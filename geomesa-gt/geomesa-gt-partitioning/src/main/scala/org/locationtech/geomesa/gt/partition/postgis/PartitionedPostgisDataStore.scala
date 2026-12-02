@@ -37,6 +37,7 @@ import org.locationtech.geomesa.gt.partition.postgis.dialect.tables.UserDataTabl
 import org.locationtech.geomesa.gt.partition.postgis.dialect.{Columns, PartitionedPostgisDialect, PartitionedPostgisPsDialect}
 import org.locationtech.geomesa.index.metadata.TableBasedMetadata
 import org.locationtech.geomesa.security.{AuthorizationsProvider, HasAuthorizationsProvider, SecurityUtils}
+import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.WithClose
 import org.locationtech.geomesa.utils.json.JsonPathPropertyNameResolver
@@ -85,11 +86,14 @@ import scala.util.control.NonFatal
  * A feature type doesn't have to have a geometry. Without one, the rows in each partition are sorted by date
  * instead of by the default geometry, and a geometry can't be added to the feature type later.
  *
- * If a feature type does have a geometry, then the default geometry is required in every feature. The column is
- * always created as `NOT NULL`, even if the attribute is nillable, and the feature types that this wrapper returns
- * report the default geometry as required. Existing tables are never altered, so a feature type that was created
- * with a nullable default geometry by an earlier version stays nullable (and is reported as such), including in
- * any new generations of it.
+ * <b>Required geometries</b>
+ *
+ * By default a geometry may be null. A geometry attribute can be made required in every feature when its feature
+ * type is created, by flagging it with the `required` attribute option (or by declaring it as not nillable). The
+ * column for a required geometry is created as `NOT NULL`. The wrapped `JDBCDataStore` loads feature types from the
+ * main view, which doesn't expose the constraint, so this wrapper restores it in the feature types that it returns,
+ * based on the tables. Existing tables are never altered - a geometry stays required (or not) for the life of its
+ * feature type, including in any new generations of it.
  *
  * For any type that has no physical `_vis` column (pre-existing schemas, or vis explicitly disabled), whose
  * name matches its view, and whose default geometry is the first geometry attribute, features are passed through
@@ -234,8 +238,8 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
    */
   override def createSchema(featureType: SimpleFeatureType): Unit = {
     val typeName = featureType.getTypeName
-    // note: the default geometry is always required, even if the attribute is nillable
-    val sft = requireDefaultGeometry(SimpleFeatureTypes.copy(featureType))
+    // note: required geometries are created as not null, based on the nillable flag
+    val sft = requireGeometries(SimpleFeatureTypes.copy(featureType))
     InternalKeys.foreach(sft.getUserData.remove)
     // note: the dialect only locks on the name of the view, which may not be the same as the type name, so we lock on
     // the type name in order to prevent the name from being used concurrently - either by the same feature type being
@@ -434,10 +438,10 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
       // create a new generation with the updated attributes and indices, which will include the existing data
       // through its view
       val view = WithClose(getDataSource.getConnection)(partitionedDialect.nextViewName(getDatabaseSchema, name, _))
-      // note: the default geometry stays required, even if the updated attribute is nillable - but we don't start
-      // requiring it for a feature type that was created without the constraint, as existing features may not have it
-      val required = defaultGeometry(existing).exists(d => !nullable(d))
-      val generation = SimpleFeatureTypes.renameSft(if (required) { requireDefaultGeometry(updated) } else { updated }, view)
+      // note: a required geometry stays required, even if it isn't flagged in the updated feature type - but we don't
+      // start requiring a geometry that was created without the constraint, as existing features may not have it
+      val required = existing.getAttributeDescriptors.asScala.collect { case d: GeometryDescriptor if !nullable(d) => d.getLocalName }
+      val generation = SimpleFeatureTypes.renameSft(requireGeometries(updated, required.toSet), view)
       generation.getAttributeDescriptors.asScala.foreach { d =>
         if (d.isJson() || d.isList) {
           // these types get special handling when creating a table, which only works based off the attribute binding
@@ -757,9 +761,9 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
   }
 
   /**
-   * Updates a feature type loaded from the delegate store, so that the default geometry is not nillable if its
-   * column is `NOT NULL`. The delegate store loads the feature type from the main view, which doesn't expose the
-   * constraint, so the dialect flags the attribute instead.
+   * Updates a feature type loaded from the delegate store, so that a geometry is not nillable if its column
+   * is `NOT NULL`. The delegate store loads the feature type from the main view, which doesn't expose the
+   * constraint, so the dialect flags the attribute as required instead.
    *
    * The updated feature type replaces the one cached by the delegate store, so that it's also used for anything
    * that goes through the delegate store (feature sources, readers, writers, etc).
@@ -768,13 +772,12 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
    * @return
    */
   private def requiredGeometry(underlying: SimpleFeatureType): SimpleFeatureType = {
-    val flagged = Option(underlying).flatMap(defaultGeometry).filter { d =>
-      nullable(d) && d.getUserData.get(PartitionedPostgisDialect.RequiredKey) == java.lang.Boolean.TRUE
-    }
-    flagged.fold(underlying) { d =>
-      val required = requireDefaultGeometry(underlying, Some(d.getLocalName))
-      delegate.getFeatureSource(underlying.getTypeName, Transaction.AUTO_COMMIT)
-        .getEntry.getState(Transaction.AUTO_COMMIT).setFeatureType(required)
+    if (underlying == null) { null } else {
+      val required = requireGeometries(underlying)
+      if (required ne underlying) {
+        delegate.getFeatureSource(underlying.getTypeName, Transaction.AUTO_COMMIT)
+          .getEntry.getState(Transaction.AUTO_COMMIT).setFeatureType(required)
+      }
       required
     }
   }
@@ -857,42 +860,31 @@ object PartitionedPostgisDataStore extends LazyLogging {
   private def nullable(d: AttributeDescriptor): Boolean = d.getMinOccurs <= 0 || d.isNillable
 
   /**
-   * Gets the default geometry of a feature type, if it has one
-   *
-   * @param sft feature type, which may be an underlying type
-   * @return
-   */
-  private def defaultGeometry(sft: SimpleFeatureType): Option[GeometryDescriptor] = {
-    // note: a feature type loaded by the jdbc store always has the first geometry as its default geometry, so
-    // for an existing type we use the default geometry that was recorded when it was created
-    SftUserData.GeomField.get(sft).map(sft.getDescriptor).orElse(Option(sft.getGeometryDescriptor)).collect {
-      case d: GeometryDescriptor => d
-    }
-  }
-
-  /**
-   * Makes the default geometry of a feature type required (i.e. not nillable), if it isn't already. Any other
-   * geometry attributes are left as they are.
+   * Makes any required geometries in a feature type not nillable, which is what causes the jdbc store to create
+   * their columns as `NOT NULL`. A geometry is required if it's flagged with the `required` attribute option, or
+   * if it's one of the attributes passed in. Any other attributes are left as they are.
    *
    * @param sft feature type
-   * @param geom name of the default geometry, if it may be different from the default geometry of the feature type
-   * @return
+   * @param geoms names of additional geometry attributes to require, regardless of the attribute option
+   * @return the feature type, which will be the same instance if there's nothing to change
    */
-  private def requireDefaultGeometry(sft: SimpleFeatureType, geom: Option[String] = None): SimpleFeatureType = {
-    val descriptor = geom.map(sft.getDescriptor).orElse(Option(sft.getGeometryDescriptor)).collect {
-      case d: GeometryDescriptor if nullable(d) => d
+  private def requireGeometries(sft: SimpleFeatureType, geoms: Set[String] = Set.empty): SimpleFeatureType = {
+    val descriptors = sft.getAttributeDescriptors.asScala.collect {
+      case d: GeometryDescriptor if nullable(d) && (d.isRequired() || geoms.contains(d.getLocalName)) => d
     }
-    descriptor.fold(sft) { d =>
-      val attribute = new AttributeTypeBuilder()
-      attribute.init(d)
-      attribute.setNillable(false)
-      attribute.setMinOccurs(1)
-      val required = attribute.buildDescriptor(d.getName, d.getType)
-      required.getUserData.putAll(d.getUserData)
-      required.getUserData.remove(PartitionedPostgisDialect.RequiredKey)
+    if (descriptors.isEmpty) { sft } else {
       val builder = new SimpleFeatureTypeBuilder()
       builder.init(sft)
-      builder.set(sft.indexOf(d.getLocalName), required)
+      descriptors.foreach { d =>
+        val attribute = new AttributeTypeBuilder()
+        attribute.init(d)
+        attribute.setNillable(false)
+        attribute.setMinOccurs(1)
+        val required = attribute.buildDescriptor(d.getName, d.getType)
+        required.getUserData.putAll(d.getUserData)
+        required.getUserData.put(AttributeOptions.OptRequired, "true")
+        builder.set(sft.indexOf(d.getLocalName), required)
+      }
       val result = builder.buildFeatureType()
       result.getUserData.putAll(sft.getUserData)
       result
@@ -979,6 +971,16 @@ object PartitionedPostgisDataStore extends LazyLogging {
     added.map(updated.getDescriptor).foreach { d =>
       if (d.getMinOccurs > 0 && !d.isNillable) {
         unsupported(s"Attributes added to an existing schema must be nillable: ${d.getLocalName}")
+      } else if (d.isInstanceOf[GeometryDescriptor] && d.isRequired()) {
+        unsupported(s"Attributes added to an existing schema can't be required: ${d.getLocalName}")
+      }
+    }
+    // note: existing features may not have a value, and they are moved into the new tables when they're updated
+    retained.foreach { name =>
+      (existing.getDescriptor(name), updated.getDescriptor(name)) match {
+        case (from: GeometryDescriptor, to: GeometryDescriptor) if nullable(from) && nullable(to) && to.isRequired() =>
+          unsupported(s"Changing an existing attribute to be required is not supported: $name")
+        case _ => // no-op
       }
     }
     // note: when a feature type is loaded from the database, the default geometry will be the first geometry column,

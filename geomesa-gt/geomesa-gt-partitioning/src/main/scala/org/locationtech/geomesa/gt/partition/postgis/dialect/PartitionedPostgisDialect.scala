@@ -19,7 +19,7 @@ import org.geotools.geometry.jts._
 import org.geotools.jdbc.JDBCDataStore
 import org.geotools.referencing.CRS
 import org.geotools.util.factory.Hints
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, getIndexedColumns, isNotNull}
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, getIndexedColumns, getNotNullColumns}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.filter.SplitFilterVisitor
 import org.locationtech.geomesa.gt.partition.postgis.dialect.functions.{LogCleaner, TruncateToPartition, TruncateToTenMinutes}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
@@ -526,13 +526,21 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
 
     val info = TypeInfo(schemaName, sft)
 
-    // the main view doesn't expose any column constraints, so check the default geometry against the write ahead table
+    // the main view doesn't expose any column constraints, so check the geometries against the write ahead table
     // note: the descriptor can't be modified here, so we flag it, and the data store updates the feature type
-    info.cols.geom.map(g => sft.getDescriptor(g.raw)).foreach { d =>
-      isNotNull(cx, info.tables.writeAhead.name, d.getLocalName) match {
-        case Success(true)  => d.getUserData.put(PartitionedPostgisDialect.RequiredKey, java.lang.Boolean.TRUE)
-        case Success(false) => // no-op
-        case Failure(e) => logger.warn(s"Error loading default geometry constraint for feature type ${sft.getTypeName}:", e)
+    val geoms = sft.getAttributeDescriptors.asScala.collect { case d: GeometryDescriptor => d }
+    if (geoms.nonEmpty) {
+      getNotNullColumns(cx, info.tables.writeAhead.name) match {
+        case Success(cols) =>
+          geoms.foreach { d =>
+            if (cols.contains(d.getLocalName)) {
+              d.getUserData.put(AttributeOptions.OptRequired, "true")
+            } else {
+              d.getUserData.remove(AttributeOptions.OptRequired)
+            }
+          }
+
+        case Failure(e) => logger.warn(s"Error loading geometry constraints for feature type ${sft.getTypeName}:", e)
       }
     }
 
@@ -701,9 +709,6 @@ object PartitionedPostgisDialect extends StrictLogging {
 
   // name of the hidden physical column used to store per-row visibility labels
   val VisCol: String = "_vis"
-
-  // transient attribute user data, flags a default geometry whose column was created as `NOT NULL`
-  val RequiredKey: String = "pg.required"
 
   private val SftSeqName = "geomesa_sft_seq"
 
@@ -893,20 +898,19 @@ object PartitionedPostgisDialect extends StrictLogging {
   }
 
   /**
-   * Checks if a column has a `NOT NULL` constraint
+   * Gets the columns of a table that have a `NOT NULL` constraint
    *
    * @param cx connection
    * @param table table
-   * @param column column name
    * @return
    */
-  private def isNotNull(cx: Connection, table: TableIdentifier, column: String): Try[Boolean] = {
+  private def getNotNullColumns(cx: Connection, table: TableIdentifier): Try[Set[String]] = {
     val sql =
-      s"""SELECT attnotnull FROM pg_attribute
-         |  WHERE attrelid = to_regclass(${literal(table.qualified)}) AND attname = ${literal(column)} AND NOT attisdropped;""".stripMargin
+      s"""SELECT attname FROM pg_attribute
+         |  WHERE attrelid = to_regclass(${literal(table.qualified)}) AND attnotnull AND attnum > 0 AND NOT attisdropped;""".stripMargin
     Try {
       WithClose(cx.createStatement()) { st =>
-        WithClose(st.executeQuery(sql))(rs => rs.next() && rs.getBoolean(1))
+        WithClose(st.executeQuery(sql))(rs => Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1)).toSet)
       }
     }
   }

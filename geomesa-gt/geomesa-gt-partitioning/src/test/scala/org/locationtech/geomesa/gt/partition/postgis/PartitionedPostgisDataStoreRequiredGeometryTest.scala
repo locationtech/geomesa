@@ -23,21 +23,32 @@ import org.locationtech.geomesa.gt.partition.postgis.dialect._
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
 import org.locationtech.geomesa.security.SecurityUtils
 import org.locationtech.geomesa.utils.collection.CloseableIterator
+import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SimpleFeatureTypes}
+import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors.RichAttributeDescriptor
 import org.locationtech.geomesa.utils.io.WithClose
 
 import java.sql.{Connection, SQLException}
 
 /**
- * Tests that the default geometry of a feature type is required in every feature
+ * Tests for geometries that are required in every feature, which is an opt-in for each geometry attribute
  */
 class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPostgisContainer {
 
   import scala.collection.JavaConverters._
 
-  // note: attributes created from a spec string are nillable
-  private val twoGeomSpec = spec.replace("*geom:Point:srid=4326", "*geom:Point:srid=4326,other:Point:srid=4326")
-  private val secondGeomSpec = spec.replace("*geom:Point:srid=4326", "other:Point:srid=4326,*geom:Point:srid=4326")
+  // the default geometry is flagged as required
+  // note: attributes created from a spec string are always nillable
+  override val spec: String =
+    "name:List[String],props:String:json=true,age:Int,dtg:Date,*geom:Point:srid=4326:required=true;" +
+        "pg.partitions.interval.hours=1,pg.partitions.cron.minute=0"
+
+  private val geomSpec = "*geom:Point:srid=4326:required=true"
+
+  // the same feature type, but without requiring the geometry - this is the default
+  private val optionalSpec = spec.replace(geomSpec, "*geom:Point:srid=4326")
+  private val twoGeomSpec = spec.replace(geomSpec, s"$geomSpec,other:Point:srid=4326")
+  private val secondGeomSpec = spec.replace(geomSpec, s"other:Point:srid=4326,$geomSpec")
 
   private def nullable(d: AttributeDescriptor): Boolean = d.getMinOccurs <= 0 || d.isNillable
 
@@ -133,25 +144,14 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
     ds.updateSchema(typeName, update)
   }
 
-  // removes the constraint on a column, to mimic a feature type that was created before the default geometry was required
-  private def dropNotNull(ds: PartitionedPostgisDataStore, info: TypeInfo, column: String): Unit = {
-    WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
-      // note: the write ahead partitions inherit the change from the write ahead table
-      val tables = Seq(info.tables.writeAhead, info.tables.writeAheadPartitions, info.tables.mainPartitions,
-        info.tables.spillPartitions)
-      WithClose(cx.createStatement()) { st =>
-        tables.foreach(t => st.execute(s"""ALTER TABLE ${t.name.qualified} ALTER COLUMN "$column" DROP NOT NULL"""))
-      }
-    }
-  }
-
   "PartitionedPostgisDataStore" should {
 
-    "create the default geometry as not null" in {
+    "create a required geometry as not null" in {
       WithClose(datastore()) { ds =>
         val typeName = "required-geom-create"
-        // verify that the attribute is nillable in the feature type being created
+        // verify that the attribute is nillable in the feature type being created, and only flagged as required
         nullable(SimpleFeatureTypes.createType(typeName, spec).getGeometryDescriptor) must beTrue
+        SimpleFeatureTypes.createType(typeName, spec).getGeometryDescriptor.getUserData.get(AttributeOptions.OptRequired) mustEqual "true"
         testSchema(ds, typeName) { sft =>
           WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
             foreach(tables(cx, TypeInfo(this.schema, sft))) { table =>
@@ -159,13 +159,14 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
               columnType(cx, table, "geom") mustEqual "geometry(Point,4326)"
             }
           }
-          // the flag used to load the constraint isn't exposed
-          sft.getGeometryDescriptor.getUserData.asScala.keys must not(contain(PartitionedPostgisDialect.RequiredKey: AnyRef))
+          // the option is restored based on the tables, so that the feature type can be used to create another one
+          sft.getGeometryDescriptor.getUserData.get(AttributeOptions.OptRequired) mustEqual "true"
+          SimpleFeatureTypes.encodeType(sft) must contain("required=true")
         }
       }
     }
 
-    "report the default geometry as required" in {
+    "report a required geometry as not nillable" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "required-geom-schema") { sft =>
           def verify(sft: SimpleFeatureType) = {
@@ -193,7 +194,7 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "report the default geometry as required with visibilities" in {
+    "report a required geometry as not nillable with visibilities" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "required-geom-vis", s"$spec,pg.vis.enabled=true") { sft =>
           def verify(sft: SimpleFeatureType) = {
@@ -216,7 +217,7 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "reject features without a default geometry" in {
+    "reject features without a required geometry" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "required-geom-write") { sft =>
           // the jdbc store checks the feature type, and fails before the features are sent to the database
@@ -256,7 +257,7 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "create partitions with the default geometry as not null" in {
+    "create partitions with a required geometry as not null" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "required-geom-partitions") { sft =>
           val info = TypeInfo(this.schema, sft)
@@ -310,7 +311,7 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "allow nulls in geometries other than the default geometry" in {
+    "allow nulls in geometries that aren't required" in {
       foreach(Seq("required-geom-other" -> twoGeomSpec, "required-geom-second" -> secondGeomSpec)) { case (typeName, spec) =>
         WithClose(datastore()) { ds =>
           testSchema(ds, typeName, spec) { sft =>
@@ -347,10 +348,11 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "follow the nillable flag for geometries other than the default geometry" in {
-      WithClose(datastore()) { ds =>
-        val typeName = "required-geom-other-required"
-        val nillable = sft(typeName, twoGeomSpec)
+    "require any geometry that is flagged as required or is not nillable" in {
+      // a geometry that isn't the default geometry, flagged in the spec string or declared as not nillable
+      val flagged = sft("required-geom-other-flagged", optionalSpec.replace("*geom:Point:srid=4326", "*geom:Point:srid=4326,other:Point:srid=4326:required=true"))
+      val notNillable = {
+        val nillable = sft("required-geom-other-required", optionalSpec.replace("*geom:Point:srid=4326", "*geom:Point:srid=4326,other:Point:srid=4326"))
         val other = new AttributeTypeBuilder()
         other.init(nillable.getDescriptor("other"))
         other.setNillable(false)
@@ -360,13 +362,24 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
         builder.set("other", other.buildDescriptor("other", nillable.getDescriptor("other").getType))
         val create = builder.buildFeatureType()
         create.getUserData.putAll(nillable.getUserData)
-        nullable(create.getDescriptor("other")) must beFalse
+        create
+      }
+      nullable(flagged.getDescriptor("other")) must beTrue
+      nullable(notNillable.getDescriptor("other")) must beFalse
+      foreach(Seq(flagged, notNillable)) { create =>
+       WithClose(datastore()) { ds =>
+        val typeName = create.getTypeName
         ds.createSchema(create)
         try {
           val sft = ds.getSchema(typeName)
+          nullable(sft.getDescriptor("other")) must beFalse
+          sft.getDescriptor("other").getUserData.get(AttributeOptions.OptRequired) mustEqual "true"
+          // the default geometry isn't required
+          nullable(sft.getGeometryDescriptor) must beTrue
+          sft.getGeometryDescriptor.getUserData.get(AttributeOptions.OptRequired) must beNull
           WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
             foreach(tables(cx, TypeInfo(this.schema, sft))) { table =>
-              notNull(cx, table, "geom") must beTrue
+              notNull(cx, table, "geom") must beFalse
               notNull(cx, table, "other") must beTrue
               columnType(cx, table, "other") mustEqual "geometry(Point,4326)"
             }
@@ -390,25 +403,27 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
         } finally {
           ds.removeSchema(typeName)
         }
+       }
       }
     }
 
-    "keep the default geometry required when adding attributes" in {
+    "keep a geometry required when adding attributes" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "required-geom-update") { sft =>
           val typeName = sft.getTypeName
           writeFeatures(ds, sft)
           val original = TypeInfo(this.schema, sft)
-          // note: the default geometry is nillable in the update
+          // note: the default geometry is nillable in the update, and isn't flagged as required
           val update = {
             val builder = new SimpleFeatureTypeBuilder()
-            builder.init(SimpleFeatureTypes.createType(typeName, spec))
+            builder.init(SimpleFeatureTypes.createType(typeName, optionalSpec))
             builder.add("added", classOf[String])
             val update = builder.buildFeatureType()
             update.getUserData.putAll(sft.getUserData)
             update
           }
           nullable(update.getGeometryDescriptor) must beTrue
+          update.getGeometryDescriptor.isRequired() must beFalse
           ds.updateSchema(typeName, update)
           def verify(ds: PartitionedPostgisDataStore) = {
             val updated = ds.getSchema(typeName)
@@ -442,7 +457,7 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "keep the default geometry required when upgrading or renaming" in {
+    "keep a geometry required when upgrading or renaming" in {
       WithClose(datastore()) { ds =>
         val sft = this.sft("required-geom-upgrade")
         this.sft("required-geom-upgrade-renamed") // reserve the name
@@ -460,11 +475,11 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
             query(ds, typeName) must beEmpty
           }
           verify()
-          // note: the default geometry is nillable in the feature type passed in
-          ds.upgrade(SimpleFeatureTypes.createType(typeName, spec))
+          // note: the default geometry is nillable in the feature type passed in, and isn't flagged as required
+          ds.upgrade(SimpleFeatureTypes.createType(typeName, optionalSpec))
           verify()
           // update the configuration, which re-creates the procedures
-          val config = SimpleFeatureTypes.createType(typeName, spec)
+          val config = SimpleFeatureTypes.createType(typeName, optionalSpec)
           config.getUserData.put(SftUserData.MaxPartitions.key, "5")
           ds.updateSchema(typeName, config)
           SftUserData.MaxPartitions.get(ds.getSchema(typeName)) must beSome(5)
@@ -480,55 +495,102 @@ class PartitionedPostgisDataStoreRequiredGeometryTest extends TestWithSharedPost
       }
     }
 
-    "not require the default geometry for existing tables that allow nulls" in {
+    "not require a geometry by default" in {
       WithClose(datastore()) { ds =>
-        testSchema(ds, "required-geom-legacy") { sft =>
+        testSchema(ds, "required-geom-default", optionalSpec) { sft =>
           val typeName = sft.getTypeName
           val original = TypeInfo(this.schema, sft)
-          dropNotNull(ds, original, "geom")
-          WithClose(datastore()) { ds =>
-            val legacy = ds.getSchema(typeName)
-            nullable(legacy.getGeometryDescriptor) must beTrue
-            nullable(ds.getFeatureSource(typeName).getSchema.getGeometryDescriptor) must beTrue
-            write(ds, typeName, withNull(legacy, "geom"))
-            query(ds, typeName).map(_.getDefaultGeometry) mustEqual Seq.fill(10)(null)
-            // upgrading doesn't alter the existing tables
-            ds.upgrade(legacy)
-            nullable(ds.getSchema(typeName).getGeometryDescriptor) must beTrue
-            WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
-              foreach(tables(cx, original))(notNull(cx, _, "geom") must beFalse)
-              // partition maintenance still works for features without a geometry
-              WithClose(cx.prepareCall(s"call ${RollWriteAheadLog.name(original).quoted}();"))(_.execute())
-              WithClose(cx.prepareCall(s"call ${PartitionMaintenance.name(original).quoted}();"))(_.execute())
-              count(cx, original.tables.mainPartitions) must beGreaterThan(0)
-              count(cx, original.tables.writeAhead) mustEqual 0
-            }
-            query(ds, typeName).map(_.getDefaultGeometry) mustEqual Seq.fill(10)(null)
-            // a new generation doesn't start requiring the geometry, as the existing features may not have one
-            addAttribute(ds, typeName)
-            val updated = ds.getSchema(typeName)
-            updated.getAttributeDescriptors.asScala.map(_.getLocalName) must contain("added")
-            nullable(updated.getGeometryDescriptor) must beTrue
-            val info = typeInfo(ds, typeName)
-            info.tables.view.name.raw must not(beEqualTo(original.tables.view.name.raw))
-            WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
-              foreach(tables(cx, info) ++ tables(cx, original))(notNull(cx, _, "geom") must beFalse)
-            }
-            write(ds, typeName, withPrefix("more", withNull(updated, "geom")))
-            // existing features can be updated through the new generation, which moves them into it
-            WithClose(ds.getFeatureWriter(typeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)) { writer =>
-              while (writer.hasNext) {
-                writer.next().setAttribute("added", "updated")
-                writer.write()
-              }
-            }
-            val results = query(ds, typeName)
-            results must haveLength(20)
-            foreach(results) { f =>
-              f.getDefaultGeometry must beNull
-              f.getAttribute("added") mustEqual "updated"
+          nullable(sft.getGeometryDescriptor) must beTrue
+          sft.getGeometryDescriptor.isRequired() must beFalse
+          nullable(ds.getFeatureSource(typeName).getSchema.getGeometryDescriptor) must beTrue
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            foreach(tables(cx, original)) { table =>
+              notNull(cx, table, "geom") must beFalse
+              columnType(cx, table, "geom") mustEqual "geometry(Point,4326)"
             }
           }
+          // half of the features don't have a geometry
+          val features = this.features(sft).map { f =>
+            if (f.getID.last.asDigit % 2 == 0) {
+              f.setAttribute("geom", null)
+            }
+            f
+          }
+          def verify(expected: Seq[SimpleFeature] = features) = {
+            val results = query(ds, typeName)
+            results.map(_.getID) mustEqual expected.map(_.getID).sorted
+            foreach(results) { f =>
+              f.getDefaultGeometry mustEqual expected.find(_.getID == f.getID).map(_.getAttribute("geom")).orNull
+            }
+          }
+          write(ds, typeName, features)
+          verify()
+          WithClose(datastore())(ds2 => nullable(ds2.getSchema(typeName).getGeometryDescriptor) must beTrue)
+
+          // partition maintenance works for features without a geometry
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            def call(procedure: String): Unit = WithClose(cx.prepareCall(s"call $procedure;"))(_.execute())
+            // the features span 20 to 200 minutes ago, so there are both main and write ahead partitions
+            call(s"${RollWriteAheadLog.name(original).quoted}()")
+            call(s"${PartitionMaintenance.name(original).quoted}()")
+            count(cx, original.tables.writeAhead) mustEqual 0
+            count(cx, original.tables.writeAheadPartitions) must beGreaterThan(0)
+            count(cx, original.tables.mainPartitions) must beGreaterThan(0)
+            verify()
+            // main partitions are also created by merging the write ahead partitions, once they age past the cutoff
+            call(s"${MergeWriteAheadPartitions.name(original).quoted}(now()::timestamp + interval '3 hours')")
+            count(cx, original.tables.mainPartitions) mustEqual features.length
+            verify()
+            // compacting a partition re-creates it, sorted by the geometry
+            features.map(f => new java.sql.Timestamp(f.getAttribute("dtg").asInstanceOf[java.util.Date].getTime)).foreach { date =>
+              WithClose(cx.prepareCall(s"call ${CompactPartitions.name(original).quoted}(?);")) { st =>
+                st.setTimestamp(1, date)
+                st.execute()
+              }
+            }
+            count(cx, original.tables.mainPartitions) mustEqual features.length
+            foreach(tables(cx, original))(notNull(cx, _, "geom") must beFalse)
+          }
+          verify()
+
+          // upgrading doesn't alter the existing tables
+          ds.upgrade(ds.getSchema(typeName))
+          nullable(ds.getSchema(typeName).getGeometryDescriptor) must beTrue
+
+          // an existing geometry can't be made required, as the existing features may not have one
+          ds.updateSchema(typeName, SimpleFeatureTypes.createType(typeName, spec)) must throwAn[UnsupportedOperationException]
+          val added = {
+            val builder = new SimpleFeatureTypeBuilder()
+            builder.init(ds.getSchema(typeName))
+            builder.add(SimpleFeatureTypes.createDescriptor("other:Point:srid=4326:required=true"))
+            val update = builder.buildFeatureType()
+            update.getUserData.putAll(ds.getSchema(typeName).getUserData)
+            update
+          }
+          ds.updateSchema(typeName, added) must throwAn[UnsupportedOperationException]
+          nullable(ds.getSchema(typeName).getGeometryDescriptor) must beTrue
+
+          // a new generation doesn't start requiring the geometry
+          addAttribute(ds, typeName)
+          val updated = ds.getSchema(typeName)
+          updated.getAttributeDescriptors.asScala.map(_.getLocalName) must contain("added")
+          nullable(updated.getGeometryDescriptor) must beTrue
+          val info = typeInfo(ds, typeName)
+          info.tables.view.name.raw must not(beEqualTo(original.tables.view.name.raw))
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            foreach(tables(cx, info) ++ tables(cx, original))(notNull(cx, _, "geom") must beFalse)
+          }
+          val more = withPrefix("more", withNull(updated, "geom"))
+          write(ds, typeName, more)
+          // existing features can be updated through the new generation, which moves them into it
+          WithClose(ds.getFeatureWriter(typeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)) { writer =>
+            while (writer.hasNext) {
+              writer.next().setAttribute("added", "updated")
+              writer.write()
+            }
+          }
+          verify(features ++ more)
+          foreach(query(ds, typeName))(_.getAttribute("added") mustEqual "updated")
         }
       }
     }
