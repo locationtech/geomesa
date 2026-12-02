@@ -9,7 +9,9 @@
 package org.locationtech.geomesa.gt.partition.postgis
 
 import org.geotools.api.data._
+import org.geotools.api.filter.Filter
 import org.geotools.data.collection.ListFeatureCollection
+import org.geotools.data.DefaultTransaction
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.util.factory.Hints
 import org.locationtech.geomesa.features.ScalaSimpleFeature
@@ -18,6 +20,8 @@ import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, ObjectType, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.WithClose
+
+import java.io.Flushable
 
 class PartitionedPostgisDataStoreTest extends TestWithSharedPostgisContainer {
 
@@ -180,6 +184,41 @@ class PartitionedPostgisDataStoreTest extends TestWithSharedPostgisContainer {
               ids must haveLength(features.length - 1 + generated.length)
               ids must not(contain("fid1"))
               ids must not(containAnyOf(written.map(_.getID)))
+            }
+          }
+        }
+      }
+    }
+
+    "flush append writers" in {
+      // note: the default geometry in the second spec isn't the first geometry, so features are re-typed by the store
+      val specs = Seq("" -> spec, "-mapped" -> s"loc:Point:srid=4326,$spec")
+      foreach(specs) { case (suffix, spec) =>
+        WithClose(datastore(params ++ Map("Batch insert size" -> "10"))) { ds =>
+          testSchema(ds, s"writer-flush$suffix", spec) { sft =>
+            def ids(): Seq[String] = {
+              WithClose(ds.getFeatureReader(new Query(sft.getTypeName), Transaction.AUTO_COMMIT)) { reader =>
+                CloseableIterator(reader).map(_.getID).toList
+              }
+            }
+            WithClose(new DefaultTransaction()) { tx =>
+              WithClose(ds.getFeatureWriterAppend(sft.getTypeName, tx)) { writer =>
+                writer must beAnInstanceOf[Flushable]
+                FeatureUtils.write(writer, features(sft).head, useProvidedFid = true)
+                // the jdbc writer buffers the insert, so it isn't part of the transaction until the writer is flushed
+                tx.commit()
+                ids() must beEmpty
+                writer.asInstanceOf[Flushable].flush()
+                tx.commit()
+                ids() mustEqual Seq("fid0")
+              }
+            }
+            // note: the jdbc writers for existing features can't flush their buffered inserts, so they aren't flushable
+            WithClose(ds.getFeatureWriter(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+              writer must not(beAnInstanceOf[Flushable])
+            }
+            WithClose(ds.getFeatureWriter(sft.getTypeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)) { writer =>
+              writer must not(beAnInstanceOf[Flushable])
             }
           }
         }
