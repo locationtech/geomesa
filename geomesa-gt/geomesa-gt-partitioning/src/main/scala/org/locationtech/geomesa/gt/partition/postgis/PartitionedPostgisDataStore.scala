@@ -599,23 +599,23 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
 
   override def getFeatureWriter(typeName: String, filter: Filter, tx: Transaction): FeatureWriter[SimpleFeatureType, SimpleFeature] = {
     loadSchema(typeName) match {
-      case _: Passthrough => new FidFeatureWriter(delegate.getFeatureWriter(typeName, filter, tx), typeName)
+      case _: Passthrough => FidFeatureWriter(delegate.getFeatureWriter(typeName, filter, tx), typeName)
       case s: Mapped =>
-        new MappedFeatureWriter(delegate.getFeatureWriter(s.mapping.view, s.mapping.toUnderlying(filter), tx), s.mapping)
+        MappedFeatureWriter(delegate.getFeatureWriter(s.mapping.view, s.mapping.toUnderlying(filter), tx), s.mapping)
     }
   }
 
   override def getFeatureWriter(typeName: String, tx: Transaction): FeatureWriter[SimpleFeatureType, SimpleFeature] = {
     loadSchema(typeName) match {
-      case _: Passthrough => new FidFeatureWriter(delegate.getFeatureWriter(typeName, tx), typeName)
-      case s: Mapped => new MappedFeatureWriter(delegate.getFeatureWriter(s.mapping.view, tx), s.mapping)
+      case _: Passthrough => FidFeatureWriter(delegate.getFeatureWriter(typeName, tx), typeName)
+      case s: Mapped => MappedFeatureWriter(delegate.getFeatureWriter(s.mapping.view, tx), s.mapping)
     }
   }
 
   override def getFeatureWriterAppend(typeName: String, tx: Transaction): FeatureWriter[SimpleFeatureType, SimpleFeature] = {
     loadSchema(typeName) match {
-      case _: Passthrough => new FidFeatureWriter(delegate.getFeatureWriterAppend(typeName, tx), typeName)
-      case s: Mapped => new MappedFeatureWriter(delegate.getFeatureWriterAppend(s.mapping.view, tx), s.mapping)
+      case _: Passthrough => FidFeatureWriter(delegate.getFeatureWriterAppend(typeName, tx), typeName)
+      case s: Mapped => MappedFeatureWriter(delegate.getFeatureWriterAppend(s.mapping.view, tx), s.mapping)
     }
   }
 
@@ -787,11 +787,6 @@ object PartitionedPostgisDataStore extends LazyLogging {
     try { RemoveEntry.invoke(store, new NameImpl(store.getNamespaceURI, view)) } catch {
       case NonFatal(e) => logger.warn(s"Error clearing cached feature type '$view':", e)
     }
-  }
-
-  private def flush(writer: FeatureWriter[SimpleFeatureType, SimpleFeature]): Unit = writer match {
-    case f: Flushable => f.flush()
-    case _ => // no-op
   }
 
   /**
@@ -1298,7 +1293,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
    * @param view name of the view
    */
   private class FidFeatureWriter(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], view: String)
-      extends FeatureWriter[SimpleFeatureType, SimpleFeature] with Flushable {
+      extends FeatureWriter[SimpleFeatureType, SimpleFeature] {
 
     private val prefix = s"$view."
     // wrappers for the features re-used by the jdbc writer, keyed by identity
@@ -1317,8 +1312,25 @@ object PartitionedPostgisDataStore extends LazyLogging {
     }
     override def write(): Unit = delegate.write()
     override def remove(): Unit = delegate.remove()
-    override def flush(): Unit = PartitionedPostgisDataStore.flush(delegate)
     override def close(): Unit = delegate.close()
+  }
+
+  private object FidFeatureWriter {
+
+    /**
+     * Wraps a jdbc feature writer, preserving its ability to be flushed. The jdbc writers buffer their inserts, but
+     * only append writers are flushable - writers that also update existing features can't be flushed.
+     *
+     * @param delegate jdbc feature writer
+     * @param view name of the view
+     * @return
+     */
+    def apply(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], view: String): FidFeatureWriter = {
+      delegate match {
+        case f: Flushable => new FidFeatureWriter(delegate, view) with Flushable { override def flush(): Unit = f.flush() }
+        case _ => new FidFeatureWriter(delegate, view)
+      }
+    }
   }
 
   /**
@@ -1414,7 +1426,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
    * attributes (including visibility) back into it before persisting.
    */
   private class MappedFeatureWriter(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], mapping: Mapping)
-      extends FeatureWriter[SimpleFeatureType, SimpleFeature] with Flushable {
+      extends FeatureWriter[SimpleFeatureType, SimpleFeature] {
 
     private var delegateFeature: SimpleFeature = _
     private var userFeature: ModifiedAttributesFeature = _
@@ -1454,9 +1466,25 @@ object PartitionedPostgisDataStore extends LazyLogging {
 
     override def remove(): Unit = delegate.remove()
 
-    override def flush(): Unit = PartitionedPostgisDataStore.flush(delegate)
-
     override def close(): Unit = delegate.close()
+  }
+
+  private object MappedFeatureWriter {
+
+    /**
+     * Wraps a jdbc feature writer, preserving its ability to be flushed. The jdbc writers buffer their inserts, but
+     * only append writers are flushable - writers that also update existing features can't be flushed.
+     *
+     * @param delegate jdbc feature writer
+     * @param mapping mapping between the user-facing and underlying schemas
+     * @return
+     */
+    def apply(delegate: FeatureWriter[SimpleFeatureType, SimpleFeature], mapping: Mapping): MappedFeatureWriter = {
+      delegate match {
+        case f: Flushable => new MappedFeatureWriter(delegate, mapping) with Flushable { override def flush(): Unit = f.flush() }
+        case _ => new MappedFeatureWriter(delegate, mapping)
+      }
+    }
   }
 
   /**
