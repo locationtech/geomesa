@@ -194,6 +194,16 @@ object RichAttributeDescriptors extends Conversions {
       Option(ad.getUserData.get(OptIndex)).toSeq.flatMap(_.asInstanceOf[String].split(",").map(_.trim))
 
     def getEncoding: Option[String] = Option(ad.getUserData.get(OptEncoding).asInstanceOf[String])
+
+    /**
+     * Checks if an attribute is required, i.e. a value must be provided for it in every feature. An attribute can
+     * be flagged as required through its user data (which can be set in a spec string or type config), or by
+     * being declared as not nillable. Note that only some data stores enforce this, and only for some types
+     * of attributes.
+     *
+     * @return
+     */
+    def isRequired(): Boolean = boolean(ad.getUserData.get(OptRequired)) || (ad.getMinOccurs > 0 && !ad.isNillable)
   }
 
   implicit class RichAttributeTypeBuilder(val builder: AttributeTypeBuilder) extends AnyVal {

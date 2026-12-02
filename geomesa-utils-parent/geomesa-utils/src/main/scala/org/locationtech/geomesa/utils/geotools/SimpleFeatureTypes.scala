@@ -118,6 +118,7 @@ object SimpleFeatureTypes {
     val OptJson         = "json"
     val OptJsonSchema   = "json-schema"
     val OptPrecision    = "precision"
+    val OptRequired     = "required"
     val OptSrid         = "srid"
     val OptStats        = "keep-stats"
   }
