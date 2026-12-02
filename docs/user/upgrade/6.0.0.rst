@@ -62,6 +62,13 @@ that have already expired based on an attribute will no longer be written. For i
 that were created before upgrading only get a time-to-live once ``updateSchema`` is called for the schema (e.g. with
 the :ref:`cli_update_schema` command). See :ref:`cassandra_feature_expiry` for details.
 
+Cassandra Cached Statistics
+---------------------------
+
+The Cassandra data store now caches statistics, in a new ``<catalog>_stats`` table. Statistics are only calculated by
+the ``stats-analyze`` command, so existing schemas have no cached statistics until they are analyzed. See
+:ref:`cassandra_stats` for details.
+
 FileSystem Data Store Compatibility
 -----------------------------------
 

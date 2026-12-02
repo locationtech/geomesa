@@ -9,7 +9,7 @@
 
 package org.locationtech.geomesa.cassandra.data
 
-import com.datastax.oss.driver.api.core.cql.SimpleStatement
+import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
 import com.datastax.oss.driver.api.querybuilder.QueryBuilder
 import org.locationtech.geomesa.cassandra.schemaStatement
@@ -45,8 +45,10 @@ class CassandraBackedMetadata[T](
       .isPresent
   }
 
-  override protected def createTable(): Unit =
-    session.execute(schemaStatement(s"CREATE TABLE IF NOT EXISTS $catalog (sft text, key text, value text, PRIMARY KEY ((sft), key))"))
+  override protected def createTable(): Unit = {
+    val create = s"CREATE TABLE IF NOT EXISTS $catalog (sft text, key text, value $valueType, PRIMARY KEY ((sft), key))"
+    session.execute(schemaStatement(create + tableOptions))
+  }
 
   override protected def createEmptyBackup(timestamp: String): CassandraBackedMetadata[T] = {
     val table = {
@@ -55,13 +57,61 @@ class CassandraBackedMetadata[T](
         IndexAdapter.truncateTableName(full, CassandraIndexAdapter.TableNameLimit)
       }
     }
-    new CassandraBackedMetadata(session, table, serializer, consistency)
+    createBackup(table)
   }
+
+  /**
+   * Creates an instance of this metadata class that uses a different table
+   *
+   * @param table table name
+   * @return
+   */
+  protected def createBackup(table: String): CassandraBackedMetadata[T] =
+    new CassandraBackedMetadata(session, table, serializer, consistency)
+
+  /**
+   * The CQL type of the value column
+   *
+   * @return
+   */
+  protected def valueType: String = "text"
+
+  /**
+   * Options appended to the create table statement, e.g. " WITH ..."
+   *
+   * @return
+   */
+  protected def tableOptions: String = ""
+
+  /**
+   * Converts a serialized value to the value bound in the value column
+   *
+   * @param value serialized value
+   * @return
+   */
+  protected def toColumn(value: Array[Byte]): AnyRef = new String(value, StandardCharsets.UTF_8)
+
+  /**
+   * Reads a serialized value from the value column
+   *
+   * @param row row
+   * @return
+   */
+  protected def fromColumn(row: Row): Array[Byte] = row.getString("value").getBytes(StandardCharsets.UTF_8)
+
+  /**
+   * Hook to modify write and delete statements, e.g. to set a consistency level
+   *
+   * @param statement statement
+   * @return
+   */
+  protected def writeStatement(statement: SimpleStatement): SimpleStatement = statement
 
   override protected def write(typeName: String, rows: Seq[(String, Array[Byte])]): Unit = {
     rows.foreach { case (key, value) =>
-      session.execute(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
-        typeName, key, new String(value, StandardCharsets.UTF_8))
+      val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
+        typeName, key, toColumn(value))
+      session.execute(writeStatement(insert))
     }
   }
 
@@ -71,7 +121,7 @@ class CassandraBackedMetadata[T](
         .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
         .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
         .build()
-      session.execute(query)
+      session.execute(writeStatement(query))
     }
   }
 
@@ -82,7 +132,7 @@ class CassandraBackedMetadata[T](
       .build()
     val rows = session.execute(read(query)).all().asScala
     if (rows.length < 1) { None } else {
-      Some(rows.head.getString("value").getBytes(StandardCharsets.UTF_8))
+      Some(fromColumn(rows.head))
     }
   }
 
@@ -91,7 +141,7 @@ class CassandraBackedMetadata[T](
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .build()
     val iter = session.execute(read(select)).all().iterator.asScala.map { row =>
-      (row.getString("key"), row.getString("value").getBytes(StandardCharsets.UTF_8))
+      (row.getString("key"), fromColumn(row))
     }
     if (prefix == null || prefix.isEmpty) {
       CloseableIterator(iter)

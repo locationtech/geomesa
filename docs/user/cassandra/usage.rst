@@ -28,7 +28,8 @@ Parameter                            Type    Description
                                              ``prometheus``, or ``cloudwatch``. See :ref:`geomesa_metrics` for registry details.
 ``geomesa.metrics.registry.config``  String  Override the default registry config. See :ref:`geomesa_metrics` for configuration
                                              details.
-``geomesa.stats.enable``             Boolean Toggle collection of statistics (currently not implemented)
+``geomesa.stats.enable``             Boolean Toggle collection of statistics for newly created feature types. See
+                                             :ref:`cassandra_stats`
 ==================================== ======= ========================================================================================
 
 Specify the keyspace separately from the catalog name. For example, use ``-k abc -c foobar``

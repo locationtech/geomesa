@@ -30,13 +30,36 @@ and process list, the password argument may be omitted, which will trigger a pro
 The consistency level used for reads can be set with ``--consistency`` (e.g. ``LOCAL_QUORUM``), which corresponds to the
 data store parameter ``cassandra.query.consistency``. See :ref:`cassandra_parameters` for the accepted values.
 
+.. _cassandra_stats:
+
 Statistics
 ----------
 
-The ``stats-bounds``, ``stats-count``, ``stats-histogram`` and ``stats-top-k`` commands are described in
-:ref:`cli_analytic`. The Cassandra data store does not cache statistics yet, so these commands need the ``--no-cache``
-argument, which calculates the statistics by running a query against the data. Without it, they report that no
-statistics are available.
+The Cassandra data store caches statistics in a separate table, ``<catalog>_stats``. Currently, cached statistics are
+only calculated by the ``stats-analyze`` command, described below, and they are not updated when features are written
+or deleted. Until a schema has been analyzed, no cached statistics are available for it. Once analyzed, the statistics
+are a snapshot of the data at that time, and they get out of date as the data changes, including when features
+expire (see :ref:`cassandra_feature_expiry`). To keep them current, re-run ``stats-analyze`` after loading or
+deleting data, or periodically, e.g. through ``cron``.
+
+Cached statistics are used, for example, for layer bounds and feature counts in GeoServer, and by the
+``stats-bounds``, ``stats-count``, ``stats-histogram`` and ``stats-top-k`` commands, described in :ref:`cli_analytic`.
+Those commands can also calculate the statistics by running a query against the data, using the ``--no-cache``
+argument.
 
 For ``stats-top-k``, ``-k`` sets the number of top values to show, so the key space must be specified with the long
 form ``--key-space``.
+
+``stats-analyze``
+^^^^^^^^^^^^^^^^^
+
+Calculates the statistics of a schema by reading all of its data, and stores them in the stats table, replacing any
+previous values. Statistics are not calculated for schemas that have statistics disabled through
+``geomesa.stats.enable``.
+
+======================== =========================================================
+Argument                 Description
+======================== =========================================================
+``-c, --catalog *``      The catalog table containing schema metadata
+``-f, --feature-name *`` The name of the schema
+======================== =========================================================

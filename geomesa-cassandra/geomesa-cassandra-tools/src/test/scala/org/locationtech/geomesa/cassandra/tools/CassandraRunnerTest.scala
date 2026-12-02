@@ -12,6 +12,7 @@ import org.junit.runner.RunWith
 import org.locationtech.geomesa.cassandra.data.CassandraDataStoreFactory.Params
 import org.locationtech.geomesa.cassandra.tools.stats._
 import org.locationtech.geomesa.tools.Command
+import org.locationtech.geomesa.tools.stats.StatsAnalyzeCommand.StatsAnalyzeParams
 import org.locationtech.geomesa.tools.stats.StatsParams
 import org.locationtech.geomesa.tools.stats.StatsTopKCommand.StatsTopKParams
 import org.specs2.matcher.MatchResult
@@ -48,6 +49,16 @@ class CassandraRunnerTest extends Specification {
         command.getClass mustEqual clas
         verify(command, name)
       }
+    }
+    "parse the stats analyze command" in {
+      val args = Seq("stats-analyze", "-P", "localhost:9042", "--local-datacenter", "datacenter1", "-k", "geomesa",
+        "-c", "test", "-f", "points")
+      val command = CassandraRunner.parseCommand(args.toArray)
+      command must beAnInstanceOf[CassandraStatsAnalyzeCommand]
+      command.params.asInstanceOf[StatsAnalyzeParams].featureName mustEqual "points"
+      val connection = command.asInstanceOf[CassandraDataStoreCommand].connection
+      connection.get(Params.KeySpaceParam.getName) must beSome("geomesa")
+      connection.get(Params.CatalogParam.getName) must beSome("test")
     }
     "parse the top-k stats command, where '-k' is the number of values" in {
       val command = CassandraRunner.parseCommand(("stats-top-k" +: (args("--key-space") ++ Seq("-k", "5"))).toArray)

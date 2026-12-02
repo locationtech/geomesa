@@ -29,6 +29,7 @@ object CassandraRunner extends Runner {
       new CassandraPlaybackCommand,
       new CassandraExplainCommand,
       new CassandraUpdateSchemaCommand,
+      new stats.CassandraStatsAnalyzeCommand,
       new stats.CassandraStatsBoundsCommand,
       new stats.CassandraStatsCountCommand,
       new stats.CassandraStatsTopKCommand,
