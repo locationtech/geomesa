@@ -78,12 +78,12 @@ object CompactPartitions extends SqlProcedure {
        |          ' (SELECT * FROM ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |          ' UNION ALL SELECT * FROM ${info.schema.quoted}.' || quote_ident(spill_partition) ||
        |          ') results' ||
-       |          ' ORDER BY _st_sortablehash(${info.cols.geom.quoted})';
+       |          ' ORDER BY ${info.cols.sort}';
        |        GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |      ELSE
        |        EXECUTE 'CREATE ' || table_wa_logging || 'TABLE ${info.schema.quoted}.' || quote_ident(partition_name || '_tmp_sort') ||
        |          '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT * FROM ' || quote_ident(partition_name) ||
-       |          ' ORDER BY _st_sortablehash(${info.cols.geom.quoted})';
+       |          ' ORDER BY ${info.cols.sort}';
        |        GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |      END IF;
        |

@@ -397,7 +397,7 @@ package object dialect {
    *
    * @param fid fid column
    * @param dtg primary dtg column
-   * @param geom primary geometry column
+   * @param geom primary geometry column, if the feature type has a geometry
    * @param vis hidden visibility column, if present
    * @param all all columns (including fid, dtg, geom, etc)
    * @param indices indices on columns
@@ -405,11 +405,18 @@ package object dialect {
   case class Columns(
       fid: ColumnName,
       dtg: ColumnName,
-      geom: ColumnName,
+      geom: Option[ColumnName],
       vis: Option[ColumnName],
       all: Seq[ColumnName],
       indices: Seq[ColumnIndex],
     ) {
+
+    /**
+     * The sql expression that rows are sorted by when they are written to a partition. Rows are sorted by the
+     * default geometry, so that the BRIN index on it is selective. A feature type without a geometry is sorted by
+     * date instead.
+     */
+    val sort: String = geom.fold(dtg.quoted)(g => s"_st_sortablehash(${g.quoted})")
 
     /**
      * Returns the columns for a particular table
@@ -449,12 +456,13 @@ package object dialect {
       }
       // note: a feature type loaded by the jdbc store always has the first geometry as its default geometry, so
       // for an existing type we use the default geometry that was recorded when it was created
-      val geom = SftUserData.GeomField.get(sft).orElse(Option(sft.getGeomField)).map(ColumnName.apply).getOrElse {
-        throw new IllegalArgumentException("Must include a geometry-type attribute when using a partitioned store")
-      }
-      val geomBinding = sft.getDescriptor(geom.raw) match {
-        case d: GeometryDescriptor => d.getType.getBinding
-        case _ => throw new IllegalArgumentException(s"Default geometry '${geom.raw}' is not a geometry-type attribute")
+      // note: a feature type doesn't have to have a geometry
+      val geom = SftUserData.GeomField.get(sft).orElse(Option(sft.getGeomField)).map(ColumnName.apply)
+      val geomBinding = geom.map { g =>
+        sft.getDescriptor(g.raw) match {
+          case d: GeometryDescriptor => d.getType.getBinding
+          case _ => throw new IllegalArgumentException(s"Default geometry '${g.raw}' is not a geometry-type attribute")
+        }
       }
       val vis = sft.getAttributeDescriptors.asScala.collectFirst {
         case d if d.getLocalName == PartitionedPostgisDialect.VisCol => ColumnName(d)
@@ -470,8 +478,8 @@ package object dialect {
         if (d.getLocalName == dtg.raw) {
           // the geometry only when it's a point: an index row is limited to ~2.7kB, and a larger geometry would fail the insert
           val includes =
-            if (SftUserData.CoveringDtgIndex.get(sft) &&
-              classOf[Point].isAssignableFrom(geomBinding)) { s"INCLUDE (${geom.quoted})" } else { "" }
+            geom.filter(_ => SftUserData.CoveringDtgIndex.get(sft) && geomBinding.exists(classOf[Point].isAssignableFrom))
+                .fold("")(g => s"INCLUDE (${g.quoted})")
           // carry visibility as a trailing key so repeated (dtg, visibility) pairs can be deduplicated
           Seq(ColumnIndex(Seq(dtg) ++ vis, includes = includes))
         } else if (d.isInstanceOf[GeometryDescriptor]) {

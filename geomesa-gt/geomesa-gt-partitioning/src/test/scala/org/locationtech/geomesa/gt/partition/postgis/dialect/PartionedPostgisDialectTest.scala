@@ -32,6 +32,9 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
           (Seq("dtg", VisCol), "INCLUDE (\"geom\")"),
         s"dtg:Date,*geom:Polygon:srid=4326,$VisCol:String;pg.partitions.dtg-index.covering=true" ->
           (Seq("dtg", VisCol), ""),
+        // without a geometry, there's nothing to cover
+        "name:String,dtg:Date" -> (Seq("dtg"), ""),
+        s"name:String,dtg:Date,$VisCol:String;pg.partitions.dtg-index.covering=true" -> (Seq("dtg", VisCol), ""),
       )
       foreach(cases) { case (spec, expected) =>
         val sft = SimpleFeatureTypes.createType("date_index", spec)
@@ -39,6 +42,21 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
         val dtgCol = indices.collectFirst { case i if i.cols.exists(_.raw == "dtg") => i.cols.map(_.raw) -> i.includes }
         dtgCol must beSome(expected)
       }
+    }
+
+    "sort partitions by the default geometry, or by date if there isn't a geometry" in {
+      def info(spec: String): TypeInfo = TypeInfo("public", SimpleFeatureTypes.createType("sort", spec))
+      val geom = info("name:String,dtg:Date,*geom:Point:srid=4326")
+      geom.cols.geom.map(_.raw) must beSome("geom")
+      geom.cols.sort mustEqual "_st_sortablehash(\"geom\")"
+      // the default geometry, not the first one
+      info("name:String,dtg:Date,geom:Point:srid=4326,*area:Polygon:srid=4326").cols.sort mustEqual "_st_sortablehash(\"area\")"
+      val none = info("name:String,dtg:Date")
+      none.cols.geom must beNone
+      none.cols.sort mustEqual "\"dtg\""
+      // only the default geometry gets spatial indices
+      none.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must beEmpty
+      geom.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must haveLength(2)
     }
 
     "add a pg_vis predicate to each main view branch when a _vis column is present" in {

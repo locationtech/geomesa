@@ -1282,7 +1282,7 @@ class PartitionedPostgisDataStoreUpdateSchemaTest extends TestWithSharedPostgisC
             SftUserData.GeomField.get(result) must beSome("geom2")
           }
           val original = TypeInfo(this.schema, sft)
-          original.cols.geom.raw mustEqual "geom2"
+          original.cols.geom.map(_.raw) must beSome("geom2")
           sortColumn(ds, original) mustEqual Seq("geom2")
 
           val features = geomFeatures(sft, "fid")
@@ -1321,7 +1321,7 @@ class PartitionedPostgisDataStoreUpdateSchemaTest extends TestWithSharedPostgisC
           ds.updateSchema(sft.getTypeName, SimpleFeatureTypes.createType(sft.getTypeName, geomUpdatedSpec))
           val current = typeInfo(ds, sft.getTypeName)
           current.tables.view must not(beEqualTo(original.tables.view))
-          current.cols.geom.raw mustEqual "geom2"
+          current.cols.geom.map(_.raw) must beSome("geom2")
           sortColumn(ds, current) mustEqual Seq("geom2")
           val updated = ds.getSchema(sft.getTypeName)
           foreach(Seq(updated, WithClose(datastore())(_.getSchema(sft.getTypeName)))) { result =>

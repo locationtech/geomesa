@@ -20,6 +20,23 @@ The default date attribute is the attribute that will be used for sorting data i
 
 The default date cannot be changed after the schema has been created.
 
+.. _postgis_no_geometry:
+
+Feature Types Without a Geometry
+--------------------------------
+
+A feature type must have a default date, but it does not have to have a geometry. Without one:
+
+* the tables have no spatial indices, only the date index and any attribute indices
+* the rows in each partition are sorted by date instead of by the default geometry
+* ``pg.partitions.dtg-index.covering`` has no effect, as there is no geometry to carry in the date index
+
+Use a feature type without a geometry for data that has no location. A feature type with a geometry should have
+a geometry in every feature: a geometry column is created as ``NOT NULL`` when its attribute is not nillable, and
+other parts of GeoMesa expect the default geometry to be populated.
+
+A geometry cannot be added to a feature type that was created without one - see :ref:`postgis_update_schema`.
+
 Configuring Indices
 -------------------
 
@@ -42,7 +59,8 @@ is unchanged.
 
 Setting ``pg.partitions.dtg-index.covering`` to ``true`` additionally carries the primary geometry using PostgreSQL's
 ``INCLUDE`` clause, e.g. ``(dtg, _vis) INCLUDE (geom)``. The geometry is included only if its declared type is ``Point``.
-Larger geometry types are excluded to avoid exceeding the maximum index tuple size.
+Larger geometry types are excluded to avoid exceeding the maximum index tuple size. The option has no effect on a
+feature type without a geometry.
 
 Covering indices can allow counts and queries whose filters and selected columns are all available in the index
 to use index-only scans. For point schemas, this can include queries with time, bounding-box and visibility filters.

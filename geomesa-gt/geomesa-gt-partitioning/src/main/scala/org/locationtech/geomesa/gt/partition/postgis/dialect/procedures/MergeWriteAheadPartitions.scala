@@ -101,7 +101,7 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |        --   RAISE INFO '% Locked write ahead partition % for migration', timeofday()::timestamp, write_ahead_partition;
        |        -- END LOOP;
        |
-       |        -- create a view from the tables so that we can sort the result by an expression (geohash)
+       |        -- create a view from the tables so that we can sort the result by an expression (geohash, or date without a geometry)
        |        EXECUTE 'CREATE OR REPLACE TEMP VIEW ' || quote_ident(partition_name || '_tmp_migrate') ||
        |          ' AS SELECT * FROM ' || array_to_string(write_ahead_partitions, ' UNION ALL SELECT * FROM ');
        |
@@ -110,7 +110,7 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |          RAISE INFO '% Copying rows to partition %', timeofday()::timestamp, partition_name;
        |          EXECUTE 'INSERT INTO ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |            ' SELECT * FROM ' || quote_ident(partition_name || '_tmp_migrate') ||
-       |            '   ORDER BY _st_sortablehash(${info.cols.geom.quoted})' ||
+       |            '   ORDER BY ${info.cols.sort}' ||
        |            '   ON CONFLICT DO NOTHING';
        |          GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |        ELSE
@@ -124,8 +124,8 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |          -- create the partition table with a 'create as' for improved performance
        |          EXECUTE 'CREATE ' || table_wa_logging || 'TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT DISTINCT ON' ||
-       |            ' (_st_sortablehash(${info.cols.geom.quoted}), ${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) * FROM ' ||
-       |            quote_ident(partition_name || '_tmp_migrate') || ' ORDER BY _st_sortablehash(${info.cols.geom.quoted})';
+       |            ' (${info.cols.sort}, ${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) * FROM ' ||
+       |            quote_ident(partition_name || '_tmp_migrate') || ' ORDER BY ${info.cols.sort}';
        |          GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |          EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |            ' ADD CONSTRAINT ' || quote_ident(partition_name || '_pkey') ||

@@ -65,7 +65,7 @@ class UserDataTable extends Sql {
     }
     insert(SftUserData.FidColumn, info.cols.fid.raw)
     insert(SftUserData.DtgField, info.cols.dtg.raw)
-    insert(SftUserData.GeomField, info.cols.geom.raw)
+    info.cols.geom.foreach(g => insert(SftUserData.GeomField, g.raw))
     insert(SftUserData.IntervalHours, String.valueOf(info.partitions.hoursPerPartition))
     if (info.partitions.pagesPerRange != SftUserData.PagesPerRange.default) {
       insert(SftUserData.PagesPerRange, String.valueOf(info.partitions.pagesPerRange))
