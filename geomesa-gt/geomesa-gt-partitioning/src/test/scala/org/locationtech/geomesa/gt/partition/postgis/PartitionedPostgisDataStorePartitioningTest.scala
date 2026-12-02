@@ -47,9 +47,10 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
                   // Keep maintenance from changing this deliberately paused, post-merge state.
                   st.execute(s"UPDATE cron.job SET active = false WHERE jobname LIKE '${info.typeIdentifier}-%'")
                   st.execute(s"CREATE TABLE $source PARTITION OF ${info.tables.writeAheadPartitions.name.qualified} $bounds")
-                  st.execute(s"INSERT INTO $source ($fid, age, $dtg) VALUES " +
-                    "('update', 1, '2020-01-01 00:30:00'), ('delete', 2, '2020-01-01 00:30:00'), " +
-                    "('keep', 3, '2020-01-01 00:30:00')")
+                  val geom = "ST_GeomFromText('POINT(0 0)', 4326)"
+                  st.execute(s"INSERT INTO $source ($fid, age, $dtg, geom) VALUES " +
+                    s"('update', 1, '2020-01-01 00:30:00', $geom), ('delete', 2, '2020-01-01 00:30:00', $geom), " +
+                    s"('keep', 3, '2020-01-01 00:30:00', $geom)")
                   if (migrated) {
                     st.execute(s"CREATE TABLE $target PARTITION OF ${parent.name.qualified} $bounds")
                     st.execute(s"INSERT INTO $target SELECT * FROM $source")
@@ -257,8 +258,8 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
                 val target = TableIdentifier(this.schema, info.tables.mainPartitions.name.raw + f"_2020_01_01_$hour%02d")
                 val bounds = s"FOR VALUES FROM ('2020-01-01 $hour:00:00') TO ('2020-01-01 ${hour + 1}:00:00')"
                 st.execute(s"CREATE TABLE ${source.qualified} PARTITION OF ${info.tables.writeAheadPartitions.name.qualified} $bounds")
-                st.execute(s"INSERT INTO ${source.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) " +
-                  s"VALUES ('fid$hour', '2020-01-01 $hour:30:00')")
+                st.execute(s"INSERT INTO ${source.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}, geom) " +
+                  s"VALUES ('fid$hour', '2020-01-01 $hour:30:00', ST_GeomFromText('POINT(0 0)', 4326))")
                 st.execute(s"CREATE TABLE ${target.qualified} PARTITION OF ${info.tables.mainPartitions.name.qualified} $bounds")
                 st.execute(s"INSERT INTO ${target.qualified} SELECT * FROM ${source.qualified}")
                 st.execute(s"INSERT INTO ${info.tables.writeAheadMigrations.name.qualified} VALUES " +
@@ -349,11 +350,11 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
           WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
             WithClose(cx.createStatement()) { st =>
               st.execute(s"UPDATE cron.job SET active = false WHERE jobname LIKE '${info.typeIdentifier}-%'")
-              st.execute(s"INSERT INTO ${occupied.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) " +
-                "VALUES ('unmigrated', '2020-01-01')")
+              st.execute(s"INSERT INTO ${occupied.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}, geom) " +
+                "VALUES ('unmigrated', '2020-01-01', ST_GeomFromText('POINT(0 0)', 4326))")
               st.execute(s"CREATE TABLE ${current.qualified} () INHERITS (${info.tables.writeAhead.name.qualified})")
-              st.execute(s"INSERT INTO ${current.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) " +
-                "VALUES ('active', '2020-01-02')")
+              st.execute(s"INSERT INTO ${current.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}, geom) " +
+                "VALUES ('active', '2020-01-02', ST_GeomFromText('POINT(0 0)', 4326))")
               st.execute(s"UPDATE ${info.schema.quoted}.${SequenceTable.Name.quoted} SET value = 999 " +
                 s"WHERE type_name = '${sft.getTypeName}'")
               st.execute(s"CALL ${info.schema.quoted}.${RollWriteAheadLog.name(info).quoted}()")
@@ -362,8 +363,8 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
                 rs.next() must beTrue
                 rs.getInt(1) mustEqual 1
               }
-              st.execute(s"INSERT INTO ${info.tables.view.name.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) " +
-                "VALUES ('new', '2020-01-03')")
+              st.execute(s"INSERT INTO ${info.tables.view.name.qualified} (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}, geom) " +
+                "VALUES ('new', '2020-01-03', ST_GeomFromText('POINT(0 0)', 4326))")
               WithClose(st.executeQuery(s"SELECT count(*) FROM ${occupied.qualified}")) { rs =>
                 rs.next() must beTrue
                 rs.getInt(1) mustEqual 1
@@ -408,8 +409,8 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
                   val child = TableIdentifier(this.schema, parent.name.raw + f"_2020_01_01_$hour%02d").qualified
                   st.execute(s"CREATE TABLE $child PARTITION OF ${parent.name.qualified} " +
                     s"FOR VALUES FROM ('2020-01-01 $hour:00:00') TO ('2020-01-01 ${hour + 1}:00:00')")
-                  st.execute(s"INSERT INTO $child (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}) " +
-                    s"VALUES ('${parent.name.raw}_$hour', '2020-01-01 $hour:30:00')")
+                  st.execute(s"INSERT INTO $child (${info.cols.fid.quoted}, ${info.cols.dtg.quoted}, geom) " +
+                    s"VALUES ('${parent.name.raw}_$hour', '2020-01-01 $hour:30:00', ST_GeomFromText('POINT(0 0)', 4326))")
                 }
               }
               val view = info.tables.view.name.qualified

@@ -115,6 +115,18 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
       }
     }
 
+    "encode the geometry type for columns that are not null" in {
+      // note: the jdbc store pads the constraint with whitespace
+      foreach(Seq("geometry NOT NULL", "geometry NOT NULL ")) { column =>
+        val builder = new AttributeTypeBuilder().binding(classOf[Point]).nillable(false).minOccurs(1)
+        builder.crs(org.locationtech.geomesa.utils.geotools.CRS_EPSG_4326)
+        val attr = builder.buildDescriptor("geom")
+        val buf = new StringBuffer(s"""CREATE TABLE "test" ( "fid" character varying NOT NULL, "geom" $column""")
+        new PartitionedPostgisDialect(null).encodePostColumnCreateTable(attr, buf)
+        buf.toString mustEqual s"""CREATE TABLE "test" ( "fid" character varying NOT NULL, "geom" ${column.replace("geometry", "geometry (POINT, 4326)")}"""
+      }
+    }
+
     "list all the user data configs" in {
       // note: the list is maintained by hand, and is used to validate schema updates and to strip internal configs
       val fields = SftUserData.getClass.getDeclaredFields.toSeq.filter(_.getType == classOf[SftUserData[_]])

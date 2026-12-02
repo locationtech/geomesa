@@ -199,6 +199,22 @@ package object dialect {
   }
 
   /**
+   * Gets a plpgsql expression that marks the columns of a new partition as `NOT NULL`, so that the partition can
+   * be attached to its parent - partitions are created with `CREATE TABLE AS`, which doesn't copy any constraints.
+   *
+   * The expression evaluates to additional sub-commands (with a leading comma) for a dynamic `ALTER TABLE`
+   * statement, so that the columns are verified in the same table scan as any other constraints that are being
+   * added. The columns are looked up from the write ahead table, which is the template for all the partition
+   * tables - they aren't always reflected in the feature type, which is loaded from the main view.
+   *
+   * @param info type info
+   * @return
+   */
+  private[dialect] def notNullColumns(info: TypeInfo): String =
+    "(SELECT COALESCE(string_agg(', ALTER COLUMN ' || quote_ident(attname) || ' SET NOT NULL', '' ORDER BY attnum), '') " +
+        s"FROM pg_attribute WHERE attrelid = ${info.tables.writeAhead.name.asRegclass} AND attnotnull AND attnum > 0 AND NOT attisdropped)"
+
+  /**
    * Gets a statement that deletes rows from a table, if the table exists
    *
    * @param table table

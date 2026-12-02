@@ -102,6 +102,19 @@ from the connection pool at the same time, so the ``max connections`` data store
 any data store that is used for those operations - otherwise they will fail. Data stores that only read or write
 features are not affected.
 
+Partitioned PostGIS Default Geometry Required
+---------------------------------------------
+
+When a schema is created in the partitioned PostGIS data store, the column for the default geometry is now always
+``NOT NULL``, even if the attribute is nillable, and writing a feature without a default geometry will fail. Data
+that has no location should use a feature type without a geometry instead. Existing tables are not altered, so
+schemas created by earlier versions are not affected. See :ref:`postgis_default_geometry` for details.
+
+In earlier versions, a geometry that was explicitly declared as not nillable was created without its geometry type
+and SRID, and any attribute that was explicitly declared as not nillable would prevent data from being moved out of
+the write ahead tables. For existing schemas with such attributes, :ref:`postgis_partition_upgrade` will fix
+the partition maintenance procedures.
+
 ``AuthorizationsProvider`` API Update
 -------------------------------------
 

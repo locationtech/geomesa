@@ -191,7 +191,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |              EXECUTE 'ALTER TABLE  ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |                ' ADD CONSTRAINT ' || quote_ident(partition_name || '_constraint') ||
        |                ' CHECK ( ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
-       |                ' AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) || ' )';
+       |                ' AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) || ' )' || ${notNullColumns(info)};
        |            END IF;
        |            RAISE INFO '% Done writing % rows to partition %', timeofday()::timestamp, unsorted_count, partition_name;
        |

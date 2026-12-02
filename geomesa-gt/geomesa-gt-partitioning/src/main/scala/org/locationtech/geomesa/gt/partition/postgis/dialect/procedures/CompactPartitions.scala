@@ -94,7 +94,7 @@ object CompactPartitions extends SqlProcedure {
        |      EXECUTE 'ALTER TABLE  ${info.schema.quoted}.' || quote_ident(partition_name || '_tmp_sort') ||
        |        ' ADD CONSTRAINT ' || quote_ident(partition_name || '_constraint_tmp_sort') ||
        |        ' CHECK ( ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
-       |        ' AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) || ' )';
+       |        ' AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) || ' )' || ${notNullColumns(info)};
        |
        |      -- create indices before attaching to minimize time to attach, copied from PartitionTables code
        |${info.cols.filter(info.tables.mainPartitions.name).indices.map { index =>

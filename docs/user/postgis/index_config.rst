@@ -20,6 +20,28 @@ The default date attribute is the attribute that will be used for sorting data i
 
 The default date cannot be changed after the schema has been created.
 
+.. _postgis_default_geometry:
+
+Configuring the Default Geometry
+--------------------------------
+
+The default geometry is the attribute that will be used for sorting the data in each partition. A feature type's
+default geometry is required in every feature:
+
+* the column for the default geometry is always created as ``NOT NULL``, even if the attribute is nillable
+* the feature type returned by the data store reports the default geometry as required (i.e. not nillable)
+* writing a feature without a default geometry will fail, as will any insert or update made directly through SQL
+
+Any other geometry attributes may be ``null``, unless the attribute is explicitly declared as not nillable. For
+data that has no location, use a feature type without a geometry - see :ref:`postgis_no_geometry`.
+
+The requirement applies to schemas created with GeoMesa 6.0.0 or later. Existing tables are never altered, so a
+schema that was created by an earlier version keeps the constraints that it was created with, and is reported
+accordingly: its default geometry is only required if the attribute was explicitly declared as not nillable. This
+includes any new generations of the schema that are created by updating it - see :ref:`postgis_update_schema`.
+
+The default geometry cannot be changed after the schema has been created.
+
 .. _postgis_no_geometry:
 
 Feature Types Without a Geometry
@@ -31,9 +53,8 @@ A feature type must have a default date, but it does not have to have a geometry
 * the rows in each partition are sorted by date instead of by the default geometry
 * ``pg.partitions.dtg-index.covering`` has no effect, as there is no geometry to carry in the date index
 
-Use a feature type without a geometry for data that has no location. A feature type with a geometry should have
-a geometry in every feature: a geometry column is created as ``NOT NULL`` when its attribute is not nillable, and
-other parts of GeoMesa expect the default geometry to be populated.
+Use a feature type without a geometry for data that has no location. A feature type with a geometry must have
+a default geometry in every feature - see :ref:`postgis_default_geometry`.
 
 A geometry cannot be added to a feature type that was created without one - see :ref:`postgis_update_schema`.
 

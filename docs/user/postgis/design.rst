@@ -25,7 +25,8 @@ pruning. This allows massive data sets to be efficiently queried with temporal p
 queries may not perform well.
 
 A feature type does not have to have a geometry. Without one, the partitions are sorted by date and have no spatial
-index - see :ref:`postgis_no_geometry`.
+index - see :ref:`postgis_no_geometry`. If a feature type does have a geometry, then its default geometry is required
+in every feature - see :ref:`postgis_default_geometry`.
 
 .. _pg_partition_table_design:
 
