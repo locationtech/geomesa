@@ -170,7 +170,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |                ' SELECT * FROM ' || quote_ident(write_ahead.name) ||
        |                '   WHERE ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
        |                '     AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) ||
-       |                '   ORDER BY _st_sortablehash(${info.cols.geom.quoted})' ||
+       |                '   ORDER BY ${info.cols.sort}' ||
        |                '   ON CONFLICT DO NOTHING';
        |              GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |            ELSE
@@ -182,7 +182,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |                partition_tablespace || ' AS SELECT * FROM ' || quote_ident(write_ahead.name) ||
        |                '   WHERE ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
        |                '     AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) ||
-       |                '   ORDER BY _st_sortablehash(${info.cols.geom.quoted})';
+       |                '   ORDER BY ${info.cols.sort}';
        |              GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |              EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |                ' ADD CONSTRAINT ' || quote_ident(partition_name || '_pkey') ||

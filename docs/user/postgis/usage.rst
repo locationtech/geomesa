@@ -67,7 +67,8 @@ supported:
   be left unchanged.
 
 Re-ordering or renaming attributes, changing attribute types, and changing the default date or default geometry
-are not supported.
+are not supported. A geometry attribute cannot be added to a feature type that was created without a geometry -
+see :ref:`postgis_no_geometry`.
 
 Adding or Removing Attributes or Indices
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

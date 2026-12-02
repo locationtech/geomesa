@@ -24,6 +24,9 @@ queries, PostgreSQL will automatically skip over partitions that don't match the
 pruning. This allows massive data sets to be efficiently queried with temporal predicates, although non-temporal
 queries may not perform well.
 
+A feature type does not have to have a geometry. Without one, the partitions are sorted by date and have no spatial
+index - see :ref:`postgis_no_geometry`.
+
 .. _pg_partition_table_design:
 
 Table Design

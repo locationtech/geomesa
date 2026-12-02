@@ -82,6 +82,9 @@ import scala.util.control.NonFatal
  * that a feature type was created with is stored in the `pg.geom.col` user data, and this wrapper restores it in
  * the feature types and features that it returns, and in any filters that reference the default geometry.
  *
+ * A feature type doesn't have to have a geometry. Without one, the rows in each partition are sorted by date
+ * instead of by the default geometry, and a geometry can't be added to the feature type later.
+ *
  * For any type that has no physical `_vis` column (pre-existing schemas, or vis explicitly disabled), whose
  * name matches its view, and whose default geometry is the first geometry attribute, features are passed through
  * without being re-typed
@@ -897,10 +900,20 @@ object PartitionedPostgisDataStore extends LazyLogging {
     // note: when a feature type is loaded from the database, the default geometry will be the first geometry column,
     // so we use the default geometry that was recorded when the feature type was created, if available
     val geom = SftUserData.GeomField.get(existing).orElse(Option(existing.getGeometryDescriptor).map(_.getLocalName))
-    geom.foreach { geom =>
-      if (Option(updated.getGeometryDescriptor).forall(_.getLocalName != geom)) {
-        unsupported(s"Removing or changing the default geometry attribute is not supported: $geom")
-      }
+    geom match {
+      case Some(geom) =>
+        if (Option(updated.getGeometryDescriptor).forall(_.getLocalName != geom)) {
+          unsupported(s"Removing or changing the default geometry attribute is not supported: $geom")
+        }
+
+      case None =>
+        // a schema without a geometry is sorted by date - a geometry added later would have to be nillable, and would
+        // be null for all the existing features, while a default geometry is expected to be populated
+        val geoms = added.filter(updated.getDescriptor(_).isInstanceOf[GeometryDescriptor])
+        if (geoms.nonEmpty) {
+          unsupported(
+            s"Adding a geometry attribute to a schema that was created without one is not supported: ${geoms.mkString(", ")}")
+        }
     }
     SftUserData.DtgField.get(existing).foreach { dtg =>
       if (updated.getDescriptor(dtg) == null) {
