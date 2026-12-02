@@ -78,6 +78,8 @@ case class FileSystemStorage(
   import scala.collection.JavaConverters._
 
   val sft: SimpleFeatureType = SimpleFeatureTypes.immutable(schema.sft)
+  // index and name of the default geometry, if it's required in every feature
+  private val requiredGeometry: Option[(Int, String)] = schema.requiredGeometry.map(g => sft.indexOf(g) -> g)
   private[core] val partitionSpecId: Int = table.spec().specId()
   val sizer: FileSize = new FileSize(table)
   val metadata: DataFiles = new FsDataFiles()
@@ -357,6 +359,21 @@ case class FileSystemStorage(
   }
 
   /**
+   * Verifies that a feature has a default geometry, if it's required by the table. This should be checked before a
+   * feature is written, so that an invalid feature is rejected with a meaningful error, and without failing the
+   * transaction that it's being written in.
+   *
+   * @param feature feature being written
+   */
+  private[core] def requireGeometry(feature: SimpleFeature): Unit = {
+    requiredGeometry.foreach { case (i, name) =>
+      if (feature.getAttribute(i) == null) {
+        throw SimpleFeatureSchema.missingGeometry(feature, name)
+      }
+    }
+  }
+
+  /**
    * Creates a writer for a partition that adds its files to a transaction
    *
    * @param partition partition
@@ -564,6 +581,7 @@ case class FileSystemStorage(
         // check up front, so that an invalid feature is rejected without failing the transaction
         requireVisibilities(feature)
       }
+      requireGeometry(feature)
       try { delegate.write(feature) } catch {
         // the file may be missing features or have a partial write, so the transaction can't be committed
         case NonFatal(e) => transaction.failed(e); throw e

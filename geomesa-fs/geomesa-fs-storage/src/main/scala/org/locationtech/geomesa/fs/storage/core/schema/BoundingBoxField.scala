@@ -12,6 +12,7 @@ import org.apache.iceberg.expressions.{Expression, Expressions}
 import org.apache.iceberg.types.Types.{FloatType, NestedField, StructType}
 import org.apache.parquet.filter2.predicate.{FilterApi, FilterPredicate}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import org.apache.parquet.schema.Type.Repetition
 import org.apache.parquet.schema.{GroupType, Types}
 
 import java.util.concurrent.atomic.AtomicInteger
@@ -40,11 +41,12 @@ object BoundingBoxField {
    * The parquet schema for a bbox field
    *
    * @param geom geometry column name
+   * @param required whether the bbox is required, i.e. the geometry can't be null
    * @return
    */
-  def parquetSchema(geom: String): GroupType = {
+  def parquetSchema(geom: String, required: Boolean = false): GroupType = {
     val bbox = groupName(geom)
-    Types.optionalGroup()
+    Types.buildGroup(if (required) { Repetition.REQUIRED } else { Repetition.OPTIONAL })
       .required(PrimitiveTypeName.FLOAT).named(BoundingBoxField.XMin)
       .required(PrimitiveTypeName.FLOAT).named(BoundingBoxField.YMin)
       .required(PrimitiveTypeName.FLOAT).named(BoundingBoxField.XMax)
@@ -56,11 +58,14 @@ object BoundingBoxField {
    * The iceberg schema for a bbox field
    *
    * @param geom geometry column name
+   * @param fieldIds ids for the bbox field and its nested fields
+   * @param required whether the bbox is required, i.e. the geometry can't be null
    * @return
    */
-  def icebergSchema(geom: String, fieldIds: AtomicInteger): NestedField = {
+  def icebergSchema(geom: String, fieldIds: AtomicInteger, required: Boolean = false): NestedField = {
     val bbox = groupName(geom)
-    NestedField.optional(bbox).withId(fieldIds.getAndIncrement()).ofType(StructType.of(
+    val field = if (required) { NestedField.required(bbox) } else { NestedField.optional(bbox) }
+    field.withId(fieldIds.getAndIncrement()).ofType(StructType.of(
       NestedField.required(BoundingBoxField.XMin).withId(fieldIds.getAndIncrement()).ofType(FloatType.get()).build(),
       NestedField.required(BoundingBoxField.YMin).withId(fieldIds.getAndIncrement()).ofType(FloatType.get()).build(),
       NestedField.required(BoundingBoxField.XMax).withId(fieldIds.getAndIncrement()).ofType(FloatType.get()).build(),

@@ -28,9 +28,10 @@ object GeometrySchema {
      * Create a builder for a parquet geometry field
      *
      * @param binding geometry type
+     * @param repetition whether the geometry is optional or required
      * @return
      */
-    def schema(binding: ObjectType): Types.Builder[_, _ <: Type]
+    def schema(binding: ObjectType, repetition: Repetition = Repetition.OPTIONAL): Types.Builder[_, _ <: Type]
   }
 
   object GeometryEncoding {
@@ -48,42 +49,42 @@ object GeometrySchema {
     }
 
     case object GeoParquetNative extends GeometryEncoding {
-      override def schema(binding: ObjectType): Types.Builder[_, _ <: Type] = {
+      override def schema(binding: ObjectType, repetition: Repetition): Types.Builder[_, _ <: Type] = {
         binding match {
           case ObjectType.POINT =>
-            Types.optionalGroup()
+            Types.buildGroup(repetition)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnX)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.LINESTRING =>
             // TODO do we need multiple levels of nesting field ids???
-            Types.optionalList()
+            Types.list(repetition)
               .requiredGroupElement() // the coordinate
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnX)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.MULTIPOINT =>
-            Types.optionalList
+            Types.list(repetition)
               .requiredGroupElement() // the coordinate
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnX)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.POLYGON =>
-            Types.optionalList
+            Types.list(repetition)
               .requiredListElement() // the coordinates of one ring
               .requiredGroupElement() // the coordinate
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnX)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.MULTILINESTRING =>
-            Types.optionalList
+            Types.list(repetition)
               .requiredListElement() // the coordinates of one line string
               .requiredGroupElement() // the coordinate
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnX)
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.MULTIPOLYGON =>
-            Types.optionalList
+            Types.list(repetition)
               .requiredListElement() // the rings of the MultiPolygon
               .requiredListElement() // the coordinates of one ring
               .requiredGroupElement() // the coordinate
@@ -91,17 +92,17 @@ object GeometrySchema {
               .required(PrimitiveTypeName.DOUBLE).named(GeometryColumnY)
 
           case ObjectType.GEOMETRY_COLLECTION =>
-            Types.primitive(PrimitiveTypeName.BINARY, Repetition.OPTIONAL)
+            Types.primitive(PrimitiveTypeName.BINARY, repetition)
 
           case ObjectType.GEOMETRY =>
-            Types.primitive(PrimitiveTypeName.BINARY, Repetition.OPTIONAL)
+            Types.primitive(PrimitiveTypeName.BINARY, repetition)
         }
       }
     }
 
     case object GeoParquetWkb extends GeometryEncoding {
-      override def schema(binding: ObjectType): Types.Builder[_, _ <: Type] =
-        Types.primitive(PrimitiveTypeName.BINARY, Repetition.OPTIONAL)
+      override def schema(binding: ObjectType, repetition: Repetition): Types.Builder[_, _ <: Type] =
+        Types.primitive(PrimitiveTypeName.BINARY, repetition)
     }
   }
 }

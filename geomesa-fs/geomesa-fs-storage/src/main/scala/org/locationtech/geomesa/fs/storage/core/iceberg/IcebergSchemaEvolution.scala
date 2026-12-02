@@ -412,7 +412,8 @@ object IcebergSchemaEvolution {
     sftBuilder.setName("")
     sftBuilder.add(column)
     val sft = sftBuilder.buildFeatureType()
-    SimpleFeatureIcebergSchema.create(sft).columns().asScala.drop(2).toSeq // drop fid + vis
+    // note: columns can only be added as optional, so don't require the geometry even though it's the default for this sft
+    SimpleFeatureIcebergSchema.create(sft, requireDefaultGeometry = false).columns().asScala.drop(2).toSeq // drop fid + vis
   }
 
   private def bloomFilterKeys(attribute: String): Seq[String] =

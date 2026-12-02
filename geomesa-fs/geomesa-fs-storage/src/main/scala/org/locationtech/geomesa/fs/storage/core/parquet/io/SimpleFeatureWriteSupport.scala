@@ -109,7 +109,27 @@ object SimpleFeatureWriteSupport {
       }
     }
 
+    // index of the geometry attribute that's required in every feature, or -1
+    // note: a geometry is always written along with the fields derived from it, so they're required together
+    private val requiredGeometry = {
+      var index = 2
+      var required = -1
+      var i = 0
+      while (i < attributes.length) {
+        if (attributes(i).numFields == 3 && schema.messageType.getType(index).isRepetition(Type.Repetition.REQUIRED)) {
+          required = i
+        }
+        index += attributes(i).numFields
+        i += 1
+      }
+      required
+    }
+
     def write(consumer: RecordConsumer, value: SimpleFeature): Unit = {
+      // check up front, so that we fail with a meaningful error, before we've started writing the record
+      if (requiredGeometry != -1 && value.getAttribute(requiredGeometry) == null) {
+        throw SimpleFeatureSchema.missingGeometry(value, schema.sft.getDescriptor(requiredGeometry).getLocalName)
+      }
       consumer.startMessage()
       fids.apply(consumer, value.getID)
       if (vis != null) {

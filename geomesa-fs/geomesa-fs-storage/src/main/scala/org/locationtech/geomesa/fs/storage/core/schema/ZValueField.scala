@@ -10,6 +10,7 @@ package org.locationtech.geomesa.fs.storage.core.schema
 
 import org.apache.iceberg.types.Types.{NestedField, StringType}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import org.apache.parquet.schema.Type.Repetition
 import org.apache.parquet.schema.{LogicalTypeAnnotation, PrimitiveType, Types}
 import org.locationtech.geomesa.utils.geotools.ObjectType
 import org.locationtech.geomesa.utils.geotools.ObjectType.ObjectType
@@ -45,20 +46,37 @@ object ZValueField {
    *
    * @param geom geometry column name
    * @param geometryType geom type
+   * @param required whether the z-value is required, i.e. the geometry can't be null
    * @return
    */
-  def parquetSchema(geom: String, geometryType: ObjectType): PrimitiveType =
-    Types.optional(PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named(name(geom, geometryType))
+  def parquetSchema(geom: String, geometryType: ObjectType, required: Boolean = false): PrimitiveType = {
+    val repetition = if (required) { Repetition.REQUIRED } else { Repetition.OPTIONAL }
+    Types.primitive(PrimitiveTypeName.BINARY, repetition).as(LogicalTypeAnnotation.stringType()).named(name(geom, geometryType))
+  }
 
   /**
    * The iceberg schema for a z-value field
    *
    * @param geom geometry column name
    * @param geometryType geom type
+   * @param fieldIds ids for the z-value field
+   * @param required whether the z-value is required, i.e. the geometry can't be null
    * @return
    */
-  def icebergSchema(geom: String, geometryType: ObjectType, fieldIds: AtomicInteger): NestedField =
-    NestedField.optional(name(geom, geometryType)).withId(fieldIds.getAndIncrement()).ofType(StringType.get()).build()
+  def icebergSchema(geom: String, geometryType: ObjectType, fieldIds: AtomicInteger, required: Boolean = false): NestedField = {
+    val z = name(geom, geometryType)
+    val field = if (required) { NestedField.required(z) } else { NestedField.optional(z) }
+    field.withId(fieldIds.getAndIncrement()).ofType(StringType.get()).build()
+  }
+
+  /**
+   * Gets the column name for the z-value field of a geometry
+   *
+   * @param geom geometry column name
+   * @param geometryType geom type
+   * @return
+   */
+  def fieldName(geom: String, geometryType: ObjectType): String = name(geom, geometryType)
 
   private def name(geom: String, geometryType: ObjectType): String = geometryType match {
     case ObjectType.POINT => z2FieldName(geom)

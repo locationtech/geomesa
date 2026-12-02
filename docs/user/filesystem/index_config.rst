@@ -119,6 +119,30 @@ The top-level element in the Avro schema must be a record, array or map type.
 
     Any values that do not match the structural type schema will not be persisted.
 
+.. _fsds_default_geometry:
+
+Configuring the Default Geometry
+--------------------------------
+
+A feature type does not have to have a geometry, but if it does, then its default geometry is required in every
+feature. When a schema is created, the column for the default geometry is declared as required in the Iceberg table
+schema, along with the bounding box and Z-index columns that are derived from it (see :ref:`trino_companion_columns`),
+regardless of whether the attribute is nillable. The Parquet files written for the table declare the same columns as
+required. As a result:
+
+* the feature type returned by the data store reports the default geometry as required (i.e. not nillable)
+* writing a feature without a default geometry will fail, with an error identifying the feature and the attribute
+* other query engines can rely on the default geometry, its bounding box and its Z-index being populated in every row
+
+Any other geometry attributes may be ``null``, in which case their bounding box and Z-index are ``null`` as well.
+For data that has no location, use a feature type without a geometry.
+
+The requirement applies to schemas created with GeoMesa 6.0.0 or later. Existing tables are never altered, as Iceberg
+does not allow an optional column to be made required, so a table that was created with an optional default geometry
+keeps accepting features without one, and its feature type is reported accordingly. Updating a schema does not change
+whether its default geometry is required. A geometry that is added to an existing schema is always optional, as
+the existing features don't have a value for it.
+
 Configuring Geometry Encoding
 -----------------------------
 

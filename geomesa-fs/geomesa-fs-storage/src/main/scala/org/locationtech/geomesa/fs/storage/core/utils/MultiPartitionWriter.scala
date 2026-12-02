@@ -29,7 +29,11 @@ class MultiPartitionWriter(storage: FileSystemStorage, transaction: TableTransac
 
   transaction.opened()
 
-  override def write(feature: SimpleFeature): Unit = apply(feature)
+  override def write(feature: SimpleFeature): Unit = {
+    // check up front, as a spatial partition can't be determined without a geometry
+    storage.requireGeometry(feature)
+    apply(feature)
+  }
 
   override def size: Long = throw new UnsupportedOperationException("MultiPartitionWriter creates multiple files")
 

@@ -11,10 +11,12 @@ package org.locationtech.geomesa.fs.data
 import com.google.gson.JsonParser
 import com.typesafe.scalalogging.LazyLogging
 import org.geotools.api.data.{DataStoreFinder, Query, SimpleFeatureStore, Transaction}
+import org.geotools.api.feature.`type`.AttributeDescriptor
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
 import org.geotools.api.filter.sort.SortOrder
 import org.geotools.data.DefaultTransaction
+import org.geotools.data.collection.ListFeatureCollection
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.geometry.jts.ReferencedEnvelope
 import org.locationtech.geomesa.features.ScalaSimpleFeature
@@ -160,6 +162,64 @@ class FileSystemDataStoreTest extends SpecificationWithJUnit with FsContainerTes
         minMaxDtg must not(beNull)
         minMaxDtg.min mustEqual features.head.getAttribute("dtg")
         minMaxDtg.max mustEqual features(2).getAttribute("dtg") // dates are modulo 3
+      }
+    }
+
+    "require the default geometry in every feature" in {
+      def nullable(d: AttributeDescriptor): Boolean = d.getMinOccurs <= 0 || d.isNillable
+      // note: attributes created from a spec string are nillable
+      nullable(sft.getGeometryDescriptor) must beTrue
+      val params = newParams()
+      WithClose(DataStoreFinder.getDataStore(params.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        ds.createSchema(sft)
+        def verify(sft: SimpleFeatureType): MatchResult[Any] = {
+          sft.getGeometryDescriptor.getLocalName mustEqual "geom"
+          nullable(sft.getGeometryDescriptor) must beFalse
+          foreach(Seq("name", "age", "dtg"))(a => nullable(sft.getDescriptor(a)) must beTrue)
+        }
+        verify(ds.getSchema(sft.getTypeName))
+        verify(ds.getFeatureSource(sft.getTypeName).getSchema)
+        WithClose(DataStoreFinder.getDataStore(params.asJava))(ds2 => verify(ds2.getSchema(sft.getTypeName)))
+
+        val missing = ScalaSimpleFeature.copy(features.head)
+        missing.setId("missing")
+        missing.setAttribute("geom", null)
+        WithClose(ds.getFeatureWriterAppend(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+          verify(writer.getFeatureType)
+          FeatureUtils.write(writer, features.head, useProvidedFid = true)
+          FeatureUtils.write(writer, missing, useProvidedFid = true) must throwAn[IllegalArgumentException].like { case e =>
+            e.getMessage must contain("'missing'")
+            e.getMessage must contain("'geom'")
+          }
+          features.tail.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+        }
+        val fs = ds.getFeatureSource(sft.getTypeName)
+        fs.asInstanceOf[SimpleFeatureStore].addFeatures(new ListFeatureCollection(sft, missing)) must throwAn[Exception]
+
+        def results(): List[SimpleFeature] =
+          CloseableIterator(fs.getFeatures(new Query(sft.getTypeName)).features()).map(ScalaSimpleFeature.copy).toList.sortBy(_.getID)
+        results() mustEqual features
+        foreach(results())(f => verify(f.getFeatureType))
+
+        // an existing feature can't be updated to remove the geometry
+        WithClose(ds.getFeatureWriter(sft.getTypeName, ECQL.toFilter("IN ('0', '1')"), Transaction.AUTO_COMMIT)) { writer =>
+          while (writer.hasNext) {
+            val feature = writer.next()
+            if (feature.getID == "0") {
+              feature.setAttribute("geom", null)
+              writer.write() must throwAn[IllegalArgumentException]
+            } else {
+              feature.setAttribute("name", "updated")
+              writer.write()
+            }
+          }
+        }
+        results().map(_.getAttribute("name")) mustEqual Seq("test0", "updated") ++ features.drop(2).map(_.getAttribute("name"))
+        foreach(results())(_.getDefaultGeometry must not(beNull))
+        // updating the schema doesn't remove the requirement
+        ds.update(sft.getTypeName).columns().add(SimpleFeatureTypes.createDescriptor("height:Float")).apply()
+        verify(ds.getSchema(sft.getTypeName))
+        ds.getSchema(sft.getTypeName).getDescriptor("height") must not(beNull)
       }
     }
 

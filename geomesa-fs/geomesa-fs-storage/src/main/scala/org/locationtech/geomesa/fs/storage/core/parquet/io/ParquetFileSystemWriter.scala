@@ -28,7 +28,7 @@ import org.locationtech.geomesa.fs.storage.core.observer.FileSystemObserverFacto
 import org.locationtech.geomesa.fs.storage.core.parquet.io.ParquetFileSystemWriter.FileOutput
 import org.locationtech.geomesa.fs.storage.core.parquet.s3.S3OutputFile
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.SimpleFeatureParquetSchema
-import org.locationtech.geomesa.fs.storage.core.schema.SimpleFeatureSchema
+import org.locationtech.geomesa.fs.storage.core.schema.{ColumnName, SimpleFeatureSchema}
 import org.locationtech.geomesa.security.VisibilityChecker
 import org.locationtech.geomesa.utils.io.CloseQuietly
 import org.locationtech.geomesa.utils.text.Suffixes
@@ -92,7 +92,9 @@ object ParquetFileSystemWriter extends LazyLogging {
     // stamp the written parquet files with the table's iceberg field ids (by name) so reads resolve by id
     val nameMapping = Map(SimpleFeatureSchema.IcebergNameMappingKey -> NameMappingParser.toJson(MappingUtil.create(schema.schema)))
     val sft = SimpleFeatureParquetSchema.sftConf(schema.sft)
-    apply(conf ++ nameMapping ++ sft, IcebergOutput(io, file), observer, schema.sft.isVisibilityRequired)
+    // declare the default geometry (and the fields derived from it) as required, if they are required in the table
+    val geom = schema.requiredGeometry.map(g => SimpleFeatureSchema.RequiredGeometryKey -> ColumnName.encode(g)).toMap
+    apply(conf ++ nameMapping ++ sft ++ geom, IcebergOutput(io, file), observer, schema.sft.isVisibilityRequired)
   }
 
   /**
