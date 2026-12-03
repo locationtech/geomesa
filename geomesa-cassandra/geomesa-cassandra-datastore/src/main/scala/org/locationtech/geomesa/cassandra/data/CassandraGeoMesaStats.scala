@@ -17,7 +17,6 @@ import org.locationtech.geomesa.index.stats.GeoMesaStats.{GeoMesaStatWriter, Sta
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.{StatsMetadataSerializer, WritableStat}
 import org.locationtech.geomesa.index.stats.{MetadataBackedStats, NoopStatUpdater, Stat}
 import org.locationtech.geomesa.utils.geotools.GeoToolsDateFormat
-import org.locationtech.geomesa.utils.io.WithClose
 
 import java.nio.ByteBuffer
 import java.time.{Instant, ZoneOffset}
@@ -36,12 +35,8 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
 
   override val writer: GeoMesaStatWriter = new CassandraStatWriter()
 
-  // keys written by the current analyze call, used to remove stats that are no longer present in the data
-  private val analyzed = new ThreadLocal[scala.collection.mutable.Set[String]]()
-
   override protected def write(typeName: String, stats: Seq[WritableStat]): Unit = {
     // stats are only written by analyze, which overwrites any existing values
-    Option(analyzed.get).foreach(_ ++= stats.map(_.key))
     metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap)
   }
 
@@ -53,16 +48,7 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
         logger.warn(s"Stats are disabled for schema '${sft.getTypeName}' - skipping analysis")
         Seq.empty
       } else {
-        val existing = metadata.keys(sft.getTypeName)
-        val written = scala.collection.mutable.Set.empty[String]
-        analyzed.set(written)
-        val stats = try { super.analyze(sft) } finally { analyzed.remove() }
-        // remove stats that weren't written, e.g. all features were deleted or expired, or the time
-        // periods of the per-week stats no longer have any data
-        val stale = existing.filterNot(written.contains)
-        if (stale.nonEmpty) {
-          metadata.remove(sft.getTypeName, stale)
-        }
+        val stats = super.analyze(sft)
         // mark the stats as complete, i.e. calculated from the full data set
         val date = GeoToolsDateFormat.format(Instant.now().atZone(ZoneOffset.UTC))
         ds.metadata.insert(sft.getTypeName, CassandraGeoMesaStats.StatsAnalyzedKey, date)
@@ -118,15 +104,6 @@ object CassandraGeoMesaStats {
       buffer.duplicate().get(bytes)
       bytes
     }
-
-    /**
-     * Gets the keys of all stats stored for a schema, without deserializing them
-     *
-     * @param typeName simple feature type name
-     * @return
-     */
-    def keys(typeName: String): Seq[String] =
-      if (!checkIfTableExists) { Seq.empty } else { WithClose(scanValues(typeName))(_.map(_._1).toList) }
 
     override protected def writeStatement(statement: SimpleStatement): SimpleStatement =
       statement.setConsistencyLevel(ConsistencyLevel.LOCAL_QUORUM)
