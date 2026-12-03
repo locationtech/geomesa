@@ -11,10 +11,12 @@ package org.locationtech.geomesa.gt.partition.postgis
 import org.geotools.api.data._
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.data.DefaultTransaction
+import org.geotools.data.collection.ListFeatureCollection
 import org.geotools.filter.text.ecql.ECQL
 import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.gt.partition.postgis.dialect._
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
+import org.locationtech.geomesa.security.SecurityUtils
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.WithClose
@@ -92,6 +94,15 @@ class PartitionedPostgisDataStoreNotNullTest extends TestWithSharedPostgisContai
     strings(cx,
       "SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid " +
           s"WHERE i.inhparent = ${table.name.asRegclass} ORDER BY 1")
+
+  // the names of the tables that hold rows for a feature type, including the current write ahead partition
+  private def tables(cx: Connection, info: TypeInfo): Seq[String] = {
+    val parents =
+      Seq(info.tables.writeAhead, info.tables.writeAheadPartitions, info.tables.mainPartitions, info.tables.spillPartitions)
+    val writes = children(cx, info.tables.writeAhead)
+    writes must not(beEmpty)
+    parents.map(_.name.raw) ++ writes
+  }
 
   private def nillable(sft: SimpleFeatureType): Map[String, Boolean] =
     sft.getAttributeDescriptors.asScala.map(d => d.getLocalName -> d.isNillable).toMap
@@ -490,6 +501,177 @@ class PartitionedPostgisDataStoreNotNullTest extends TestWithSharedPostgisContai
           current.modifyFeatures(Array("name", "age"), Array[AnyRef]("name3", Int.box(10)), ECQL.toFilter("IN('fid3')"))
           query(ds, typeName, "name IS NULL").map(_.getID) mustEqual Seq("fid1")
           query(ds, typeName, "age = 10").map(_.getAttribute("name")) mustEqual Seq("name3")
+        }
+      }
+    }
+
+    "report non-nillable attributes in feature sources, readers and writers" in {
+      WithClose(datastore()) { ds =>
+        testSchema(ds, "not-null-types", notNullSpec) { sft =>
+          val typeName = sft.getTypeName
+          write(ds, typeName, Seq.tabulate(3)(feature(sft, _)))
+          def verify(ds: DataStore): org.specs2.execute.Result = {
+            nillable(ds.getFeatureSource(typeName).getSchema) mustEqual expectedNillable
+            nillable(ds.getFeatureSource(typeName).getFeatures.getSchema) mustEqual expectedNillable
+            WithClose(ds.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)) { writer =>
+              nillable(writer.getFeatureType) mustEqual expectedNillable
+            }
+            WithClose(ds.getFeatureWriter(typeName, Transaction.AUTO_COMMIT)) { writer =>
+              nillable(writer.getFeatureType) mustEqual expectedNillable
+            }
+            val results = query(ds, typeName)
+            results must haveLength(3)
+            foreach(results)(f => nillable(f.getFeatureType) mustEqual expectedNillable)
+          }
+          verify(ds)
+          // verify that the flags are loaded from the database, and not just cached
+          WithClose(datastore())(verify)
+        }
+      }
+    }
+
+    "enforce non-nillable attributes with visibilities" in {
+      WithClose(datastore()) { ds =>
+        testSchema(ds, "not-null-vis", s"$notNullSpec,pg.vis.enabled=true") { sft =>
+          val typeName = sft.getTypeName
+          sft.indexOf(PartitionedPostgisDialect.VisCol) mustEqual -1
+          nillable(sft) mustEqual expectedNillable
+          nillable(ds.getFeatureSource(typeName).getSchema) mustEqual expectedNillable
+          val info = TypeInfo(this.schema, sft)
+          def visible(i: Int): ScalaSimpleFeature = {
+            val f = feature(sft, i)
+            SecurityUtils.setFeatureVisibility(f, "user")
+            f
+          }
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            // note: the visibility column is not affected
+            foreach(tables(cx, info))(table => notNullColumns(cx, table) mustEqual required)
+            write(ds, typeName, Seq.tabulate(3)(visible))
+            foreach(required) { name =>
+              val invalid = visible(5)
+              invalid.setAttribute(name, null)
+              write(ds, typeName, Seq(invalid)) must throwAn[Exception]
+            }
+            count(cx, info.tables.writeAhead) mustEqual 3
+          }
+        }
+      }
+    }
+
+    "reject null values written through a feature store" in {
+      WithClose(datastore()) { ds =>
+        testSchema(ds, "not-null-store", notNullSpec) { sft =>
+          val typeName = sft.getTypeName
+          val store = ds.getFeatureSource(typeName)
+          foreach(required) { name =>
+            val invalid = feature(sft, 5)
+            invalid.setAttribute(name, null)
+            store.addFeatures(new ListFeatureCollection(sft, Seq[SimpleFeature](invalid).asJava)) must throwAn[Exception]
+          }
+          query(ds, typeName) must beEmpty
+          val valid = Seq.tabulate[SimpleFeature](3)(feature(sft, _))
+          // nillable attributes can still be null
+          valid.head.setAttribute("age", null)
+          store.addFeatures(new ListFeatureCollection(sft, valid.asJava))
+          query(ds, typeName).map(_.getAttribute("name")) must containTheSameElementsAs(Seq("name0", "name1", "name2"))
+          query(ds, typeName, "age IS NULL").map(_.getAttribute("name")) mustEqual Seq("name0")
+        }
+      }
+    }
+
+    "retain not null columns when upgrading or renaming a schema" in {
+      WithClose(datastore()) { ds =>
+        val sft = this.sft("not-null-upgrade", notNullSpec)
+        this.sft("not-null-upgrade-renamed") // reserve the name
+        ds.createSchema(sft)
+        var typeName = sft.getTypeName
+        try {
+          val info = TypeInfo(this.schema, ds.getSchema(typeName))
+          def verify(): org.specs2.execute.Result = {
+            val schema = ds.getSchema(typeName)
+            nillable(schema) mustEqual expectedNillable
+            nillable(ds.getFeatureSource(typeName).getSchema) mustEqual expectedNillable
+            // the existing tables are still used
+            ds.getCurrentView(typeName) mustEqual sft.getTypeName
+            WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+              foreach(tables(cx, info))(table => notNullColumns(cx, table) mustEqual required)
+            }
+            foreach(required) { name =>
+              val invalid = feature(schema, 5)
+              invalid.setAttribute(name, null)
+              write(ds, typeName, Seq(invalid)) must throwAn[Exception]
+            }
+            query(ds, typeName) must beEmpty
+          }
+          verify()
+          // note: all the attributes are nillable in the feature type passed in, but attributes are ignored in an upgrade
+          ds.upgrade(SimpleFeatureTypes.createType(typeName, s"${attributes.replace(":nillable=false", "")};$userData"))
+          verify()
+          // rename
+          val renamed = SimpleFeatureTypes.createType(s"$typeName-renamed", notNullSpec)
+          ds.updateSchema(typeName, renamed)
+          typeName = renamed.getTypeName
+          verify()
+        } finally {
+          ds.removeSchema(typeName)
+        }
+      }
+    }
+
+    "require geometries other than the default geometry" in {
+      val geoms = Seq(
+        "not-null-geom-after"  -> "*geom:Point:srid=4326,other:Point:srid=4326:nillable=false",
+        "not-null-geom-before" -> "other:Point:srid=4326:nillable=false,*geom:Point:srid=4326"
+      )
+      foreach(geoms) { case (name, geoms) =>
+        WithClose(datastore()) { ds =>
+          testSchema(ds, name, s"name:String,age:Int,dtg:Date,$geoms;$userData") { sft =>
+            val typeName = sft.getTypeName
+            sft.getGeometryDescriptor.getLocalName mustEqual "geom"
+            nillable(sft) mustEqual Map("name" -> true, "age" -> true, "dtg" -> true, "geom" -> true, "other" -> false)
+            nillable(ds.getFeatureSource(typeName).getSchema) mustEqual nillable(sft)
+            val info = TypeInfo(this.schema, sft)
+            // a feature with both geometries
+            def feature(i: Int): ScalaSimpleFeature = {
+              val f = this.feature(sft, i)
+              f.setAttribute("other", f.getAttribute("geom"))
+              f
+            }
+            WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+              notNullColumns(cx, info.tables.writeAhead.name.raw) mustEqual Seq("other")
+              foreach(tables(cx, info).drop(1))(table => notNullColumns(cx, table) mustEqual Seq("dtg", "other"))
+              val columnType = strings(cx,
+                "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a " +
+                    s"WHERE a.attrelid = ${info.tables.writeAhead.name.asRegclass} AND a.attname = 'other'")
+              columnType mustEqual Seq("geometry(Point,4326)")
+
+              val invalid = feature(10)
+              invalid.setAttribute("other", null)
+              write(ds, typeName, Seq(invalid)) must throwAn[Exception]
+              query(ds, typeName) must beEmpty
+
+              // the default geometry isn't required
+              val features = Seq.tabulate(10)(feature)
+              features.head.setAttribute("geom", null)
+              write(ds, typeName, features)
+
+              // partitions can be created with the constraint
+              WithClose(cx.prepareCall(s"call ${RollWriteAheadLog.name(info).quoted}();"))(_.execute())
+              WithClose(cx.prepareCall(s"call ${PartitionMaintenance.name(info).quoted}();"))(_.execute())
+              count(cx, info.tables.writeAhead) mustEqual 0
+              count(cx, info.tables.mainPartitions) must beGreaterThan(0)
+              val partitions = Seq(info.tables.writeAheadPartitions, info.tables.mainPartitions).flatMap(children(cx, _))
+              partitions must not(beEmpty)
+              foreach(partitions)(table => notNullColumns(cx, table) mustEqual Seq("dtg", "other"))
+            }
+            val results = query(ds, typeName)
+            results.map(_.getID) mustEqual Seq.tabulate(10)(i => s"fid$i")
+            foreach(results) { f =>
+              f.getAttribute("other") must not(beNull)
+              f.getDefaultGeometry mustEqual f.getAttribute("geom")
+            }
+            query(ds, typeName, "geom IS NULL").map(_.getID) mustEqual Seq("fid0")
+          }
         }
       }
     }
