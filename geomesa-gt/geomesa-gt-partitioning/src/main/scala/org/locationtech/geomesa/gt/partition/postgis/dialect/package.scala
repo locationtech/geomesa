@@ -199,6 +199,18 @@ package object dialect {
   }
 
   /**
+   * A sql predicate that selects the `NOT NULL` columns of a table from `pg_catalog.pg_attribute`
+   *
+   * @param regclass a sql expression that evaluates to the `regclass` of the table
+   * @param excluding columns to exclude
+   * @return
+   */
+  private[dialect] def notNullColumns(regclass: String, excluding: SqlIdentifier*): String = {
+    val exclude = if (excluding.isEmpty) { "" } else { excluding.map(_.asLiteral).mkString(" AND attname NOT IN (", ", ", ")") }
+    s"attrelid = $regclass AND attnum > 0 AND NOT attisdropped AND attnotnull$exclude"
+  }
+
+  /**
    * Gets a statement that deletes rows from a table, if the table exists
    *
    * @param table table
@@ -233,7 +245,35 @@ package object dialect {
       partitions: PartitionInfo,
       userData: Map[String, String] = Map.empty,
       previous: Option[TypeInfo] = None,
-    )
+    ) {
+
+    /**
+     * A pl/pgsql expression that evaluates to the `ALTER TABLE` actions required to mark the columns of a new
+     * partition as `NOT NULL`. Each action is prefixed with a comma, so that the result can be appended to another
+     * action - if there aren't any columns to mark, the result is an empty string.
+     *
+     * Partitions are created through `CREATE TABLE AS`, which doesn't copy any constraints, but a partition can only
+     * be attached if it has all the `NOT NULL` constraints of its parent. The columns are looked up from the parent
+     * when the expression is evaluated, so that the partition always matches the table that it's being attached to.
+     * The primary key columns are skipped, as they're marked when the primary key is added.
+     *
+     * @param parent a pl/pgsql expression that evaluates to the `regclass` of the table that the partition
+     *               will be attached to
+     */
+    def setNotNull(parent: String): String =
+      s"""COALESCE((
+         |  SELECT string_agg(', ALTER COLUMN ' || quote_ident(attname) || ' SET NOT NULL', '' ORDER BY attnum)
+         |    FROM pg_catalog.pg_attribute
+         |    WHERE ${notNullColumns(parent, cols.fid, cols.dtg)}
+         |), '')""".stripMargin
+
+    /**
+     * A pl/pgsql expression that evaluates to the `regclass` of one of the partitioned tables for this type
+     *
+     * @param table name of a pl/pgsql variable that holds the unqualified, unescaped name of the table
+     */
+    def regclass(table: String): String = s"format('%I.%I', ${schema.asLiteral}, $table)::regclass"
+  }
 
   object TypeInfo {
 

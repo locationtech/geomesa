@@ -19,7 +19,7 @@ import org.geotools.geometry.jts._
 import org.geotools.jdbc.JDBCDataStore
 import org.geotools.referencing.CRS
 import org.geotools.util.factory.Hints
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, getIndexedColumns}
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, getColumnFlags}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.filter.SplitFilterVisitor
 import org.locationtech.geomesa.gt.partition.postgis.dialect.functions.{LogCleaner, TruncateToPartition, TruncateToTenMinutes}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
@@ -201,7 +201,19 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
    * @return
    */
   def indexedColumns(schemaName: String, sft: SimpleFeatureType, cx: Connection): Seq[String] =
-    getIndexedColumns(cx, TypeInfo(schemaName, sft)).get
+    getColumnFlags(cx, TypeInfo(schemaName, sft)).get.indexed
+
+  /**
+   * Gets the names of the attributes that are backed by a 'not null' column in the write ahead table for a
+   * feature type
+   *
+   * @param schemaName database schema
+   * @param sft feature type, as loaded from the jdbc store (i.e. named for its main view)
+   * @param cx connection
+   * @return
+   */
+  def notNullColumns(schemaName: String, sft: SimpleFeatureType, cx: Connection): Seq[String] =
+    getColumnFlags(cx, TypeInfo(schemaName, sft)).get.notNull
 
   /**
    * Sets the feature type name that is exposed for a view
@@ -524,10 +536,18 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
       legacyDefaultGeometry(sft, schemaName, cx).foreach(sft.getUserData.put(SftUserData.GeomField.key, _))
     }
 
-    // populate flags on indexed attributes
-    getIndexedColumns(cx, TypeInfo(schemaName, sft)) match {
-      case Success(cols) =>
-        cols.foreach { col =>
+    getColumnFlags(cx, TypeInfo(schemaName, sft)) match {
+      case Success(flags) =>
+        // flag any non-nillable attributes - the main view doesn't expose 'not null' constraints, so the jdbc store
+        // creates every attribute as nillable, and attribute descriptors can't be modified once they've been created
+        flags.notNull.foreach { col =>
+          val i = sft.indexOf(col)
+          if (i != -1) {
+            sft.getDescriptor(i).getUserData.put(PartitionedPostgisDialect.NotNull, "true")
+          }
+        }
+        // populate flags on indexed attributes
+        flags.indexed.foreach { col =>
           val i = sft.indexOf(col)
           if (i == -1) {
             logger.debug(
@@ -537,7 +557,9 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
           }
         }
 
-      case Failure(e) => logger.warn(s"Error loading indexed columns for feature type ${sft.getTypeName}:", e)
+      // note: the flags are verified against the database before they're used to update a schema
+      case Failure(e) =>
+        logger.warn(s"Error loading not null and indexed columns for feature type ${sft.getTypeName}:", e)
     }
   }
 
@@ -602,12 +624,27 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
 
   override def encodePostColumnCreateTable(att: AttributeDescriptor, sql: StringBuffer): Unit = {
     import PartitionedPostgisDialect.GeometryAttributeConversions
+
+    // the end of the column type - the jdbc store appends any 'not null' constraint before it calls this method
+    val end = {
+      var end = sql.length()
+      def trim(): Unit = while (end > 0 && Character.isWhitespace(sql.charAt(end - 1))) { end -= 1 }
+      trim()
+      if (end >= 8 && sql.substring(end - 8, end).equalsIgnoreCase("NOT NULL")) {
+        end -= 8
+        trim()
+      }
+      end
+    }
+    // the start of the column type, if it matches the expected type, or -1
+    def start(columnType: String): Int = {
+      val i = end - columnType.length
+      if (i >= 0 && sql.substring(i, end) == columnType) { i } else { -1 }
+    }
+
     att match {
       case gd: GeometryDescriptor =>
-        val nullable = gd.getMinOccurs <= 0 || gd.isNillable
-        val i = sql.lastIndexOf("geometry")
-        // expect `geometry NOT NULL` or `geometry` depending on nullable flag
-        if (i == -1 || (nullable && i != sql.length() - 8) || (!nullable && i != sql.length() - 17)) {
+        if (start("geometry") == -1) {
           logger.warn(s"Found geometry-type attribute but no geometry column binding: $sql")
         } else {
           val srid = gd.getSrid.getOrElse(-1)
@@ -620,22 +657,22 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
               throw new IllegalArgumentException(
                 s"PostGIS only supports geometries with 2, 3 and 4 dimensions, but found: $d")
           }
-          sql.insert(i + 8, s" ($geomTypeWithDims, $srid)")
+          sql.insert(end, s" ($geomTypeWithDims, $srid)")
         }
 
       case _ if att.isJson() =>
         // replace 'VARCHAR' with jsonb
-        val i = sql.lastIndexOf(" VARCHAR")
-        if (i == sql.length() - 8) {
-          sql.replace(i + 1, i + 8, "JSONB")
+        val i = start(" VARCHAR")
+        if (i != -1) {
+          sql.replace(i + 1, end, "JSONB")
         } else {
           logger.warn(s"Found JSON-type attribute but no CHARACTER VARYING column binding: $sql")
         }
 
       case _ if att.isList =>
         // go back and encode the array type in the CQL create statement
-        val i = sql.lastIndexOf(" ARRAY")
-        if (i == sql.length() - 6) {
+        val i = start(" ARRAY")
+        if (i != -1) {
           sql.insert(i, " " + getListTypeMapping(att.getListType()))
         } else {
           logger.warn(s"Found list-type attribute but no ARRAY column binding: $sql")
@@ -689,6 +726,10 @@ object PartitionedPostgisDialect extends StrictLogging {
 
   // name of the hidden physical column used to store per-row visibility labels
   val VisCol: String = "_vis"
+
+  // attribute-level user data key used to flag attributes that are backed by a 'not null' column, when a
+  // feature type is loaded from the database
+  val NotNull: String = "pg.not-null"
 
   private val SftSeqName = "geomesa_sft_seq"
 
@@ -878,27 +919,47 @@ object PartitionedPostgisDialect extends StrictLogging {
   }
 
   /**
-   * Get a list of indexed columns for the given SimpleFeatureType
+   * The columns of a feature type that are flagged in the feature type when it's loaded
+   *
+   * @param notNull attribute names which don't allow nulls
+   * @param indexed attribute names which have an index
+   */
+  private case class ColumnFlags(notNull: List[String], indexed: List[String])
+
+  /**
+   * Get the columns that are marked as 'not null' and the columns that are indexed, in a single query.
+   *
+   * The 'not null' columns are from the write ahead table, which is the table that the jdbc store creates from the
+   * feature type, and that all the other tables are created from. The indexed columns are from the main partition
+   * table.
    *
    * @param cx connection
    * @param info type info
-   * @return a sequence of SimpleFeatureType attribute names which have an index
+   * @return
    */
-  private def getIndexedColumns(cx: Connection, info: TypeInfo): Try[List[String]] = {
+  private def getColumnFlags(cx: Connection, info: TypeInfo): Try[ColumnFlags] = {
+    val writeAhead = s"to_regclass(${literal(info.tables.writeAhead.name.qualified)})"
     // only key columns: indkey also lists the INCLUDE columns of a covering index, after the first indnkeyatts
     val sql =
-      s"""select distinct(att.attname) as indexed_attribute_name
+      s"""select false as indexed, attname
+         |from pg_catalog.pg_attribute
+         |where ${notNullColumns(writeAhead, info.cols.fid)}
+         |union all
+         |select distinct true as indexed, att.attname
          |from pg_class obj
          |join pg_index idx on idx.indrelid = obj.oid
          |join pg_attribute att on att.attrelid = obj.oid
          |  and exists (select from generate_series(0, idx.indnkeyatts - 1) k where idx.indkey[k] = att.attnum)
          |where obj.relname = ${literal(info.tables.mainPartitions.name.raw)}
-         |order by att.attname;""".stripMargin
+         |order by indexed, attname;""".stripMargin
     Try {
       WithClose(cx.createStatement()) { st =>
         WithClose(st.executeQuery(sql)) { rs =>
-          Iterator.continually(rs).takeWhile(_.next()).map(_.getString(1))
-            .filter(c => c != info.cols.fid.raw && !info.cols.vis.exists(_.raw == c)).toList
+          val (indexed, notNull) =
+            Iterator.continually(rs).takeWhile(_.next()).map(r => r.getBoolean(1) -> r.getString(2)).toList.partition(_._1)
+          ColumnFlags(
+            notNull.map(_._2),
+            indexed.map(_._2).filter(c => c != info.cols.fid.raw && !info.cols.vis.exists(_.raw == c)))
         }
       }
     }

@@ -22,6 +22,7 @@ import org.geotools.data.simple._
 import org.geotools.data.store.{ContentDataStore, ContentEntry, DecoratingDataStore}
 import org.geotools.data.{DataUtilities, DefaultTransaction}
 import org.geotools.feature.{DecoratingFeature, FeatureCollection, FeatureTypes, NameImpl}
+import org.geotools.feature.`type`.{AttributeDescriptorImpl, GeometryDescriptorImpl}
 import org.geotools.feature.collection.DecoratingSimpleFeatureCollection
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder
 import org.geotools.filter.identity.FeatureIdImpl
@@ -85,9 +86,21 @@ import scala.util.control.NonFatal
  * A feature type doesn't have to have a geometry. Without one, the rows in each partition are sorted by date
  * instead of by the default geometry, and a geometry can't be added to the feature type later.
  *
+ * <b>Non-nillable attributes</b>
+ *
+ * An attribute that is not nillable (and that has a `minOccurs` greater than zero) is created as a `NOT NULL`
+ * column, in all the tables for the feature type. The wrapped `JDBCDataStore` loads feature types from the main
+ * view, which doesn't expose any column constraints, so every attribute is loaded as nillable. The dialect flags
+ * the attributes that are backed by a `NOT NULL` column in the write ahead table, and this wrapper restores them
+ * in the feature types and features that it returns.
+ *
+ * Whether an attribute is nillable can be changed through `updateSchema`, which creates a new generation of the
+ * feature type. The tables for any previous generations keep the constraints that they were created with, so
+ * a non-nillable attribute may still be null in features that were written before it was made required.
+ *
  * For any type that has no physical `_vis` column (pre-existing schemas, or vis explicitly disabled), whose
- * name matches its view, and whose default geometry is the first geometry attribute, features are passed through
- * without being re-typed
+ * name matches its view, whose default geometry is the first geometry attribute, and whose attributes are all
+ * nillable, features are passed through without being re-typed
  *
  * <b>Multiple data store instances</b>
  *
@@ -345,6 +358,10 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
    *    any existing features
    *  - removing existing attributes, other than the default date and default geometry
    *  - adding indices to existing attributes - only features written after the update will be indexed
+   *  - changing whether existing attributes are nillable - only features written (or modified) after the update
+   *    will be checked, so making an attribute required does not guarantee that existing features have a value for it.
+   *    The default date can never be null, so changing whether it's nillable is ignored, unless something else in
+   *    the update creates a new generation
    *  - renaming the feature type
    *  - updating user data configuration, for any configuration that isn't fixed when the schema is created - any
    *    configuration that is not specified in the updated feature type will be left unchanged
@@ -352,12 +369,12 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
    * Re-ordering or renaming attributes, changing attribute types, or changing the default date or geometry are
    * not supported.
    *
-   * Adding or removing attributes, or adding an index, will create a new generation of the feature type, with a new set of tables and a
-   * new main view which also exposes the data from the existing tables. This does not require any locks on the
-   * existing view or tables, so it will not block (or be blocked by) any queries, writes or partition maintenance.
-   * The previous generation will be dropped automatically once all of its data has aged off. The new generation
-   * is created with the indices specified in the updated feature type - the tables for the previous generation
-   * keep the indices that they were created with.
+   * Adding or removing attributes, changing whether an attribute is nillable, or adding an index, will create a
+   * new generation of the feature type, with a new set of tables and a new main view which also exposes the data
+   * from the existing tables. This does not require any locks on the existing view or tables, so it will not block
+   * (or be blocked by) any queries, writes or partition maintenance. The previous generation will be dropped
+   * automatically once all of its data has aged off. The new generation is created with the indices specified in
+   * the updated feature type - the tables for the previous generation keep the indices that they were created with.
    *
    * Renaming a feature type only changes the name that is exposed by this data store - the underlying view,
    * tables, etc will keep their existing names.
@@ -423,9 +440,29 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
         added.exists(!indexed.contains(_))
       }
     }
-    if (attributes != updated.getAttributeDescriptors.asScala.map(_.getLocalName) || addsIndex) {
-      // create a new generation with the updated attributes and indices, which will include the existing data
-      // through its view
+    // a column constraint can't be changed without locking (and scanning) the existing tables, so it's changed
+    // through a new generation
+    // note: the default date is skipped, as it's part of the primary key and can never be null, regardless of
+    // whether it's nillable, so changing it doesn't warrant a new generation
+    // note: as with the index flags, the 'not null' flags are missing from the existing type if they couldn't be
+    // loaded, so we verify them against the database
+    lazy val changesNillable = {
+      val dtg = SftUserData.DtgField.get(existing)
+      // note: this matches the logic that the jdbc store uses to determine if a column is 'not null'
+      def changes(notNull: String => Boolean): Boolean = updated.getAttributeDescriptors.asScala.exists { to =>
+        val name = to.getLocalName
+        existing.getDescriptor(name) != null && !dtg.contains(name) &&
+            notNull(name) == (to.getMinOccurs <= 0 || to.isNillable)
+      }
+      changes(name => isNotNull(existing.getDescriptor(name))) && {
+        val notNull =
+          WithClose(getDataSource.getConnection)(partitionedDialect.notNullColumns(getDatabaseSchema, existing, _))
+        changes(notNull.contains)
+      }
+    }
+    if (attributes != updated.getAttributeDescriptors.asScala.map(_.getLocalName) || changesNillable || addsIndex) {
+      // create a new generation with the updated attributes, constraints and indices, which will include the
+      // existing data through its view
       val view = WithClose(getDataSource.getConnection)(partitionedDialect.nextViewName(getDatabaseSchema, name, _))
       val generation = SimpleFeatureTypes.renameSft(updated, view)
       generation.getAttributeDescriptors.asScala.foreach { d =>
@@ -737,7 +774,7 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
       val geom = SftUserData.GeomField.get(underlying).filter { g =>
         Option(underlying.getGeometryDescriptor).forall(_.getLocalName != g)
       }
-      if (view == typeName && underlying.indexOf(VisCol) == -1 && geom.isEmpty) {
+      if (view == typeName && underlying.indexOf(VisCol) == -1 && geom.isEmpty && !hasNotNull(underlying)) {
         Passthrough(underlying)
       } else {
         // note: the vis column may not be the last attribute
@@ -793,8 +830,24 @@ object PartitionedPostgisDataStore extends LazyLogging {
   }
 
   /**
-   * Converts an underlying schema into the user-facing type, by removing visibility, re-naming it, and
-   * restoring the default geometry
+   * Checks if an attribute of an underlying schema is backed by a 'not null' column
+   *
+   * @param d attribute descriptor from an underlying feature type
+   * @return
+   */
+  private def isNotNull(d: AttributeDescriptor): Boolean = d.getUserData.containsKey(PartitionedPostgisDialect.NotNull)
+
+  /**
+   * Checks if any attributes of an underlying schema are backed by a 'not null' column
+   *
+   * @param sft underlying feature type
+   * @return
+   */
+  private def hasNotNull(sft: SimpleFeatureType): Boolean = sft.getAttributeDescriptors.asScala.exists(isNotNull)
+
+  /**
+   * Converts an underlying schema into the user-facing type, by removing visibility, re-naming it,
+   * restoring the default geometry, and restoring any non-nillable attributes
    *
    * @param sft underlying feature type
    * @param typeName user-facing feature type name
@@ -808,6 +861,25 @@ object PartitionedPostgisDataStore extends LazyLogging {
       builder.remove(VisCol)
     }
     builder.setName(typeName)
+    // the jdbc store loads the type from the main view, which doesn't expose any 'not null' constraints
+    sft.getAttributeDescriptors.asScala.foreach { d =>
+      if (isNotNull(d) && d.getLocalName != VisCol) {
+        // note: geotools expects a default value for non-nillable attributes, but can't create one for all our types
+        val default: AnyRef =
+          if (d.isList) { java.util.Collections.emptyList() } else {
+            try { DataUtilities.defaultValue(d.getType.getBinding) } catch {
+              case NonFatal(_) => null
+            }
+          }
+        val required = d match {
+          case g: GeometryDescriptor => new GeometryDescriptorImpl(g.getType, g.getName, 1, g.getMaxOccurs, false, default)
+          case _ => new AttributeDescriptorImpl(d.getType, d.getName, 1, d.getMaxOccurs, false, default)
+        }
+        required.getUserData.putAll(d.getUserData)
+        required.getUserData.remove(PartitionedPostgisDialect.NotNull)
+        builder.set(required)
+      }
+    }
     // note: the type may be a transform that doesn't include the default geometry
     geom.filter(sft.getDescriptor(_).isInstanceOf[GeometryDescriptor]).foreach(builder.setDefaultGeometry)
     val result = builder.buildFeatureType()
@@ -1000,7 +1072,7 @@ object PartitionedPostgisDataStore extends LazyLogging {
 
   // the underlying type can be used directly
   private case class Passthrough(sft: SimpleFeatureType) extends SchemaType
-  // the underlying type has visibilities and/or a different name than the user-facing type
+  // the underlying type has visibilities, non-nillable attributes and/or a different name than the user-facing type
   private case class Mapped(mapping: Mapping) extends SchemaType
 
   /**

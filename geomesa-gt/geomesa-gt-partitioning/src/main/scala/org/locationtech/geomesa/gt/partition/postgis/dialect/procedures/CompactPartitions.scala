@@ -89,7 +89,9 @@ object CompactPartitions extends SqlProcedure {
        |
        |      EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name || '_tmp_sort') ||
        |        ' ADD CONSTRAINT ' || quote_ident(partition_name || '_pkey_tmp_sort') ||
-       |        ' PRIMARY KEY (${info.cols.fid.quoted}, ${info.cols.dtg.quoted})' || index_tablespace;
+       |        ' PRIMARY KEY (${info.cols.fid.quoted}, ${info.cols.dtg.quoted})' || index_tablespace ||
+       |        -- mark any 'not null' columns, which is required in order to attach the partition to the parent
+       |        ${info.setNotNull(info.tables.mainPartitions.name.asRegclass)};
        |      -- creating a constraint allows it to be attached to the parent without any additional checks
        |      EXECUTE 'ALTER TABLE  ${info.schema.quoted}.' || quote_ident(partition_name || '_tmp_sort') ||
        |        ' ADD CONSTRAINT ' || quote_ident(partition_name || '_constraint_tmp_sort') ||
