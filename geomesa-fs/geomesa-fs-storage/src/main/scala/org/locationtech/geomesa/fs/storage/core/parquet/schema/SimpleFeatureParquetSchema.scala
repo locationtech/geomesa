@@ -11,7 +11,6 @@ package org.locationtech.geomesa.fs.storage.core.parquet.schema
 import com.typesafe.scalalogging.LazyLogging
 import org.apache.iceberg.mapping.NameMappingParser
 import org.apache.iceberg.parquet.{ParquetSchemaUtil, TypeToMessageType}
-import org.apache.iceberg.types.Types.NestedField
 import org.apache.parquet.conf.{ParquetConfiguration, PlainParquetConfiguration}
 import org.apache.parquet.hadoop.api.InitContext
 import org.apache.parquet.hadoop.metadata.FileMetaData
@@ -20,7 +19,7 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 import org.apache.parquet.schema.Type.Repetition
 import org.apache.parquet.schema._
 import org.geotools.api.feature.simple.SimpleFeatureType
-import org.locationtech.geomesa.fs.storage.core.iceberg.SimpleFeatureIcebergSchema
+import org.locationtech.geomesa.fs.storage.core.iceberg.{SimpleFeatureIcebergSchema, nestedField}
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.GeometryEncoding
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.SimpleFeatureParquetSchema.ParquetFields
 import org.locationtech.geomesa.fs.storage.core.schema.{BoundingBoxField, ColumnName, SimpleFeatureSchema, ZValueField}
@@ -179,15 +178,19 @@ object SimpleFeatureParquetSchema extends LazyLogging {
     sft.getAttributeDescriptors.asScala.foreach { d =>
       val name = ColumnName(d.getLocalName)
       val objectType = ObjectType.selectType(d)
+      // non-nillable attributes are required columns
+      val repetition = if (d.isNillable) { Repetition.OPTIONAL } else { Repetition.REQUIRED }
       if (objectType.head == ObjectType.GEOMETRY) {
         val encoding = d.getEncoding.fold[GeometryEncoding](GeometryEncoding.GeoParquetWkb)(GeometryEncoding.apply)
-        builder += encoding.schema(objectType(1)).named(name.column)
-        builder += BoundingBoxField.parquetSchema(name.column)
-        builder += ZValueField.parquetSchema(name.column, objectType(1))
+        builder += encoding.schema(objectType(1), repetition).named(name.column)
+        // note: the derived columns are always populated if the geometry is
+        builder += BoundingBoxField.parquetSchema(name.column, repetition)
+        builder += ZValueField.parquetSchema(name.column, objectType(1), repetition)
       } else if (objectType.last == ObjectType.JSON) {
-        builder += d.getJsonSchema().fold(buildVariantType(name.column))(buildStructuralType(name.column, _))
+        builder +=
+          d.getJsonSchema().fold(buildVariantType(name.column, repetition))(buildStructuralType(name.column, _, repetition))
       } else {
-        builder += buildType(name.column, objectType)
+        builder += buildType(name.column, objectType, repetition)
       }
     }
     ParquetFields(builder.result())
@@ -204,7 +207,7 @@ object SimpleFeatureParquetSchema extends LazyLogging {
   private def buildType(
       name: String,
       bindings: Seq[ObjectType],
-      repetition: Repetition = Repetition.OPTIONAL): Type = {
+      repetition: Repetition): Type = {
     val builder = bindings.head match {
       case ObjectType.INT     => Types.primitive(PrimitiveTypeName.INT32, repetition)
       case ObjectType.DOUBLE  => Types.primitive(PrimitiveTypeName.DOUBLE, repetition)
@@ -227,13 +230,13 @@ object SimpleFeatureParquetSchema extends LazyLogging {
           .as(LogicalTypeAnnotation.uuidType())
 
       case ObjectType.LIST =>
-        Types.optionalList()
+        Types.list(repetition)
           .element(buildType("element", bindings.drop(1), Repetition.REQUIRED))
 
       case ObjectType.MAP =>
-        Types.optionalMap()
+        Types.map(repetition)
           .key(buildType("key", bindings.slice(1, 2), Repetition.REQUIRED))
-          .value(buildType("value", bindings.slice(2, 3)))
+          .value(buildType("value", bindings.slice(2, 3), Repetition.OPTIONAL))
 
       case binding =>
         throw new UnsupportedOperationException(s"No mapping defined for type: $binding")
@@ -241,8 +244,8 @@ object SimpleFeatureParquetSchema extends LazyLogging {
     builder.named(name)
   }
 
-  private def buildVariantType(name: String): Type = {
-    Types.buildGroup(Repetition.OPTIONAL).as(LogicalTypeAnnotation.variantType(1))
+  private def buildVariantType(name: String, repetition: Repetition): Type = {
+    Types.buildGroup(repetition).as(LogicalTypeAnnotation.variantType(1))
       .required(PrimitiveTypeName.BINARY).named("metadata")
       .required(PrimitiveTypeName.BINARY).named("value")
       .named(name)
@@ -262,12 +265,12 @@ object SimpleFeatureParquetSchema extends LazyLogging {
   //     .named("typed_value")
   //   .named("person")
 
-  private def buildStructuralType(name: String, schemaDef: String): Type = {
+  private def buildStructuralType(name: String, schemaDef: String, repetition: Repetition): Type = {
     // re-use the iceberg method so that the fields align
     val icebergType = SimpleFeatureIcebergSchema.buildStructuralType(schemaDef, () => -1)
-    // top-level field is optional so that null json values are allowed
-    val field = NestedField.optional(name).withId(-1).ofType(icebergType).build()
-    new TypeToMessageType().field(field)
+    // top-level field is optional so that null json values are allowed, unless the attribute is not nillable
+    val field = nestedField(name, nillable = repetition != Repetition.REQUIRED)
+    new TypeToMessageType().field(field.withId(-1).ofType(icebergType).build())
   }
 
   private case class ParquetFields(fields: Seq[Type]) {

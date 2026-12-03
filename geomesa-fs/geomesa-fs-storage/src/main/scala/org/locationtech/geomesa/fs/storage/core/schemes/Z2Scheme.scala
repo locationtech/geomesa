@@ -47,6 +47,9 @@ case class Z2Scheme(attribute: String, index: Int, bits: Int) extends SpatialSch
 
   override def getPartition(feature: SimpleFeature): PartitionKey = {
     val pt = feature.getAttribute(index).asInstanceOf[Point]
+    if (pt == null) {
+      throw SpatialScheme.missingGeometry(feature, attribute)
+    }
     PartitionKey(name, z2.hexEncode(pt.getX, pt.getY).take(digits))
   }
 

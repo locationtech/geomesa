@@ -310,7 +310,7 @@ object ParquetConverterFactory extends LazyLogging {
   private def isNativeType(field: Type, objectType: ObjectType): Boolean = {
     if (field.isRepetition(Repetition.REPEATED)) { false } else {
       // custom compare, so we don't consider optional vs required, id, name, logicalTypes, etc
-      compareGeomFields(field, GeoParquetNative.schema(objectType).named(field.getName))
+      compareGeomFields(field, GeoParquetNative.schema(objectType, Repetition.OPTIONAL).named(field.getName))
     }
   }
 

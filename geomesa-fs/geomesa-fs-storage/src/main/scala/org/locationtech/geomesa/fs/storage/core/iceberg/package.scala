@@ -8,6 +8,7 @@
 
 package org.locationtech.geomesa.fs.storage.core
 
+import org.apache.iceberg.types.Types.NestedField
 import org.geotools.api.feature.`type`.AttributeDescriptor
 import org.geotools.api.feature.simple.SimpleFeatureType
 import org.locationtech.geomesa.utils.json.JsonPathParser
@@ -18,6 +19,16 @@ import scala.util.control.NonFatal
 package object iceberg {
 
   import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors.RichAttributeDescriptor
+
+  /**
+   * Starts building a field that is either optional or required
+   *
+   * @param name field name
+   * @param nillable whether the field is optional (nillable) or required
+   * @return
+   */
+  def nestedField(name: String, nillable: Boolean): NestedField.Builder =
+    if (nillable) { NestedField.optional(name) } else { NestedField.required(name) }
 
   /**
    * Parse a json path

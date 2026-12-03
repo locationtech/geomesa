@@ -470,6 +470,38 @@ class SimpleFeatureTypesTest extends Specification {
       SimpleFeatureTypes.encodeType(builder.buildFeatureType()) mustEqual "one:String,two:String:nillable=false"
     }
 
+    "override nillable when creating and renaming descriptors" >> {
+      val specs = Seq(
+        "name:String:index=true",
+        "tags:List[String]",
+        "props:Map[String,String]",
+        "*geom:Point:srid=4326",
+      )
+      foreach(specs) { spec =>
+        foreach(Seq(spec, s"$spec:nillable=false")) { input =>
+          val required = SimpleFeatureTypes.createDescriptor(input, nillable = false)
+          required.isNillable must beFalse
+          required.getMinOccurs mustEqual 1
+          // note: nillable is encoded before any other options
+          SimpleFeatureTypes.encodeDescriptor(null, required).replace("*", "") mustEqual
+              spec.replace("*", "").replaceFirst("^([a-z]+:[^:]+)", "$1:nillable=false")
+          val optional = SimpleFeatureTypes.createDescriptor(input, nillable = true)
+          optional.isNillable must beTrue
+          optional.getMinOccurs mustEqual 0
+          SimpleFeatureTypes.encodeDescriptor(null, optional).replace("*", "") mustEqual spec.replace("*", "")
+          optional.getUserData mustEqual required.getUserData
+          optional.getType.getBinding mustEqual required.getType.getBinding
+          // renaming keeps the flag, including for types that geotools can't create a default value for
+          foreach(Seq(required, optional)) { descriptor =>
+            val renamed = SimpleFeatureTypes.renameDescriptor(descriptor, "renamed")
+            renamed.getLocalName mustEqual "renamed"
+            renamed.isNillable mustEqual descriptor.isNillable
+            renamed.getType.getBinding mustEqual descriptor.getType.getBinding
+          }
+        }
+      }
+    }
+
     "use the descriptor nillable property over user data" >> {
       val builder = new SimpleFeatureTypeBuilder()
       builder.setName("test")

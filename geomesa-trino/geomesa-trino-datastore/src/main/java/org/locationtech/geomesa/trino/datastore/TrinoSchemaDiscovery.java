@@ -76,8 +76,11 @@ class TrinoSchemaDiscovery {
                         // descriptor is a table property
                         String spec = sftProps.get(columnSpecProperty(columnName));
                         if (spec != null) {
+                            // the column determines whether the attribute is nillable, regardless of the spec -
+                            // a NOT NULL column is a required field in the underlying iceberg table
+                            boolean nillable = rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls;
                             try {
-                                descriptors.add(SimpleFeatureTypes.createDescriptor(spec));
+                                descriptors.add(SimpleFeatureTypes.createDescriptor(spec, nillable));
                             } catch (Exception e) {
                                 LOG.warn("Error parsing column spec as descriptor: {}", spec, e);
                             }

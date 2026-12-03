@@ -9,12 +9,14 @@
 package org.locationtech.geomesa.fs.data
 
 import com.google.gson.JsonParser
+import com.typesafe.config.ConfigFactory
 import com.typesafe.scalalogging.LazyLogging
 import org.geotools.api.data.{DataStoreFinder, Query, SimpleFeatureStore, Transaction}
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
 import org.geotools.api.filter.sort.SortOrder
 import org.geotools.data.DefaultTransaction
+import org.geotools.data.collection.ListFeatureCollection
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.geometry.jts.ReferencedEnvelope
 import org.locationtech.geomesa.features.ScalaSimpleFeature
@@ -160,6 +162,117 @@ class FileSystemDataStoreTest extends SpecificationWithJUnit with FsContainerTes
         minMaxDtg must not(beNull)
         minMaxDtg.min mustEqual features.head.getAttribute("dtg")
         minMaxDtg.max mustEqual features(2).getAttribute("dtg") // dates are modulo 3
+      }
+    }
+
+    "not require any attributes by default" in {
+      val params = newParams()
+      WithClose(DataStoreFinder.getDataStore(params.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        ds.createSchema(sft)
+        def verify(sft: SimpleFeatureType): MatchResult[Any] =
+          foreach(sft.getAttributeDescriptors.asScala)(d => (d.isNillable, d.getMinOccurs) mustEqual ((true, 0)))
+        verify(ds.getSchema(sft.getTypeName))
+        verify(ds.getFeatureSource(sft.getTypeName).getSchema)
+        // half of the features don't have a geometry
+        val missing = features.map { f =>
+          val copy = ScalaSimpleFeature.copy(f)
+          if (f.getID.toInt % 2 == 0) {
+            copy.setAttribute("geom", null)
+          }
+          copy
+        }
+        WithClose(ds.getFeatureWriterAppend(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+          missing.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+        }
+        WithClose(DataStoreFinder.getDataStore(params.asJava)) { ds2 =>
+          verify(ds2.getSchema(sft.getTypeName))
+          val fs = ds2.getFeatureSource(sft.getTypeName)
+          def results(filter: String): List[SimpleFeature] = {
+            val query = new Query(sft.getTypeName, ECQL.toFilter(filter))
+            CloseableIterator(fs.getFeatures(query).features()).map(ScalaSimpleFeature.copy).toList.sortBy(_.getID)
+          }
+          results("INCLUDE") mustEqual missing
+          results("bbox(geom, 5, 5, 15, 15)") mustEqual missing.filter(_.getDefaultGeometry != null)
+          results("geom IS NULL") mustEqual missing.filter(_.getDefaultGeometry == null)
+          fs.getCount(Query.ALL) mustEqual 10
+        }
+      }
+    }
+
+    "require non-nillable attributes in every feature" in {
+      // the same feature type, with a required date and geometry, as a spec string and as a type config
+      val fromSpec =
+        SimpleFeatureTypes.createType("parquet", "name:String,age:Int,dtg:Date:nillable=false,*geom:Point:srid=4326:nillable=false")
+      val fromConfig = SimpleFeatureTypes.createType(ConfigFactory.parseString(
+        """{
+          |  type-name = "parquet"
+          |  attributes = [
+          |    { name = "name", type = "String" }
+          |    { name = "age",  type = "Int" }
+          |    { name = "dtg",  type = "Date", nillable = "false" }
+          |    { name = "geom", type = "Point", srid = "4326", default = "true", nillable = "false" }
+          |  ]
+          |}""".stripMargin), path = None)
+      foreach(Seq(fromSpec, fromConfig)) { sft =>
+        sft.setScheme("daily")
+        val params = newParams()
+        WithClose(DataStoreFinder.getDataStore(params.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+          ds.createSchema(sft)
+          def verify(sft: SimpleFeatureType): MatchResult[Any] = {
+            sft.getGeometryDescriptor.getLocalName mustEqual "geom"
+            foreach(Seq("dtg", "geom"))(a => (sft.getDescriptor(a).isNillable, sft.getDescriptor(a).getMinOccurs) mustEqual ((false, 1)))
+            foreach(Seq("name", "age"))(a => (sft.getDescriptor(a).isNillable, sft.getDescriptor(a).getMinOccurs) mustEqual ((true, 0)))
+          }
+          verify(ds.getSchema(sft.getTypeName))
+          verify(ds.getFeatureSource(sft.getTypeName).getSchema)
+          WithClose(DataStoreFinder.getDataStore(params.asJava))(ds2 => verify(ds2.getSchema(sft.getTypeName)))
+
+          def missing(attribute: String): SimpleFeature = {
+            val missing = ScalaSimpleFeature.copy(features.head)
+            missing.setId("missing")
+            missing.setAttribute(attribute, null)
+            missing
+          }
+          // an invalid feature doesn't prevent other features from being written
+          WithClose(ds.getFeatureWriterAppend(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+            verify(writer.getFeatureType)
+            FeatureUtils.write(writer, features.head, useProvidedFid = true)
+            foreach(Seq("dtg", "geom")) { attribute =>
+              FeatureUtils.write(writer, missing(attribute), useProvidedFid = true) must throwAn[IllegalArgumentException].like { case e =>
+                e.getMessage must contain("'missing'")
+                e.getMessage must contain(s"'$attribute'")
+              }
+            }
+            features.tail.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+          }
+          val fs = ds.getFeatureSource(sft.getTypeName)
+          fs.asInstanceOf[SimpleFeatureStore].addFeatures(new ListFeatureCollection(sft, missing("geom"))) must throwAn[Exception]
+
+          def results(): List[SimpleFeature] =
+            CloseableIterator(fs.getFeatures(new Query(sft.getTypeName)).features()).map(ScalaSimpleFeature.copy).toList.sortBy(_.getID)
+          results() mustEqual features
+          foreach(results())(f => verify(f.getFeatureType))
+
+          // an existing feature can't be updated to remove a required attribute
+          WithClose(ds.getFeatureWriter(sft.getTypeName, ECQL.toFilter("IN ('0', '1')"), Transaction.AUTO_COMMIT)) { writer =>
+            while (writer.hasNext) {
+              val feature = writer.next()
+              if (feature.getID == "0") {
+                feature.setAttribute("geom", null)
+                writer.write() must throwAn[IllegalArgumentException]
+              } else {
+                feature.setAttribute("name", "updated")
+                writer.write()
+              }
+            }
+          }
+          results().map(_.getAttribute("name")) mustEqual Seq("test0", "updated") ++ features.drop(2).map(_.getAttribute("name"))
+          foreach(results())(_.getDefaultGeometry must not(beNull))
+          // updating the schema doesn't remove the requirement
+          ds.update(sft.getTypeName).columns().add(SimpleFeatureTypes.createDescriptor("height:Float")).apply()
+          verify(ds.getSchema(sft.getTypeName))
+          ds.getSchema(sft.getTypeName).getDescriptor("height") must not(beNull)
+        }
       }
     }
 
