@@ -139,6 +139,8 @@ elements:
       ]
     }
 
+.. _attribute_nillable:
+
 Nillable Attributes
 -------------------
 

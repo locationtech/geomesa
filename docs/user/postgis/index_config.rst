@@ -31,11 +31,34 @@ A feature type must have a default date, but it does not have to have a geometry
 * the rows in each partition are sorted by date instead of by the default geometry
 * ``pg.partitions.dtg-index.covering`` has no effect, as there is no geometry to carry in the date index
 
-Use a feature type without a geometry for data that has no location. A feature type with a geometry should have
-a geometry in every feature: a geometry column is created as ``NOT NULL`` when its attribute is not nillable, and
-other parts of GeoMesa expect the default geometry to be populated.
-
 A geometry cannot be added to a feature type that was created without one - see :ref:`postgis_update_schema`.
+
+.. _postgis_not_null:
+
+Required Attributes
+-------------------
+
+By default, any attribute other than the default date may be ``null``. An attribute can be made required by
+marking it as not nillable, which will create the associated column as ``NOT NULL`` in all the tables for the
+feature type. See :ref:`attribute_nillable` for details on how to specify nillable attributes. For example, to
+require a date and a geometry in every feature:
+
+.. code-block:: java
+
+    String spec = "name:String,dtg:Date:nillable=false,*geom:Point:srid=4326:nillable=false";
+
+Any attempt to write or update a feature with a ``null`` value for a required attribute will fail, including
+any writes that are made directly against the database. Note that the default date is part of the primary key,
+so it can never be ``null``, regardless of whether it is nillable.
+
+Features that are created with a GeoTools ``SimpleFeatureBuilder`` will not fail this check, as the builder
+replaces any ``null`` values for required attributes with default values before the feature is written. See the
+warning in :ref:`attribute_nillable` for details, and for how to create features that preserve ``null`` values.
+
+Whether an attribute is nillable can be changed by updating the schema, but the change will only apply to features
+that are written after the update - existing features are not checked, so they may still have a ``null`` value for
+an attribute that has been made required. Any attributes that are added to an existing schema must be nillable.
+See :ref:`postgis_update_schema` for details.
 
 Configuring Indices
 -------------------

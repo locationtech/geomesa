@@ -115,6 +115,24 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
       }
     }
 
+    "encode column types for non-nillable attributes" in {
+      // note: the jdbc store appends the constraint (with a trailing space) before the dialect encodes the type
+      val sft = SimpleFeatureTypes.createType("test",
+        "name:List[String]:nillable=false,props:String:json=true:nillable=false,*geom:Point:srid=4326:nillable=false")
+      val dialect = new PartitionedPostgisDialect(null)
+      def encode(name: String, sql: String): String = {
+        val buf = new StringBuffer(sql)
+        dialect.encodePostColumnCreateTable(sft.getDescriptor(name), buf)
+        buf.toString
+      }
+      encode("geom", "\"geom\" geometry NOT NULL ") mustEqual "\"geom\" geometry (POINT, 4326) NOT NULL "
+      encode("geom", "\"geom\" geometry") mustEqual "\"geom\" geometry (POINT, 4326)"
+      encode("props", "\"props\" VARCHAR NOT NULL ") mustEqual "\"props\" JSONB NOT NULL "
+      encode("props", "\"props\" VARCHAR") mustEqual "\"props\" JSONB"
+      encode("name", "\"name\" ARRAY NOT NULL ") mustEqual "\"name\" varchar ARRAY NOT NULL "
+      encode("name", "\"name\" ARRAY") mustEqual "\"name\" varchar ARRAY"
+    }
+
     "list all the user data configs" in {
       // note: the list is maintained by hand, and is used to validate schema updates and to strip internal configs
       val fields = SftUserData.getClass.getDeclaredFields.toSeq.filter(_.getType == classOf[SftUserData[_]])

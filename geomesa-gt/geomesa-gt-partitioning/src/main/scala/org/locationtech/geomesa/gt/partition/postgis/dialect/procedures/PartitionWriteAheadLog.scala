@@ -186,7 +186,9 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |              GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |              EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |                ' ADD CONSTRAINT ' || quote_ident(partition_name || '_pkey') ||
-       |                ' PRIMARY KEY (${info.cols.fid.quoted}, ${info.cols.dtg.quoted})' || index_tablespace;
+       |                ' PRIMARY KEY (${info.cols.fid.quoted}, ${info.cols.dtg.quoted})' || index_tablespace ||
+       |                -- mark any 'not null' columns, which is required in order to attach the partition to the parent
+       |                ${info.setNotNull(s"format('%I.%I', ${info.schema.asLiteral}, partition_parent)::regclass")};
        |              -- creating a constraint allows it to be attached to the parent without any additional checks
        |              EXECUTE 'ALTER TABLE  ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |                ' ADD CONSTRAINT ' || quote_ident(partition_name || '_constraint') ||

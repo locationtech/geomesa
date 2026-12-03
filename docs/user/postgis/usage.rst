@@ -61,6 +61,9 @@ supported:
   any existing features.
 * Removing existing attributes, other than the default date and default geometry.
 * Adding indices to existing attributes, by flagging the attributes for indexing in the updated feature type.
+* Changing whether existing attributes are nillable. The change only applies to features that are written after
+  the update - see below. The default date can never be ``null``, so changing whether it is nillable does not
+  create a new generation by itself, and only takes effect along with another change that does.
 * Renaming the feature type, by passing in a feature type with a different name.
 * Updating configuration that is not fixed when the schema is created - see :ref:`postgis_index_config` for details
   on which options can be changed. Any configuration that is not specified in the updated feature type will
@@ -70,13 +73,13 @@ Re-ordering or renaming attributes, changing attribute types, and changing the d
 are not supported. A geometry attribute cannot be added to a feature type that was created without a geometry -
 see :ref:`postgis_no_geometry`.
 
-Adding or Removing Attributes or Indices
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Adding or Removing Attributes, Constraints or Indices
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Adding or removing attributes, or adding an index to an existing attribute, creates a new *generation* of the
-feature type. A new set of tables, procedures and scheduled jobs is created, along with a new main view. The new
-view also exposes the data from the previous generation, with ``null`` values for any attributes that were added.
-New writes go to the new tables.
+Adding or removing attributes, changing whether an existing attribute is nillable, or adding an index to an
+existing attribute, creates a new *generation* of the feature type. A new set of tables, procedures and scheduled
+jobs is created, along with a new main view. The new view also exposes the data from the previous generation, with
+``null`` values for any attributes that were added. New writes go to the new tables.
 
 Creating a new generation does not modify or lock the existing view or tables. This means that an update will not
 block, or be blocked by, any long-running queries or partition maintenance.
@@ -94,6 +97,14 @@ The new tables are created with the indices specified in the updated feature typ
 generation are not modified, so an index that is added to an existing attribute will only be used for features that
 are written after the update. To index existing features, indices can be added through ``CREATE INDEX`` statements,
 as described in :ref:`postgis_index_config`.
+
+Similarly, the new tables are created with ``NOT NULL`` columns for any attributes that are not nillable in the
+updated feature type (see :ref:`postgis_not_null`), but the tables for the previous generation keep the constraints
+that they were created with. This means that a change to whether an attribute is nillable only applies to the new
+generation: if an attribute is made required, existing features are not checked and may still have a ``null`` value
+for it, and if an attribute is made nillable, the previous generation still does not contain any ``null`` values
+for it. A feature from a previous generation is moved into the new tables when it is modified, at which point it
+must satisfy the current constraints.
 
 The data for a removed attribute is not deleted until the generation containing it is dropped, but it is no longer
 accessible through the data store. Changes to the age-off configuration are applied to all generations, but any
