@@ -10,10 +10,8 @@ package org.locationtech.geomesa.utils.geotools
 
 import org.geotools.api.data.FeatureWriter
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
-import org.geotools.feature.simple.{SimpleFeatureImpl, SimpleFeatureTypeBuilder}
 import org.geotools.filter.identity.FeatureIdImpl
 import org.geotools.util.factory.Hints
-import org.locationtech.geomesa.utils.geotools.converters.FastConverter
 
 import java.lang.{Boolean => jBoolean}
 import java.util.Locale

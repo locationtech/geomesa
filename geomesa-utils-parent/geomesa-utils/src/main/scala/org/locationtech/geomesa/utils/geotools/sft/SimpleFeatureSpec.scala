@@ -52,7 +52,9 @@ object SimpleFeatureSpec {
     def clazz: Class[_]
 
     /**
-      * Attribute level options - all options are stored as strings for simplicity.
+      * Attribute level options - all options are stored as strings for simplicity. Does not include
+      * the `nillable` option, which is tracked separately.
+      *
       * @see `RichAttributeDescriptors` for conversions.
       *
       * @return attribute level options
@@ -65,12 +67,11 @@ object SimpleFeatureSpec {
       *
       * @return true if the attribute is nillable (the default), otherwise false
       */
-    def nillable: Boolean = options.get(OptNillable).forall { v =>
-      try { v.toBoolean } catch {
-        case NonFatal(e) =>
-          throw new IllegalArgumentException(s"Invalid option for attribute '$name': $OptNillable=$v", e)
-      }
-    }
+    def nillable: Boolean
+
+    // note: name and options are constructor parameters in all our implementations, so they're initialized by this point
+    require(!options.contains(OptNillable),
+      s"Invalid options for attribute '$name': '$OptNillable' must be specified through the nillable field")
 
     /**
       * Convert to a spec string
@@ -78,7 +79,7 @@ object SimpleFeatureSpec {
       * @return a partial spec string
       */
     def toSpec: String = {
-      val opts = specOptions.map { case (k, v) => encodeAttributeOption(k, v) }
+      val opts = (nillableOption ++ specOptions).map { case (k, v) => encodeAttributeOption(k, v) }
       s"$name:$getClassSpec${opts.mkString}"
     }
 
@@ -87,7 +88,7 @@ object SimpleFeatureSpec {
       *
       * @return a spec map
       */
-    def toConfigMap: Map[String, String] = Map("name" -> name, "type" -> getClassSpec) ++ configOptions
+    def toConfigMap: Map[String, String] = Map("name" -> name, "type" -> getClassSpec) ++ nillableOption ++ configOptions
 
     /**
       * Convert to an attribute descriptor
@@ -96,12 +97,11 @@ object SimpleFeatureSpec {
       */
     def toDescriptor: AttributeDescriptor = {
       val builder = new AttributeTypeBuilder().binding(clazz)
+      descriptorOptions.foreach { case (k, v) => builder.userData(k, v) }
       // nillable is a property of the descriptor, so we don't store it in the user data
-      (descriptorOptions - OptNillable).foreach { case (k, v) => builder.userData(k, v) }
-      val isNillible = nillable
       // note: geotools will set minOccurs based on nillable (0 if nillable, otherwise 1), and maxOccurs to 1
-      builder.nillable(isNillible)
-      if (!isNillible) {
+      builder.nillable(nillable)
+      if (!nillable) {
         // geotools requires a default value for non-nillable attributes, but can't create one for all our types
         nonNillableDefault(clazz).foreach(builder.defaultValue)
       }
@@ -143,6 +143,28 @@ object SimpleFeatureSpec {
       * @param builder attribute desctiptor builder
       */
     protected def builderHook(builder: AttributeTypeBuilder): Unit = {}
+
+    // nillable is true by default, so we only need to encode it if it's false
+    private def nillableOption: Seq[(String, String)] = if (nillable) { Seq.empty } else { Seq(OptNillable -> "false") }
+  }
+
+  /**
+   * Extracts and validates the `nillable` flag from a set of raw attribute options
+   *
+   * @param name attribute name
+   * @param options raw attribute options, which may include `nillable`
+   * @return (options without `nillable`, nillable flag)
+   */
+  private def extractNillable(name: String, options: Map[String, String]): (Map[String, String], Boolean) = {
+    options.get(OptNillable) match {
+      case None => (options, true)
+      case Some(v) =>
+        val nillable = try { v.toBoolean } catch {
+          case NonFatal(e) =>
+            throw new IllegalArgumentException(s"Invalid option for attribute '$name': $OptNillable=$v", e)
+        }
+        (options - OptNillable, nillable)
+    }
   }
 
   private val simpleOptionPattern = Pattern.compile("[a-zA-Z0-9_]+")
@@ -179,29 +201,26 @@ object SimpleFeatureSpec {
 
     val name = descriptor.getLocalName
     val binding = descriptor.getType.getBinding
-    val options = {
-      val userData = descriptor.getUserData.asScala.map { case (k, v) => k.toString -> v.toString }.toMap
-      // nillable comes from the descriptor itself, and overrides anything in the user data
-      // it's true by default, so we only need to track it if it's false
-      if (descriptor.isNillable) { userData - OptNillable } else { userData + (OptNillable -> "false") }
-    }
+    // nillable comes from the descriptor itself, and overrides anything in the user data
+    val nillable = descriptor.isNillable
+    val options = descriptor.getUserData.asScala.map { case (k, v) => k.toString -> v.toString }.toMap - OptNillable
 
     if (simpleTypeMap.contains(binding.getSimpleName)) {
-      SimpleAttributeSpec(name, binding, options)
+      SimpleAttributeSpec(name, binding, options, nillable)
     } else if (geometryTypeMap.contains(binding.getSimpleName)) {
       val opts = if (sft != null && sft.getGeometryDescriptor == descriptor) { options + (OptDefault -> "true") } else { options }
-      GeomAttributeSpec(name, binding.asInstanceOf[Class[_ <: Geometry]], opts)
+      GeomAttributeSpec(name, binding.asInstanceOf[Class[_ <: Geometry]], opts, nillable)
     } else if (classOf[java.util.List[_]].isAssignableFrom(binding) || binding.isArray) {
       val itemClass = Option(descriptor.getListType()).getOrElse(classOf[String])
-      ListAttributeSpec(name, itemClass, options)
+      ListAttributeSpec(name, itemClass, options, nillable)
     } else if (classOf[java.util.Map[_, _]].isAssignableFrom(binding)) {
       val (keyBinding, valueBinding) = descriptor.getMapTypes()
       val keyClass = Option(keyBinding).getOrElse(classOf[String])
       val valueClass = Option(valueBinding).getOrElse(classOf[String])
-      MapAttributeSpec(name, keyClass, valueClass, options)
+      MapAttributeSpec(name, keyClass, valueClass, options, nillable)
     } else if (binding == classOf[Object]) {
       // treat it as a string
-      SimpleAttributeSpec(name, classOf[String], options)
+      SimpleAttributeSpec(name, classOf[String], options, nillable)
     } else {
       throw new IllegalArgumentException(s"Unknown type binding $binding")
     }
@@ -225,13 +244,28 @@ object SimpleFeatureSpec {
   /**
     * Simple attribute
     */
-  case class SimpleAttributeSpec(name: String, clazz: Class[_], options: Map[String, String]) extends AttributeSpec
+  case class SimpleAttributeSpec(name: String, clazz: Class[_], options: Map[String, String], nillable: Boolean)
+      extends AttributeSpec
+
+  object SimpleAttributeSpec {
+    /**
+     * Create a spec from raw options, which may include the `nillable` flag
+     */
+    def apply(name: String, clazz: Class[_], options: Map[String, String]): SimpleAttributeSpec = {
+      val (opts, nillable) = extractNillable(name, options)
+      SimpleAttributeSpec(name, clazz, opts, nillable)
+    }
+  }
 
   /**
     * Geometry attribute
     */
-  case class GeomAttributeSpec(name: String, clazz: Class[_ <: Geometry], options: Map[String, String])
-      extends AttributeSpec {
+  case class GeomAttributeSpec(
+      name: String,
+      clazz: Class[_ <: Geometry],
+      options: Map[String, String],
+      nillable: Boolean
+    ) extends AttributeSpec {
 
     val default: Boolean = options.get(OptDefault).exists(_.toBoolean)
 
@@ -249,10 +283,21 @@ object SimpleFeatureSpec {
     override protected def descriptorOptions: Map[String, String] = options
   }
 
+  object GeomAttributeSpec {
+    /**
+     * Create a spec from raw options, which may include the `nillable` flag
+     */
+    def apply(name: String, clazz: Class[_ <: Geometry], options: Map[String, String]): GeomAttributeSpec = {
+      val (opts, nillable) = extractNillable(name, options)
+      GeomAttributeSpec(name, clazz, opts, nillable)
+    }
+  }
+
   /**
     * List attribute
     */
-  case class ListAttributeSpec(name: String, subClass: Class[_], options: Map[String, String]) extends AttributeSpec {
+  case class ListAttributeSpec(name: String, subClass: Class[_], options: Map[String, String], nillable: Boolean)
+      extends AttributeSpec {
     import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeConfigs.UserDataListType
 
     override val clazz: Class[java.util.List[_]] = classOf[java.util.List[_]]
@@ -262,11 +307,26 @@ object SimpleFeatureSpec {
     override protected def descriptorOptions: Map[String, String] = options + (UserDataListType -> subClass.getName)
   }
 
+  object ListAttributeSpec {
+    /**
+     * Create a spec from raw options, which may include the `nillable` flag
+     */
+    def apply(name: String, subClass: Class[_], options: Map[String, String]): ListAttributeSpec = {
+      val (opts, nillable) = extractNillable(name, options)
+      ListAttributeSpec(name, subClass, opts, nillable)
+    }
+  }
+
   /**
     * Map attribute
     */
-  case class MapAttributeSpec(name: String, keyClass: Class[_], valueClass: Class[_], options: Map[String, String])
-      extends AttributeSpec {
+  case class MapAttributeSpec(
+      name: String,
+      keyClass: Class[_],
+      valueClass: Class[_],
+      options: Map[String, String],
+      nillable: Boolean
+    ) extends AttributeSpec {
     import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeConfigs._
 
     override val clazz: Class[java.util.Map[_, _]] = classOf[java.util.Map[_, _]]
@@ -276,6 +336,16 @@ object SimpleFeatureSpec {
       options - UserDataMapValueType - UserDataMapKeyType
     override protected def descriptorOptions: Map[String, String] =
       options + (UserDataMapKeyType -> keyClass.getName) + (UserDataMapValueType -> valueClass.getName)
+  }
+
+  object MapAttributeSpec {
+    /**
+     * Create a spec from raw options, which may include the `nillable` flag
+     */
+    def apply(name: String, keyClass: Class[_], valueClass: Class[_], options: Map[String, String]): MapAttributeSpec = {
+      val (opts, nillable) = extractNillable(name, options)
+      MapAttributeSpec(name, keyClass, valueClass, opts, nillable)
+    }
   }
 
   private val typeEncode: Map[Class[_], String] = Map(

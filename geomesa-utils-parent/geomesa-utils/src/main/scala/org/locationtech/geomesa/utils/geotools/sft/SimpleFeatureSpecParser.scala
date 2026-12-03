@@ -12,7 +12,7 @@ import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec._
 import org.locationtech.geomesa.utils.text.BasicParser
 import org.locationtech.jts.geom.Geometry
-import org.parboiled.errors.{ErrorUtils, InvalidInputError, ParsingException}
+import org.parboiled.errors.{ErrorUtils, InvalidInputError, ParserRuntimeException, ParsingException}
 import org.parboiled.scala.parserunners.{BasicParseRunner, ReportingParseRunner}
 import org.parboiled.scala.{EOI, ParsingResult, Rule1}
 import org.parboiled.support.MatcherPath
@@ -39,7 +39,10 @@ object SimpleFeatureSpecParser {
       throw new IllegalArgumentException("Invalid spec: null")
     }
     val runner = if (report) { ReportingParseRunner(rule) } else { BasicParseRunner(rule) }
-    val parsing = runner.run(spec.stripMarginAndWhitespace())
+    val parsing = try { runner.run(spec.stripMarginAndWhitespace()) } catch {
+      // parboiled wraps any errors thrown by our parser actions - unwrap option validation errors
+      case e: ParserRuntimeException if e.getCause.isInstanceOf[IllegalArgumentException] => throw e.getCause
+    }
     parsing.result.getOrElse(throw new ParsingException(constructErrorMessage(parsing, report, spec)))
   }
 
@@ -116,7 +119,9 @@ private class SimpleFeatureSpecParser extends BasicParser {
 
   // builds a SimpleAttributeSpec for primitive types
   private def simpleAttribute: Rule1[AttributeSpec] = rule("SimpleAttribute") {
-    (name ~ whitespace ~ simpleType ~ whitespace ~ attributeOptions) ~~> SimpleAttributeSpec
+    (name ~ whitespace ~ simpleType ~ whitespace ~ attributeOptions) ~~> {
+      (name, clazz, opts) => SimpleAttributeSpec(name, clazz, opts)
+    }
   }
 
   // builds a GeometrySpec
@@ -130,7 +135,9 @@ private class SimpleFeatureSpecParser extends BasicParser {
 
   // builds a ListAttributeSpec for complex types
   private def listAttribute: Rule1[AttributeSpec] = rule("ListAttribute") {
-    (name ~ whitespace ~ listType ~ whitespace ~ attributeOptions) ~~> ListAttributeSpec
+    (name ~ whitespace ~ listType ~ whitespace ~ attributeOptions) ~~> {
+      (name, subClass, opts) => ListAttributeSpec(name, subClass, opts)
+    }
   }
 
   // builds a MapAttributeSpec for complex types

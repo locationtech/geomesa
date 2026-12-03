@@ -16,7 +16,8 @@ import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.Configs._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.{AttributeOptions, Configs}
-import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpecConfig
+import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec.SimpleAttributeSpec
+import org.locationtech.geomesa.utils.geotools.sft.{SimpleFeatureSpecConfig, SimpleFeatureSpecParser}
 import org.locationtech.geomesa.utils.index.Cardinality
 import org.locationtech.geomesa.utils.text.KVPairParser
 import org.specs2.mutable.Specification
@@ -443,6 +444,22 @@ class SimpleFeatureTypesTest extends Specification {
 
     "fail on invalid nillable values" >> {
       SimpleFeatureTypes.createType("test", "name:String:nillable=foo") must throwAn[IllegalArgumentException]
+      // verify that the value is validated when parsing, not just when creating a descriptor
+      SimpleFeatureSpecParser.parseAttribute("name:String:nillable=foo") must throwAn[IllegalArgumentException]
+      val conf = ConfigFactory.parseString(
+        """{ type-name = "testconf", attributes = [{ name = "name", type = "String", nillable = "foo" }] }""")
+      SimpleFeatureTypes.createType(conf, path = None) must throwAn[IllegalArgumentException]
+    }
+
+    "track nillable separately from attribute options" >> {
+      val spec = SimpleFeatureSpecParser.parseAttribute("name:String:nillable=false:index=true")
+      spec.nillable must beFalse
+      spec.options mustEqual Map("index" -> "true")
+      spec.toSpec mustEqual "name:String:nillable=false:index=true"
+      SimpleFeatureSpecParser.parseAttribute("name:String:nillable=true:index=true").toSpec mustEqual
+          "name:String:index=true"
+      SimpleAttributeSpec("name", classOf[String], Map("nillable" -> "false"), nillable = true) must
+          throwAn[IllegalArgumentException]
     }
 
     "encode nillable for descriptors created outside of spec parsing" >> {
