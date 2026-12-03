@@ -24,7 +24,9 @@ import org.locationtech.geomesa.index.conf.QueryHints.{EXACT_COUNT, QUERY_INDEX}
 import org.locationtech.geomesa.index.index.z2.Z2Index
 import org.locationtech.geomesa.index.stats.impl.MinMax
 import org.locationtech.geomesa.utils.collection.CloseableIterator
+import org.locationtech.geomesa.utils.geotools.converters.FastConverter
 import org.locationtech.geomesa.utils.geotools.{CRS_EPSG_4326, wholeWorldEnvelope}
+import org.locationtech.geomesa.utils.io.WithClose
 import org.locationtech.geomesa.utils.text.WKTUtils
 import org.locationtech.jts.geom.Geometry
 import org.specs2.mutable.Specification
@@ -431,6 +433,53 @@ class AccumuloDataStoreStatsTest extends Specification with TestWithMultipleSfts
           logger.debug(s"FS Count: $count reader count: $exact stats count: $calculated")
           count mustEqual exact
         }
+      }
+
+      "remove stats for time periods without data on analyze" >> {
+        import org.locationtech.geomesa.curve.BinnedTime
+        import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
+
+        val sft = createNewSchema("name:String:index=join,dtg:Date,*geom:Point:srid=4326")
+        val typeName = sft.getTypeName
+        def keys(): Seq[String] = ds.stats.metadata.scan(typeName, "", cache = false).map(_._1)
+        def bin(date: String): Short = {
+          val millis = FastConverter.convert(date, classOf[Date]).getTime
+          BinnedTime.timeToBinnedTime(sft.getZ3Interval)(millis).bin
+        }
+        // per-period frequency and z3 histogram keys
+        def periodKeys(date: String): Seq[String] = keys().filter(_.endsWith(s"-${bin(date)}"))
+
+        // two weeks of data
+        val (week1, week2) = ("2016-01-05T00:00:00.000Z", "2016-03-08T00:00:00.000Z")
+        addFeatures((0 until 4).map { i =>
+          val dtg = if (i < 2) { week1 } else { week2 }
+          ScalaSimpleFeature.create(sft, s"$i", s"name$i", dtg, s"POINT($i $i)")
+        })
+
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(4L)
+        periodKeys(week1) must haveLength(2)
+        periodKeys(week2) must haveLength(2)
+
+        // delete the first week, then re-analyze
+        WithClose(ds.getFeatureWriter(typeName, ECQL.toFilter("IN('0', '1')"), Transaction.AUTO_COMMIT)) { writer =>
+          while (writer.hasNext) {
+            writer.next()
+            writer.remove()
+          }
+        }
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(2L)
+        ds.stats.getMinMax[String](sft, "name").map(_.bounds) must beSome(("name2", "name3"))
+        periodKeys(week1) must beEmpty
+        periodKeys(week2) must haveLength(2)
+
+        // delete everything, then re-analyze
+        clearFeatures(typeName)
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft).getOrElse(0L) mustEqual 0L
+        ds.stats.getMinMax[String](sft, "name") must beNone
+        periodKeys(week2) must beEmpty
       }
     }
   }
