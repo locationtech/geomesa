@@ -11,9 +11,8 @@ package org.locationtech.geomesa.process.tube
 import com.typesafe.scalalogging.LazyLogging
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.data.simple.SimpleFeatureCollection
-import org.geotools.feature.simple.SimpleFeatureBuilder
 import org.geotools.referencing.GeodeticCalculator
-import org.locationtech.geomesa.features.ScalaSimpleFeatureFactory
+import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType._
 import org.locationtech.geomesa.utils.geotools.converters.FastConverter
@@ -43,7 +42,9 @@ abstract class TubeBuilder(val tubeFeatures: SimpleFeatureCollection,
   protected val geoFac = new GeometryFactory
 
   private val tubeType: SimpleFeatureType = SimpleFeatureTypes.createType("tubeType", "geom:Geometry:srid=4326,start:Date,end:Date")
-  protected val builder: SimpleFeatureBuilder = ScalaSimpleFeatureFactory.featureBuilder(tubeType)
+
+  protected def buildFeature(id: String, geom: Geometry, start: Date, end: Date): SimpleFeature =
+    ScalaSimpleFeature.create(tubeType, id, geom, start, end)
 
   def getGeom(sf: SimpleFeature): Geometry = sf.getAttribute(0).asInstanceOf[Geometry]
   def getStartTime(sf: SimpleFeature): Date = sf.getAttribute(1).asInstanceOf[Date]
@@ -67,10 +68,9 @@ abstract class TubeBuilder(val tubeFeatures: SimpleFeatureCollection,
 
   protected def buffer(sf: SimpleFeature, meters: Double): SimpleFeature = {
     val bufferedGeom = bufferGeom(getGeom(sf), meters)
-    builder.reset()
-    builder.init(sf)
-    builder.set(0, bufferedGeom)
-    builder.buildFeature(sf.getID)
+    val buffered = ScalaSimpleFeature.copy(tubeType, sf)
+    buffered.setAttribute(0, bufferedGeom)
+    buffered
   }
 
   // transform the input tubeFeatures into the intermediate SF used by the
@@ -85,8 +85,7 @@ abstract class TubeBuilder(val tubeFeatures: SimpleFeatureCollection,
         throw new IllegalArgumentException("Unable to retrieve date field from input tubeFeatures...ensure there a field named \"" + dtgField + "\"")
       }
 
-      builder.reset()
-      builder.buildFeature(sf.getID, sf.getDefaultGeometry, date, null)
+      buildFeature(sf.getID, sf.getDefaultGeometry.asInstanceOf[Geometry], date, null)
     }
     features.toList
   }
@@ -150,8 +149,7 @@ class NoGapFill(tubeFeatures: SimpleFeatureCollection,
     val min = getStartTime(orderedFeatures.head)
     val max = getStartTime(orderedFeatures.last)
 
-    builder.reset()
-    builder.buildFeature(id, unionGeom, min, max)
+    buildFeature(id, unionGeom, min, max)
   }
 
   override def createTube(): Iterator[SimpleFeature] = {
@@ -192,12 +190,12 @@ class LineGapFill(tubeFeatures: SimpleFeatureCollection,
     val lineFeatures = if (pointsAndTimes.lengthCompare(1) == 0) {
       val (p1, t1) = pointsAndTimes.head
       logger.debug("Only a single result - can't create a line")
-      Iterator(builder.buildFeature(nextId, p1, t1, t1))
+      Iterator(buildFeature(nextId, p1, t1, t1))
     } else {
       pointsAndTimes.sliding(2).map { case Seq((p1, t1), (p2, t2)) =>
         val geo = if (p1.equals(p2)) p1 else makeIDLSafeLineString(p1.getCoordinate,p2.getCoordinate)
         logger.debug(s"Created Line-filled Geometry: ${WKTUtils.write(geo)} From ${WKTUtils.write(p1)} and ${WKTUtils.write(p2)}")
-        builder.buildFeature(nextId, geo, t1, t2)
+        buildFeature(nextId, geo, t1, t2)
       }
     }
     lineFeatures.map(buffer(_, bufferDistance))
@@ -229,7 +227,7 @@ class InterpolatedGapFill(tubeFeatures: SimpleFeatureCollection,
     val lineFeatures = if (pointsAndTimes.lengthCompare(1) == 0) {
       val (p1, t1) = pointsAndTimes.head
       logger.debug("Only a single result - can't create a line")
-      Iterator(builder.buildFeature(nextId, p1, t1, t1))
+      Iterator(buildFeature(nextId, p1, t1, t1))
     } else {
       pointsAndTimes.sliding(2).flatMap { case Seq((p1, t1), (p2, t2)) =>
         calc.setStartingGeographicPoint(p1.getX, p1.getY)
@@ -252,13 +250,13 @@ class InterpolatedGapFill(tubeFeatures: SimpleFeatureCollection,
             val destPoint = calc.getDestinationGeographicPoint
             segStep = new Coordinate(destPoint.getX, destPoint.getY, 0)
             val geo = makeIDLSafeLineString(segP1, segStep)
-            builder.buildFeature(nextId, geo, new Date(time0), new Date(time1))
+            buildFeature(nextId, geo, new Date(time0), new Date(time1))
           }
         } else {
           val geo = if (p1.equals(p2)) { p1 } else { makeIDLSafeLineString(p1.getCoordinate, p2.getCoordinate) }
           logger.debug(s"Created line-filled geometry: ${WKTUtils.write(geo)} " +
               s"from ${WKTUtils.write(p1)} and ${WKTUtils.write(p2)}")
-          Seq(builder.buildFeature(nextId, geo, t1, t2))
+          Seq(buildFeature(nextId, geo, t1, t2))
         }
       }
     }

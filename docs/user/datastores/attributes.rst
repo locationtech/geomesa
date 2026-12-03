@@ -138,3 +138,42 @@ elements:
         { name = geom, type = Point, srid = 4326   }
       ]
     }
+
+Nillable Attributes
+-------------------
+
+By default, attributes are nillable. An attribute can be made required with the attribute option ``nillable=false``.
+Unlike other attribute options, this value is set directly in the GeoTools ``AttributeDescriptor``, and not in the
+attribute user data:
+
+.. code-block:: java
+
+    import org.locationtech.geomesa.utils.interop.SimpleFeatureTypes;
+
+    String spec = "name:String:nillable=false,dtg:Date,*geom:Point:srid=4326";
+    SimpleFeatureType sft = SimpleFeatureTypes.createType("mySft", spec);
+    sft.getDescriptor("name").isNillable(); // false
+
+.. code-block:: javascript
+
+    geomesa.sfts.mySft = {
+      attributes = [
+        { name = name, type = String, nillable = false }
+        { name = dtg,  type = Date                     }
+        { name = geom, type = Point, srid = 4326       }
+      ]
+    }
+
+The descriptor's ``minOccurs`` is derived from ``nillable`` (``0`` if nillable, otherwise ``1``), and ``maxOccurs`` is
+always ``1``. When a feature type is encoded as a string or a TypeSafe configuration, ``nillable`` is only included
+if it is ``false``.
+
+.. warning::
+
+    The GeoTools ``SimpleFeatureBuilder`` silently replaces ``null`` values with default values for any non-nillable
+    attributes, for example an empty string, ``0``, the epoch date, or ``POINT (0 0)``. Features created with a
+    ``SimpleFeatureBuilder`` will thus never fail a non-null check, and may be persisted with unintended values.
+    To preserve ``null`` values, create features with ``ScalaSimpleFeature.create``, or instantiate a
+    ``ScalaSimpleFeature`` and set the attributes directly. GeoTools utility methods that use a
+    ``SimpleFeatureBuilder`` internally, such as ``DataUtilities.reType`` and ``DataUtilities.template``, will
+    also replace ``null`` values.

@@ -12,7 +12,7 @@ import org.apache.avro.file.DataFileStream
 import org.geotools.api.feature.simple.SimpleFeature
 import org.geotools.filter.identity.FeatureIdImpl
 import org.junit.runner.RunWith
-import org.locationtech.geomesa.features.ScalaSimpleFeatureFactory
+import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.features.avro.serialization.SimpleFeatureDatumReader
 import org.locationtech.geomesa.features.avro.{AbstractAvroSimpleFeatureTest, io}
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
@@ -166,16 +166,14 @@ class AvroDataFileTest extends Specification with AbstractAvroSimpleFeatureTest 
       val sft = SimpleFeatureTypes.createType("bytesTest",
         "b1:Bytes,b2:Bytes,m1:Map[String,Bytes],bl:List[Bytes],*geom:Point,dtg:Date")
 
-      val builder = ScalaSimpleFeatureFactory.featureBuilder(sft)
-      builder.reset()
-      builder.set("b1", "testencoding$^@#$\u0000\u0023".getBytes(StandardCharsets.ISO_8859_1))
-      builder.set("b2", null)
-      builder.set("m1", Map("a" -> Array(0.toByte, 1.toByte), "b" -> Array(235.toByte)))
-      builder.set("bl", List(Array(3.toByte, 4.toByte), Array(10.toByte, 4.toByte)))
-      builder.set("geom", WKTUtils.read("POINT(-110 30)"))
-      builder.set("dtg", "2012-01-02T05:06:07.000Z")
+      val sf = new ScalaSimpleFeature(sft, "fid")
+      sf.setAttribute("b1", "testencoding$^@#$\u0000\u0023".getBytes(StandardCharsets.ISO_8859_1))
+      sf.setAttribute("b2", null)
+      sf.setAttribute("m1", Map("a" -> Array(0.toByte, 1.toByte), "b" -> Array(235.toByte)))
+      sf.setAttribute("bl", List(Array(3.toByte, 4.toByte), Array(10.toByte, 4.toByte)))
+      sf.setAttribute("geom", WKTUtils.read("POINT(-110 30)"))
+      sf.setAttribute("dtg", "2012-01-02T05:06:07.000Z")
 
-      val sf = builder.buildFeature("fid")
       val tmpFile = getTmpFile
       val dfw = new io.AvroDataFileWriter(new FileOutputStream(tmpFile), sft)
       try {

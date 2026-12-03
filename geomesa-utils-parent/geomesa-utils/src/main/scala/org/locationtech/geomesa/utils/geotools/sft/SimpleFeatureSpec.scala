@@ -16,7 +16,8 @@ import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec.AttributeSp
 import org.locationtech.jts.geom._
 
 import java.util.regex.Pattern
-import java.util.{Date, UUID}
+import java.util.{Collections, Date, UUID}
+import scala.util.control.NonFatal
 
 /**
   * Intermediate format for simple feature types. Used for converting between string specs,
@@ -28,6 +29,8 @@ import java.util.{Date, UUID}
 case class SimpleFeatureSpec(attributes: Seq[AttributeSpec], options: Map[String, AnyRef])
 
 object SimpleFeatureSpec {
+
+  import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions.{OptDefault, OptNillable, OptSrid}
 
   /**
     * Intermediate format for attribute descriptors
@@ -57,6 +60,19 @@ object SimpleFeatureSpec {
     def options: Map[String, String]
 
     /**
+      * Whether the attribute is nillable. Configured through the `nillable` option, but unlike other options
+      * it's tracked as a property of the attribute descriptor instead of in the descriptor user data.
+      *
+      * @return true if the attribute is nillable (the default), otherwise false
+      */
+    def nillable: Boolean = options.get(OptNillable).forall { v =>
+      try { v.toBoolean } catch {
+        case NonFatal(e) =>
+          throw new IllegalArgumentException(s"Invalid option for attribute '$name': $OptNillable=$v", e)
+      }
+    }
+
+    /**
       * Convert to a spec string
       *
       * @return a partial spec string
@@ -80,7 +96,15 @@ object SimpleFeatureSpec {
       */
     def toDescriptor: AttributeDescriptor = {
       val builder = new AttributeTypeBuilder().binding(clazz)
-      descriptorOptions.foreach { case (k, v) => builder.userData(k, v) }
+      // nillable is a property of the descriptor, so we don't store it in the user data
+      (descriptorOptions - OptNillable).foreach { case (k, v) => builder.userData(k, v) }
+      val isNillible = nillable
+      // note: geotools will set minOccurs based on nillable (0 if nillable, otherwise 1), and maxOccurs to 1
+      builder.nillable(isNillible)
+      if (!isNillible) {
+        // geotools requires a default value for non-nillable attributes, but can't create one for all our types
+        nonNillableDefault(clazz).foreach(builder.defaultValue)
+      }
       builderHook(builder)
       builder.buildDescriptor(name)
     }
@@ -121,9 +145,32 @@ object SimpleFeatureSpec {
     protected def builderHook(builder: AttributeTypeBuilder): Unit = {}
   }
 
-  import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions.{OptDefault, OptSrid}
-
   private val simpleOptionPattern = Pattern.compile("[a-zA-Z0-9_]+")
+
+  private val geometryFactory = new GeometryFactory()
+
+  /**
+   * Gets a default value for a non-nillable attribute, for bindings that aren't handled by geotools.
+   *
+   * The default value is held by the attribute descriptor, and may be shared by any features created
+   * for that descriptor. Lists and maps are immutable, so that they can't be modified through one of those features.
+   * Geometries are mutable, so we create a new instance per descriptor, which is consistent with the default
+   * geometries that geotools creates.
+   *
+   * @param binding attribute type binding
+   * @return
+   */
+  private def nonNillableDefault(binding: Class[_]): Option[AnyRef] = {
+    if (binding == classOf[java.util.List[_]]) {
+      Some(Collections.emptyList())
+    } else if (binding == classOf[java.util.Map[_, _]]) {
+      Some(Collections.emptyMap())
+    } else if (binding == classOf[GeometryCollection]) {
+      Some(geometryFactory.createGeometryCollection())
+    } else {
+      None
+    }
+  }
 
   def attribute(sft: SimpleFeatureType, descriptor: AttributeDescriptor): AttributeSpec = {
     import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors.RichAttributeDescriptor
@@ -132,7 +179,12 @@ object SimpleFeatureSpec {
 
     val name = descriptor.getLocalName
     val binding = descriptor.getType.getBinding
-    val options = descriptor.getUserData.asScala.map { case (k, v) => k.toString -> v.toString }.toMap
+    val options = {
+      val userData = descriptor.getUserData.asScala.map { case (k, v) => k.toString -> v.toString }.toMap
+      // nillable comes from the descriptor itself, and overrides anything in the user data
+      // it's true by default, so we only need to track it if it's false
+      if (descriptor.isNillable) { userData - OptNillable } else { userData + (OptNillable -> "false") }
+    }
 
     if (simpleTypeMap.contains(binding.getSimpleName)) {
       SimpleAttributeSpec(name, binding, options)

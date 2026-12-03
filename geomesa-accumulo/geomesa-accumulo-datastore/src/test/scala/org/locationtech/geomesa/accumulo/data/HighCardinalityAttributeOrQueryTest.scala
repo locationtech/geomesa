@@ -12,7 +12,7 @@ import org.geotools.filter.text.ecql.ECQL
 import org.geotools.util.factory.Hints
 import org.junit.runner.RunWith
 import org.locationtech.geomesa.accumulo.TestWithFeatureType
-import org.locationtech.geomesa.features.ScalaSimpleFeatureFactory
+import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.SchemaBuilder
 import org.locationtech.geomesa.utils.index.Cardinality
@@ -31,13 +31,12 @@ class HighCardinalityAttributeOrQueryTest extends Specification with TestWithFea
     .spec
 
   val numFeatures = 10
-  val builder = ScalaSimpleFeatureFactory.featureBuilder(sft)
   val features = (0 until numFeatures).map { i =>
-    builder.set("geom", WKTUtils.read(s"POINT(45.0 45.$i)"))
-    builder.set("dtg", f"2014-01-01T01:00:$i%02d.000Z")
-    builder.set("high", "h" + i.toString)
-    builder.set("low", "l" + i.toString)
-    val sf = builder.buildFeature(i.toString)
+    val sf = new ScalaSimpleFeature(sft, i.toString)
+    sf.setAttribute("geom", WKTUtils.read(s"POINT(45.0 45.$i)"))
+    sf.setAttribute("dtg", f"2014-01-01T01:00:$i%02d.000Z")
+    sf.setAttribute("high", "h" + i.toString)
+    sf.setAttribute("low", "l" + i.toString)
     sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
     sf
   }
