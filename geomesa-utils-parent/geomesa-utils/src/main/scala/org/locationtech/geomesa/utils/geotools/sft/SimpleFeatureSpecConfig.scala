@@ -141,10 +141,11 @@ object SimpleFeatureSpecConfig {
     val options = conf.toStringMap().filterNot { case (k, _) => NonOptions.contains(k) }
 
     attribute match {
-      case s: SimpleAttributeSpec => s.copy(options = options)
-      case s: GeomAttributeSpec   => s.copy(options = options)
-      case s: ListAttributeSpec   => s.copy(options = options)
-      case s: MapAttributeSpec    => s.copy(options = options)
+      // note: re-create the specs instead of copying them, in order to extract any nillable flag from the options
+      case s: SimpleAttributeSpec => SimpleAttributeSpec(s.name, s.clazz, options)
+      case s: GeomAttributeSpec   => GeomAttributeSpec(s.name, s.clazz, options)
+      case s: ListAttributeSpec   => ListAttributeSpec(s.name, s.subClass, options)
+      case s: MapAttributeSpec    => MapAttributeSpec(s.name, s.keyClass, s.valueClass, options)
     }
   }
 }

@@ -313,6 +313,7 @@ Removed Methods
 * ``org.locationtech.geomesa.convert.all.TypeAwareInference#infer(String,() => InputStream,Option[SimpleFeatureType],Option[String])``
 * ``org.locationtech.geomesa.convert2.SimpleFeatureConverter#createEvaluationContext(Map,Counter,Counter)``
 * ``org.locationtech.geomesa.convert2.SimpleFeatureConverterFactory#infer(InputStream,Option[SimpleFeatureType],Option[String])``
+* ``org.locationtech.geomesa.features.ScalaSimpleFeatureFactory#featureBuilder``
 * ``org.locationtech.geomesa.filter.filterToString``
 * ``org.locationtech.geomesa.fs.data.FileSystemDataStore#this(FileContext)``
 * ``org.locationtech.geomesa.fs.storage.common.partitions.DateTimeScheme#apply(DateTimeFormatter)``
@@ -330,7 +331,9 @@ Removed Methods
 * ``org.locationtech.geomesa.utils.geohash.BoundingBox`` - various unused methods
 * ``org.locationtech.geomesa.utils.geohash.GeoHash`` - various unused methods
 * ``org.locationtech.geomesa.utils.geohash.GeohashUtils`` - various unused methods
+* ``org.locationtech.geomesa.utils.geotools.FeatureUtils#builder``
 * ``org.locationtech.geomesa.utils.geotools.FeatureUtils#copyToWriter``
+* ``org.locationtech.geomesa.utils.geotools.FeatureUtils#retype``
 * ``org.locationtech.geomesa.utils.io.CompressionUtils#compress(InputStream)``
 * ``org.locationtech.geomesa.utils.io.fs.FileSystemDelegate.FileHandle#write(CreateMode,Boolean)``
 

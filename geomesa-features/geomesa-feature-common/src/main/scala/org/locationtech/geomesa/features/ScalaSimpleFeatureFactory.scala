@@ -10,10 +10,7 @@ package org.locationtech.geomesa.features
 
 import org.geotools.api.feature.`type`.AttributeDescriptor
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
-import org.geotools.factory.CommonFactoryFinder
-import org.geotools.feature.AbstractFeatureFactoryImpl
-import org.geotools.feature.simple.SimpleFeatureBuilder
-import org.geotools.util.factory.Hints
+import org.geotools.feature.{AbstractFeatureFactoryImpl, FeatureBuilder}
 
 class ScalaSimpleFeatureFactory extends AbstractFeatureFactoryImpl {
 
@@ -30,21 +27,35 @@ class ScalaSimpleFeatureFactory extends AbstractFeatureFactoryImpl {
 
 object ScalaSimpleFeatureFactory {
 
-  private val hints = new Hints(Hints.FEATURE_FACTORY, classOf[ScalaSimpleFeatureFactory])
-  private val featureFactory = CommonFactoryFinder.getFeatureFactory(hints)
+  import scala.collection.JavaConverters._
 
-  def buildFeature(sft: SimpleFeatureType, attrs: Seq[AnyRef], id: String): SimpleFeature = {
-    val builder = featureBuilder(sft)
-    builder.addAll(attrs: _*)
-    builder.buildFeature(id)
-  }
+  /**
+   * Build a feature. Attributes will be converted to the appropriate type as necessary. Unlike `SimpleFeatureBuilder`,
+   * null values are not replaced with default values for non-nillable attributes.
+   *
+   * @param sft simple feature type
+   * @param attrs attribute values, corresponding to the feature type
+   * @param id feature id, or null to generate an id
+   * @return
+   */
+  def buildFeature(sft: SimpleFeatureType, attrs: Seq[AnyRef], id: String): SimpleFeature =
+    ScalaSimpleFeature.create(sft, featureId(id), attrs: _*)
 
+  /**
+   * Copy a feature, including user data. Attributes are copied by index, and will be converted to the
+   * appropriate type as necessary. Unlike `SimpleFeatureBuilder`, null values are not replaced with default
+   * values for non-nillable attributes.
+   *
+   * @param sft simple feature type for the new feature
+   * @param feature feature to copy
+   * @param id feature id for the new feature, or null to generate an id
+   * @return
+   */
   def copyFeature(sft: SimpleFeatureType, feature: SimpleFeature, id: String): SimpleFeature = {
-    val builder = featureBuilder(sft)
-    builder.init(feature)
-    builder.buildFeature(id)
+    val copy = ScalaSimpleFeature.create(sft, featureId(id), feature.getAttributes.asScala.toSeq: _*)
+    copy.getUserData.putAll(feature.getUserData)
+    copy
   }
 
-  def featureBuilder(sft: SimpleFeatureType): SimpleFeatureBuilder =
-    new SimpleFeatureBuilder(sft, featureFactory)
+  private def featureId(id: String): String = if (id == null) { FeatureBuilder.createDefaultFeatureId() } else { id }
 }

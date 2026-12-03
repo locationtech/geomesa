@@ -16,7 +16,8 @@ import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptions._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.Configs._
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.{AttributeOptions, Configs}
-import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpecConfig
+import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec.SimpleAttributeSpec
+import org.locationtech.geomesa.utils.geotools.sft.{SimpleFeatureSpecConfig, SimpleFeatureSpecParser}
 import org.locationtech.geomesa.utils.index.Cardinality
 import org.locationtech.geomesa.utils.text.KVPairParser
 import org.specs2.mutable.Specification
@@ -370,6 +371,124 @@ class SimpleFeatureTypesTest extends Specification {
       SimpleFeatureTypes.encodeDescriptor(sft, sft.getDescriptor(0)) mustEqual "date:Date"
       SimpleFeatureTypes.encodeDescriptor(sft, sft.getDescriptor(1)) mustEqual "sqlDate:Date"
       SimpleFeatureTypes.encodeDescriptor(sft, sft.getDescriptor(2)) mustEqual "sqlTimestamp:Timestamp"
+    }
+
+    "set nillable from spec strings" >> {
+      val sft = SimpleFeatureTypes.createType("test",
+        "name:String:nillable=false:index=true,age:Int,tags:List[String]:nillable=false," +
+            "props:Map[String,String]:nillable=false,dtg:Date:nillable=true,*geom:Point:srid=4326:nillable=false")
+      def occurs(sft: SimpleFeatureType, name: String): (Boolean, Int, Int) = {
+        val d = sft.getDescriptor(name)
+        (d.isNillable, d.getMinOccurs, d.getMaxOccurs)
+      }
+      foreach(Seq("name", "tags", "props", "geom"))(name => occurs(sft, name) mustEqual ((false, 1, 1)))
+      foreach(Seq("age", "dtg"))(name => occurs(sft, name) mustEqual ((true, 0, 1)))
+      sft.getGeometryDescriptor.getLocalName mustEqual "geom"
+      // verify the option is not set as user data
+      foreach(sft.getAttributeDescriptors.asScala)(_.getUserData.asScala.keys must not(contain("nillable")))
+      sft.getDescriptor("name").getUserData.asScala.toMap mustEqual Map("index" -> "true")
+
+      // verify round trip through spec strings, only encoding non-default values
+      val encoded = SimpleFeatureTypes.encodeType(sft)
+      encoded must contain("age:Integer,tags:List[String]:nillable=false,props:Map[String,String]:nillable=false,dtg:Date,")
+      val recovered = SimpleFeatureTypes.createType("test", encoded)
+      foreach(sft.getAttributeDescriptors.asScala.map(_.getLocalName)) { name =>
+        occurs(recovered, name) mustEqual occurs(sft, name)
+      }
+      SimpleFeatureTypes.encodeType(recovered) mustEqual encoded
+      // verify immutable types retain the values
+      val immutable = SimpleFeatureTypes.immutable(sft)
+      foreach(sft.getAttributeDescriptors.asScala.map(_.getLocalName)) { name =>
+        occurs(immutable, name) mustEqual occurs(sft, name)
+      }
+    }
+
+    "set nillable from typesafe config" >> {
+      val conf = ConfigFactory.parseString(
+        """
+          |{
+          |  type-name = "testconf"
+          |  attributes = [
+          |    { name = "name", type = "String", nillable = false, index = true }
+          |    { name = "age",  type = "Int" }
+          |    { name = "tags", type = "List[String]", nillable = false }
+          |    { name = "dtg",  type = "Date", nillable = true }
+          |    { name = "geom", type = "Point", srid = 4326, default = true, nillable = "false" }
+          |  ]
+          |}
+        """.stripMargin)
+      val sft = SimpleFeatureTypes.createType(conf, path = None)
+      def occurs(sft: SimpleFeatureType, name: String): (Boolean, Int, Int) = {
+        val d = sft.getDescriptor(name)
+        (d.isNillable, d.getMinOccurs, d.getMaxOccurs)
+      }
+      foreach(Seq("name", "tags", "geom"))(name => occurs(sft, name) mustEqual ((false, 1, 1)))
+      foreach(Seq("age", "dtg"))(name => occurs(sft, name) mustEqual ((true, 0, 1)))
+      sft.getDescriptor("name").getUserData.asScala.toMap mustEqual Map("index" -> "true")
+
+      // verify round trip through config
+      val typeConf = SimpleFeatureTypes.toConfig(sft, includePrefix = false)
+      def getFieldOpts(s: String): Map[String, AnyRef] =
+        typeConf.getConfigList("attributes").asScala.filter(_.getString("name") == s).head.entrySet().asScala.map { e =>
+          e.getKey -> e.getValue.unwrapped()
+        }.toMap
+      getFieldOpts("name") mustEqual Map("name" -> "name", "type" -> "String", "index" -> "true", "nillable" -> "false")
+      getFieldOpts("age") mustEqual Map("name" -> "age", "type" -> "Integer")
+      getFieldOpts("tags") must havePairs("name" -> "tags", "type" -> "List[String]", "nillable" -> "false")
+      getFieldOpts("dtg") mustEqual Map("name" -> "dtg", "type" -> "Date", "default" -> "true")
+      val recovered = SimpleFeatureTypes.createType(typeConf, path = None)
+      foreach(sft.getAttributeDescriptors.asScala.map(_.getLocalName)) { name =>
+        occurs(recovered, name) mustEqual occurs(sft, name)
+      }
+    }
+
+    "fail on invalid nillable values" >> {
+      SimpleFeatureTypes.createType("test", "name:String:nillable=foo") must throwAn[IllegalArgumentException]
+      // verify that the value is validated when parsing, not just when creating a descriptor
+      SimpleFeatureSpecParser.parseAttribute("name:String:nillable=foo") must throwAn[IllegalArgumentException]
+      val conf = ConfigFactory.parseString(
+        """{ type-name = "testconf", attributes = [{ name = "name", type = "String", nillable = "foo" }] }""")
+      SimpleFeatureTypes.createType(conf, path = None) must throwAn[IllegalArgumentException]
+    }
+
+    "track nillable separately from attribute options" >> {
+      val spec = SimpleFeatureSpecParser.parseAttribute("name:String:nillable=false:index=true")
+      spec.nillable must beFalse
+      spec.options mustEqual Map("index" -> "true")
+      spec.toSpec mustEqual "name:String:nillable=false:index=true"
+      SimpleFeatureSpecParser.parseAttribute("name:String:nillable=true:index=true").toSpec mustEqual
+          "name:String:index=true"
+      SimpleAttributeSpec("name", classOf[String], Map("nillable" -> "false"), nillable = true) must
+          throwAn[IllegalArgumentException]
+    }
+
+    "encode nillable for descriptors created outside of spec parsing" >> {
+      val builder = new SimpleFeatureTypeBuilder()
+      builder.setName("test")
+      builder.add("one", classOf[String])
+      builder.nillable(false).add("two", classOf[String])
+      SimpleFeatureTypes.encodeType(builder.buildFeatureType()) mustEqual "one:String,two:String:nillable=false"
+    }
+
+    "use the descriptor nillable property over user data" >> {
+      val builder = new SimpleFeatureTypeBuilder()
+      builder.setName("test")
+      builder.userData("nillable", "false").add("one", classOf[String])
+      val encoded = SimpleFeatureTypes.encodeType(builder.buildFeatureType())
+      encoded mustEqual "one:String"
+      SimpleFeatureTypes.createType("test", encoded).getDescriptor("one").isNillable must beTrue
+    }
+
+    "not share mutable default values between non-nillable descriptors" >> {
+      val sft = SimpleFeatureTypes.createType("test",
+        "one:GeometryCollection:nillable=false,two:GeometryCollection:nillable=false,tags:List[String]:nillable=false")
+      val one = sft.getDescriptor("one").getDefaultValue
+      val two = sft.getDescriptor("two").getDefaultValue
+      one must beAnInstanceOf[org.locationtech.jts.geom.GeometryCollection]
+      two must beAnInstanceOf[org.locationtech.jts.geom.GeometryCollection]
+      one must not(beTheSameAs(two))
+      sft.getDescriptor("tags").getDefaultValue.asInstanceOf[java.util.List[String]].add("foo") must
+          throwAn[UnsupportedOperationException]
     }
 
     "create schemas from sql dates" >> {
