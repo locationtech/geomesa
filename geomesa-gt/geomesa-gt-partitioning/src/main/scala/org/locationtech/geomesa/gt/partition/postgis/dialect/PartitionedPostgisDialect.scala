@@ -19,7 +19,7 @@ import org.geotools.geometry.jts._
 import org.geotools.jdbc.JDBCDataStore
 import org.geotools.referencing.CRS
 import org.geotools.util.factory.Hints
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, getColumnFlags}
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{ColumnFlags, SftUserData, getColumnFlags}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.filter.SplitFilterVisitor
 import org.locationtech.geomesa.gt.partition.postgis.dialect.functions.{LogCleaner, TruncateToPartition, TruncateToTenMinutes}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
@@ -193,27 +193,16 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
     isView(cx, TableIdentifier(schemaName, viewName))
 
   /**
-   * Gets the names of the attributes that are indexed in the main partition table for a feature type
+   * Gets the names of the attributes that are indexed and/or marked as not-nillable in the main partition table
+   * for a feature type
    *
    * @param schemaName database schema
    * @param sft feature type, as loaded from the jdbc store (i.e. named for its main view)
    * @param cx connection
    * @return
    */
-  def indexedColumns(schemaName: String, sft: SimpleFeatureType, cx: Connection): Seq[String] =
-    getColumnFlags(cx, TypeInfo(schemaName, sft)).get.indexed
-
-  /**
-   * Gets the names of the attributes that are backed by a 'not null' column in the write ahead table for a
-   * feature type
-   *
-   * @param schemaName database schema
-   * @param sft feature type, as loaded from the jdbc store (i.e. named for its main view)
-   * @param cx connection
-   * @return
-   */
-  def notNullColumns(schemaName: String, sft: SimpleFeatureType, cx: Connection): Seq[String] =
-    getColumnFlags(cx, TypeInfo(schemaName, sft)).get.notNull
+  def columnFlags(schemaName: String, sft: SimpleFeatureType, cx: Connection): ColumnFlags =
+    getColumnFlags(cx, TypeInfo(schemaName, sft)).get
 
   /**
    * Sets the feature type name that is exposed for a view
@@ -901,30 +890,30 @@ object PartitionedPostgisDialect extends StrictLogging {
       )
   }
 
-  implicit private def optionConversion[T](implicit conversion: Conversion[T]): Conversion[Option[T]] =
-    new OptionConversion[T](conversion)
-
-  private class OptionConversion[T](delegate: Conversion[T]) extends Conversion[Option[T]] {
-    override def convert(value: AnyRef): Option[T] = Option(value).map(delegate.convert)
-  }
-
-  implicit class GeometryAttributeConversions(val d: GeometryDescriptor) extends AnyVal {
-    def getSrid: Option[Int] =
-      Option(d.getUserData.get(JDBCDataStore.JDBC_NATIVE_SRID)).map(ConvertToInt.convert)
-        .orElse(
-          Option(d.getCoordinateReferenceSystem)
-            .flatMap(crs => Try(CRS.lookupEpsgCode(crs, true)).filter(_ != null).toOption.map(_.intValue())))
-    def getCoordinateDimensions: Option[Int] =
-      Option(d.getUserData.get(Hints.COORDINATE_DIMENSION)).map(ConvertToInt.convert)
-  }
-
   /**
    * The columns of a feature type that are flagged in the feature type when it's loaded
    *
    * @param notNull attribute names which don't allow nulls
    * @param indexed attribute names which have an index
    */
-  private case class ColumnFlags(notNull: List[String], indexed: List[String])
+  case class ColumnFlags(notNull: List[String], indexed: List[String])
+
+  implicit class GeometryAttributeConversions(val d: GeometryDescriptor) extends AnyVal {
+    def getSrid: Option[Int] =
+      Option(d.getUserData.get(JDBCDataStore.JDBC_NATIVE_SRID)).map(ConvertToInt.convert).orElse {
+        Option(d.getCoordinateReferenceSystem)
+          .flatMap(crs => Try(CRS.lookupEpsgCode(crs, true)).filter(_ != null).toOption.map(_.intValue()))
+      }
+    def getCoordinateDimensions: Option[Int] =
+      Option(d.getUserData.get(Hints.COORDINATE_DIMENSION)).map(ConvertToInt.convert)
+  }
+
+  implicit private def optionConversion[T](implicit conversion: Conversion[T]): Conversion[Option[T]] =
+    new OptionConversion[T](conversion)
+
+  private class OptionConversion[T](delegate: Conversion[T]) extends Conversion[Option[T]] {
+    override def convert(value: AnyRef): Option[T] = Option(value).map(delegate.convert)
+  }
 
   /**
    * Get the columns that are marked as 'not null' and the columns that are indexed, in a single query.

@@ -13,18 +13,18 @@ import com.typesafe.scalalogging.LazyLogging
 import org.geotools.api.data._
 import org.geotools.api.feature._
 import org.geotools.api.feature.`type`._
-import org.geotools.api.referencing.crs.CoordinateReferenceSystem
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
-import org.geotools.api.filter.identity.FeatureId
-import org.geotools.api.filter.expression.PropertyName
 import org.geotools.api.filter.Filter
+import org.geotools.api.filter.expression.PropertyName
+import org.geotools.api.filter.identity.FeatureId
+import org.geotools.api.referencing.crs.CoordinateReferenceSystem
 import org.geotools.data.simple._
 import org.geotools.data.store.{ContentDataStore, ContentEntry, DecoratingDataStore}
 import org.geotools.data.{DataUtilities, DefaultTransaction}
-import org.geotools.feature.{DecoratingFeature, FeatureCollection, FeatureTypes, NameImpl}
 import org.geotools.feature.`type`.{AttributeDescriptorImpl, GeometryDescriptorImpl}
 import org.geotools.feature.collection.DecoratingSimpleFeatureCollection
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder
+import org.geotools.feature.{DecoratingFeature, FeatureCollection, FeatureTypes, NameImpl}
 import org.geotools.filter.identity.FeatureIdImpl
 import org.geotools.filter.visitor.DuplicatingFilterVisitor
 import org.geotools.geometry.jts.ReferencedEnvelope
@@ -428,17 +428,15 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
       throw new IllegalArgumentException(s"Schema '$name' already exists")
     }
 
+    lazy val columnFlags = WithClose(getDataSource.getConnection)(partitionedDialect.columnFlags(getDatabaseSchema, existing, _))
+
     val attributes = existing.getAttributeDescriptors.asScala.map(_.getLocalName).filter(_ != VisCol)
     // an index can't be added to the existing tables without blocking writes, so it's added through a new generation
     // note: the index flags are missing from the existing type if they couldn't be loaded, so we verify them against
     // the database (which will fail if they still can't be loaded), to avoid creating a generation that isn't needed
     lazy val addsIndex = {
       val added = addedIndices(existing, updated)
-      added.nonEmpty && {
-        val indexed =
-          WithClose(getDataSource.getConnection)(partitionedDialect.indexedColumns(getDatabaseSchema, existing, _))
-        added.exists(!indexed.contains(_))
-      }
+      added.nonEmpty && added.exists(!columnFlags.indexed.contains(_))
     }
     // a column constraint can't be changed without locking (and scanning) the existing tables, so it's changed
     // through a new generation
@@ -454,11 +452,7 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
         existing.getDescriptor(name) != null && !dtg.contains(name) &&
             notNull(name) == (to.getMinOccurs <= 0 || to.isNillable)
       }
-      changes(name => isNotNull(existing.getDescriptor(name))) && {
-        val notNull =
-          WithClose(getDataSource.getConnection)(partitionedDialect.notNullColumns(getDatabaseSchema, existing, _))
-        changes(notNull.contains)
-      }
+      changes(name => isNotNull(existing.getDescriptor(name))) && changes(columnFlags.notNull.contains)
     }
     if (attributes != updated.getAttributeDescriptors.asScala.map(_.getLocalName) || changesNillable || addsIndex) {
       // create a new generation with the updated attributes, constraints and indices, which will include the

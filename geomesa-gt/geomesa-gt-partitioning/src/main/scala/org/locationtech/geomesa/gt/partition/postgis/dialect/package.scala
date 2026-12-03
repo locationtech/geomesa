@@ -266,13 +266,6 @@ package object dialect {
          |    FROM pg_catalog.pg_attribute
          |    WHERE ${notNullColumns(parent, cols.fid, cols.dtg)}
          |), '')""".stripMargin
-
-    /**
-     * A pl/pgsql expression that evaluates to the `regclass` of one of the partitioned tables for this type
-     *
-     * @param table name of a pl/pgsql variable that holds the unqualified, unescaped name of the table
-     */
-    def regclass(table: String): String = s"format('%I.%I', ${schema.asLiteral}, $table)::regclass"
   }
 
   object TypeInfo {
