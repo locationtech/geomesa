@@ -12,8 +12,10 @@ import com.datastax.oss.driver.api.core.{AllNodesFailedException, DefaultConsist
 import com.datastax.oss.driver.api.core.cql.SimpleStatement
 import com.datastax.oss.driver.api.core.servererrors.UnavailableException
 import org.geotools.api.data._
-import org.geotools.api.feature.simple.SimpleFeature
+import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
+import org.geotools.api.filter.Filter
 import org.geotools.data.collection.ListFeatureCollection
+import org.geotools.feature.simple.SimpleFeatureTypeBuilder
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.util.factory.Hints
 import org.junit.runner.RunWith
@@ -25,6 +27,8 @@ import org.locationtech.geomesa.index.geotools.GeoMesaDataStoreFactory.LooseBBox
 import org.locationtech.geomesa.index.utils.{ExplainString, Explainer}
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.conf.FeatureExpiration.FeatureTimeExpiration
+import org.locationtech.geomesa.utils.geotools.converters.FastConverter
+import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpecParser
 import org.locationtech.geomesa.utils.geotools.{SchemaBuilder, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.CloseWithLogging
 import org.slf4j.LoggerFactory
@@ -666,6 +670,293 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
 
       ds.removeSchema(typeName)
       ds.getSchema(typeName) must beNull
+    }
+
+    "cache stats calculated by analyze" in {
+      import SimpleFeatureTypes.Configs.{FeatureExpiration, StatsEnabled}
+
+      val typeName = "teststats"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val statsTable = ds.stats.metadata.catalog
+
+      def write(sft: SimpleFeatureType, ids: Range): Unit = {
+        val features = ids.map { i =>
+          val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", f"2014-01-${i + 1}%02dT00:00:00.000Z", s"POINT(4$i 5$i)")
+          sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+          sf: SimpleFeature
+        }
+        val fs = ds.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        fs.addFeatures(new ListFeatureCollection(sft, features.asJava))
+      }
+      def statRows(typeName: String): Seq[String] = {
+        val cql = s"SELECT key FROM $statsTable WHERE sft = ?"
+        ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
+      }
+      def analyzed(typeName: String): Option[String] =
+        ds.metadata.read(typeName, CassandraGeoMesaStats.StatsAnalyzedKey, cache = false)
+      def date(value: String): java.util.Date = FastConverter.convert(value, classOf[java.util.Date])
+
+      ds.getSchema(typeName) must beNull
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='365 days'"))
+      var sft = ds.getSchema(typeName)
+      sft must not(beNull)
+
+      write(sft, 0 until 4)
+
+      // no cached stats before analyze
+      ds.stats.getCount(sft) must beNone
+      ds.stats.getCount(sft, ECQL.toFilter("bbox(geom,39,49,44,54) AND name = 'name1'")) must beNone
+      ds.stats.getMinMax[String](sft, "name", exact = false) must beNone
+      analyzed(typeName) must beNone
+
+      ds.stats.writer.analyze(sft) must not(beEmpty)
+      analyzed(typeName) must beSome
+
+      ds.stats.getCount(sft) must beSome(4L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+      ds.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must
+          beSome((date("2014-01-01T00:00:00.000Z"), date("2014-01-04T00:00:00.000Z")))
+      val bounds = ds.getFeatureSource(typeName).getBounds
+      (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((40d, 50d, 43d, 53d))
+      ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
+          beSome(containTheSameElementsAs(Seq("name0", "name1", "name2", "name3")))
+      ds.getFeatureSource(typeName).getCount(Query.ALL) mustEqual 4
+
+      // the stats table never expires rows, even with feature expiry enabled
+      val ttl = "SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
+      ds.session.execute(SimpleStatement.newInstance(ttl, "geomesa_cassandra", statsTable)).one().getInt(0) mustEqual 0
+
+      // ingest doesn't update the stats - they are a snapshot until the next analyze
+      write(sft, 4 until 6)
+      ds.stats.getCount(sft) must beSome(4L)
+
+      // deletes are reflected after re-analyzing
+      val fw = ds.getFeatureWriter(typeName, ECQL.toFilter("IN('0')"), Transaction.AUTO_COMMIT)
+      try {
+        fw.hasNext must beTrue
+        fw.next
+        fw.remove()
+      } finally {
+        fw.close()
+      }
+      ds.stats.getCount(sft) must beSome(4L)
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(5L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name1", "name5"))
+
+      // rename the schema and an attribute
+      ds.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, "teststats2"))
+      sft = ds.getSchema("teststats2")
+      sft must not(beNull)
+      ds.stats.getCount(sft) must beSome(5L)
+      statRows(typeName) must beEmpty
+      analyzed("teststats2") must beSome
+
+      val builder = new SimpleFeatureTypeBuilder()
+      builder.init(sft)
+      builder.set(0, SimpleFeatureSpecParser.parseAttribute("label:String:index=true").toDescriptor)
+      val update = builder.buildFeatureType()
+      update.getUserData.putAll(sft.getUserData)
+      ds.updateSchema("teststats2", update)
+      sft = ds.getSchema("teststats2")
+      ds.stats.getCount(sft) must beSome(5L)
+      ds.stats.getMinMax[String](sft, "label", exact = false).map(_.bounds) must beSome(("name1", "name5"))
+
+      // removing the schema clears the stats
+      statRows("teststats2") must not(beEmpty)
+      ds.removeSchema("teststats2")
+      ds.getSchema("teststats2") must beNull
+      statRows("teststats2") must beEmpty
+      analyzed("teststats2") must beNone
+
+      // schemas with stats disabled are not analyzed
+      ds.createSchema(SimpleFeatureTypes.createType("teststatsdisabled", s"$spec;$StatsEnabled=false"))
+      sft = ds.getSchema("teststatsdisabled")
+      write(sft, 0 until 2)
+      ds.stats.writer.analyze(sft) must beEmpty
+      statRows("teststatsdisabled") must beEmpty
+      analyzed("teststatsdisabled") must beNone
+      ds.removeSchema("teststatsdisabled")
+      ds.getSchema("teststatsdisabled") must beNull
+    }
+
+    "update cached stats after removing features and re-analyzing" in {
+      val typeName = "teststatsremove"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val statsTable = ds.stats.metadata.catalog
+      val start = java.time.Instant.parse("2014-01-01T00:00:00.000Z")
+
+      def dtg(i: Int): java.util.Date = java.util.Date.from(start.plus(7L * i, java.time.temporal.ChronoUnit.DAYS))
+      def statRows(): Seq[String] = {
+        val cql = s"SELECT key FROM $statsTable WHERE sft = ?"
+        ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
+      }
+
+      ds.getSchema(typeName) must beNull
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+      val sft = ds.getSchema(typeName)
+      sft must not(beNull)
+      val fs = ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+
+      // one feature per week, so the per-week stats are split into separate rows
+      val features = (0 until 6).map { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", dtg(i), s"POINT(4$i 5$i)")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf: SimpleFeature
+      }
+      fs.addFeatures(new ListFeatureCollection(sft, features.asJava))
+
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(6L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name5"))
+      val rows = statRows()
+
+      // remove the first and last features by id, and one by attribute
+      fs.removeFeatures(ECQL.toFilter("IN('0', '5')"))
+      fs.removeFeatures(ECQL.toFilter("name = 'name2'"))
+      CloseableIterator(ds.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID) must
+          containTheSameElementsAs(Seq("1", "3", "4"))
+
+      // the stats are a snapshot until re-analyzed
+      ds.stats.getCount(sft) must beSome(6L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name5"))
+
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(3L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name1", "name4"))
+      ds.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must beSome((dtg(1), dtg(4)))
+      ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
+          beSome(containTheSameElementsAs(Seq("name1", "name3", "name4")))
+      val bounds = fs.getBounds
+      (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((41d, 51d, 44d, 54d))
+      ds.getFeatureSource(typeName).getCount(Query.ALL) mustEqual 3
+      // the per-week stats of the weeks without any features are removed
+      val remaining = statRows()
+      remaining.size must beLessThan(rows.size)
+      remaining must contain(beOneOf(rows: _*)).forall
+
+      // removing all features and re-analyzing clears the stats, instead of keeping the previous values
+      fs.removeFeatures(ECQL.toFilter("IN('1', '3', '4')"))
+      ds.stats.getCount(sft) must beSome(3L)
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft).getOrElse(0L) mustEqual 0L
+      ds.stats.getMinMax[String](sft, "name", exact = false) must beNone
+      ds.stats.getTopK[String](sft, "name", exact = false) must beNone
+      ds.getFeatureSource(typeName).getCount(Query.ALL) mustEqual 0
+
+      // removing all features with Filter.INCLUDE truncates the tables, which clears the stats right away
+      fs.addFeatures(new ListFeatureCollection(sft, features.asJava))
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(6L)
+      fs.removeFeatures(Filter.INCLUDE)
+      ds.stats.getCount(sft) must beNone
+      statRows() must beEmpty
+
+      ds.removeSchema(typeName)
+      ds.getSchema(typeName) must beNull
+      statRows() must beEmpty
+    }
+
+    "update cached stats after features expire and re-analyzing" in {
+      import SimpleFeatureTypes.Configs.FeatureExpiration
+
+      val typeName = "teststatsttl"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val statsTable = ds.stats.metadata.catalog
+
+      def statRows(): Seq[String] = {
+        val cql = s"SELECT key FROM $statsTable WHERE sft = ?"
+        ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
+      }
+      def ids(): Seq[String] =
+        CloseableIterator(ds.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
+
+      ds.getSchema(typeName) must beNull
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(8 seconds)'"))
+      val sft = ds.getSchema(typeName)
+      sft must not(beNull)
+
+      val now = System.currentTimeMillis()
+      val dates = Seq(
+        new java.util.Date(now), // expires in 8 seconds
+        new java.util.Date(now), // expires in 8 seconds
+        new java.util.Date(now + 30L * 86400000L), // expires in 30 days
+        new java.util.Date(now + 60L * 86400000L) // expires in 60 days
+      )
+      val features = dates.zipWithIndex.map { case (date, i) =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", date, s"POINT(4$i 5$i)")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf: SimpleFeature
+      }
+      ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+          .addFeatures(new ListFeatureCollection(sft, features.asJava))
+
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(4L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+      val rows = statRows()
+
+      eventually(40, 500.millis)(ids() must containTheSameElementsAs(Seq("2", "3")))
+
+      // cassandra expires the features without going through geomesa, so the stats still include them
+      ds.stats.getCount(sft) must beSome(4L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+      // the stats themselves don't expire with the features
+      statRows() must containTheSameElementsAs(rows)
+
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(2L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name2", "name3"))
+      ds.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must
+          beSome((dates(2), dates(3)))
+      ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
+          beSome(containTheSameElementsAs(Seq("name2", "name3")))
+      val bounds = ds.getFeatureSource(typeName).getBounds
+      (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((42d, 52d, 43d, 53d))
+      // the per-week stats of the week that only had expired features are removed
+      statRows().size must beLessThan(rows.size)
+
+      // expire the remaining features, by updating them with an expired date
+      val writer = ds.getFeatureWriter(typeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)
+      try {
+        while (writer.hasNext) {
+          writer.next().setAttribute("dtg", new java.util.Date(now - 86400000L))
+          writer.write()
+        }
+      } finally {
+        writer.close()
+      }
+      ids() must beEmpty
+
+      ds.stats.getCount(sft) must beSome(2L)
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft).getOrElse(0L) mustEqual 0L
+      ds.stats.getMinMax[String](sft, "name", exact = false) must beNone
+      ds.stats.getTopK[String](sft, "name", exact = false) must beNone
+
+      ds.removeSchema(typeName)
+      ds.getSchema(typeName) must beNull
+      statRows() must beEmpty
+    }
+
+    "drop the stats table on delete" in {
+      val catalog = "test_stats_delete"
+      val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
+          .asInstanceOf[CassandraDataStore]
+      try {
+        def exists(table: String): Boolean = {
+          val cql = "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
+          store.session.execute(SimpleStatement.newInstance(cql, "geomesa_cassandra", table)).one() != null
+        }
+        store.createSchema(SimpleFeatureTypes.createType("teststatsdelete", "name:String,dtg:Date,*geom:Point:srid=4326"))
+        store.stats.writer.analyze(store.getSchema("teststatsdelete"))
+        exists(s"${catalog}_stats") must beTrue
+        store.delete()
+        exists(s"${catalog}_stats") must beFalse
+        exists(catalog) must beFalse
+      } finally {
+        store.dispose()
+      }
     }
   }
 

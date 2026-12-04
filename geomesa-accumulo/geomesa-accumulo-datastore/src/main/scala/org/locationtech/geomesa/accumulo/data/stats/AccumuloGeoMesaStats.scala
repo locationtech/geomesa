@@ -108,6 +108,12 @@ class AccumuloGeoMesaStats(ds: AccumuloDataStore, val metadata: AccumuloBackedMe
     }
   }
 
+  override protected def removeStats(typeName: String, keys: Seq[String]): Unit = {
+    metadata.remove(typeName, keys)
+    // compact so that the deletes take effect before any new values are combined, see `write`
+    compact()
+  }
+
   /**
     * Performs a synchronous compaction of the stats table
     */
