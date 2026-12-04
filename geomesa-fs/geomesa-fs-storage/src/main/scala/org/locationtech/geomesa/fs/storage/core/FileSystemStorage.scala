@@ -44,7 +44,7 @@ import org.locationtech.geomesa.index.utils.SortingSimpleFeatureIterator
 import org.locationtech.geomesa.metrics.micrometer.utils.TagUtils
 import org.locationtech.geomesa.security.{AuthProviderParam, AuthUtils, AuthorizationsProvider, AuthsParam, SecurityUtils, VisibilityChecker, VisibilityUtils}
 import org.locationtech.geomesa.utils.collection.CloseableIterator
-import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
+import org.locationtech.geomesa.utils.geotools.{RequiredAttributes, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.{CloseQuietly, CloseWithLogging, WithClose}
 import org.locationtech.jts.geom.Geometry
 
@@ -559,11 +559,15 @@ case class FileSystemStorage(
     private val requireVis =
       new org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType(schema.sft).isVisibilityRequired
 
+    private val required = new RequiredAttributes(schema.sft)
+
     override def write(feature: SimpleFeature): Unit = {
       if (requireVis) {
         // check up front, so that an invalid feature is rejected without failing the transaction
         requireVisibilities(feature)
       }
+      // same as above, check up front - a failure in the parquet writer aborts the file
+      required.validate(feature)
       try { delegate.write(feature) } catch {
         // the file may be missing features or have a partial write, so the transaction can't be committed
         case NonFatal(e) => transaction.failed(e); throw e

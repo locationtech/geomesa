@@ -11,7 +11,7 @@ package schemes
 
 import org.apache.iceberg.PartitionSpec
 import org.apache.iceberg.expressions.{Expression, Expressions}
-import org.geotools.api.feature.simple.SimpleFeatureType
+import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionScheme.EnumeratedScheme
 import org.locationtech.jts.geom.Geometry
 
@@ -133,6 +133,18 @@ trait SpatialScheme extends PartitionScheme with EnumeratedScheme {
 object SpatialScheme {
 
   import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
+
+  /**
+   * Gets the error for a feature that can't be assigned to a partition, as it doesn't have a geometry
+   *
+   * @param feature feature
+   * @param attribute name of the geometry attribute used for partitioning
+   * @return
+   */
+  private[schemes] def missingGeometry(feature: SimpleFeature, attribute: String): IllegalArgumentException = {
+    new IllegalArgumentException(
+      s"Feature '${feature.getID}' has a null value for attribute '$attribute', which is required for partitioning")
+  }
 
   val HexChars: Seq[Char] = Range(0, 10).map(_.toString.charAt(0)) ++ Seq.tabulate(6)(i => ('a' + i).toChar)
 

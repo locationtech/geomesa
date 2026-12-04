@@ -69,6 +69,14 @@ object SimpleFeatureSpec {
       */
     def nillable: Boolean
 
+    /**
+      * Creates a copy of this attribute with a different nillable flag
+      *
+      * @param nillable whether the attribute is nillable
+      * @return
+      */
+    def withNillable(nillable: Boolean): AttributeSpec
+
     // note: name and options are constructor parameters in all our implementations, so they're initialized by this point
     require(!options.contains(OptNillable),
       s"Invalid options for attribute '$name': '$OptNillable' must be specified through the nillable field")
@@ -245,7 +253,9 @@ object SimpleFeatureSpec {
     * Simple attribute
     */
   case class SimpleAttributeSpec(name: String, clazz: Class[_], options: Map[String, String], nillable: Boolean)
-      extends AttributeSpec
+      extends AttributeSpec {
+    override def withNillable(nillable: Boolean): SimpleAttributeSpec = copy(nillable = nillable)
+  }
 
   object SimpleAttributeSpec {
     /**
@@ -268,6 +278,8 @@ object SimpleFeatureSpec {
     ) extends AttributeSpec {
 
     val default: Boolean = options.get(OptDefault).exists(_.toBoolean)
+
+    override def withNillable(nillable: Boolean): GeomAttributeSpec = copy(nillable = nillable)
 
     override def toSpec: String = if (default) { s"*${super.toSpec}" } else { super.toSpec }
 
@@ -301,6 +313,8 @@ object SimpleFeatureSpec {
     import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeConfigs.UserDataListType
 
     override val clazz: Class[java.util.List[_]] = classOf[java.util.List[_]]
+
+    override def withNillable(nillable: Boolean): ListAttributeSpec = copy(nillable = nillable)
     override val getClassSpec = s"List[${typeEncode(subClass)}]"
 
     override protected def specOptions: Map[String, String] = options - UserDataListType
@@ -330,6 +344,8 @@ object SimpleFeatureSpec {
     import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeConfigs._
 
     override val clazz: Class[java.util.Map[_, _]] = classOf[java.util.Map[_, _]]
+
+    override def withNillable(nillable: Boolean): MapAttributeSpec = copy(nillable = nillable)
     override val getClassSpec = s"Map[${typeEncode(keyClass)},${typeEncode(valueClass)}]"
 
     override protected def specOptions: Map[String, String] =

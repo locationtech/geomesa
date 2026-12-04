@@ -10,7 +10,9 @@ package org.locationtech.geomesa.fs.storage.core.schema
 
 import org.apache.iceberg.types.Types.{NestedField, StringType}
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
+import org.apache.parquet.schema.Type.Repetition
 import org.apache.parquet.schema.{LogicalTypeAnnotation, PrimitiveType, Types}
+import org.locationtech.geomesa.fs.storage.core.iceberg.nestedField
 import org.locationtech.geomesa.utils.geotools.ObjectType
 import org.locationtech.geomesa.utils.geotools.ObjectType.ObjectType
 
@@ -45,20 +47,23 @@ object ZValueField {
    *
    * @param geom geometry column name
    * @param geometryType geom type
+   * @param repetition whether the field is optional or required, which should match the geometry column
    * @return
    */
-  def parquetSchema(geom: String, geometryType: ObjectType): PrimitiveType =
-    Types.optional(PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named(name(geom, geometryType))
+  def parquetSchema(geom: String, geometryType: ObjectType, repetition: Repetition): PrimitiveType =
+    Types.primitive(PrimitiveTypeName.BINARY, repetition).as(LogicalTypeAnnotation.stringType()).named(name(geom, geometryType))
 
   /**
    * The iceberg schema for a z-value field
    *
    * @param geom geometry column name
    * @param geometryType geom type
+   * @param fieldIds field ids
+   * @param nillable whether the field is optional or required, which should match the geometry column
    * @return
    */
-  def icebergSchema(geom: String, geometryType: ObjectType, fieldIds: AtomicInteger): NestedField =
-    NestedField.optional(name(geom, geometryType)).withId(fieldIds.getAndIncrement()).ofType(StringType.get()).build()
+  def icebergSchema(geom: String, geometryType: ObjectType, fieldIds: AtomicInteger, nillable: Boolean): NestedField =
+    nestedField(name(geom, geometryType), nillable).withId(fieldIds.getAndIncrement()).ofType(StringType.get()).build()
 
   private def name(geom: String, geometryType: ObjectType): String = geometryType match {
     case ObjectType.POINT => z2FieldName(geom)

@@ -27,6 +27,14 @@ For example, a table with a ``location`` column (point geometries) and a ``path`
     ─┬─ __path_xz2__         VARCHAR (hex-encoded z-value)
      └─ __path_bbox__        ROW[xmin, ymin, xmax, ymax]
 
+Required Attributes
+-------------------
+
+An attribute that is not nillable is stored as a required field in the Iceberg table, which is exposed as a ``NOT NULL`` column
+through Trino. The Trino data store uses the column constraints to determine whether each attribute in a feature type is
+nillable. The companion columns for a geometry are ``NOT NULL`` if the geometry is, and nullable otherwise. See
+:ref:`fsds_required_attributes` for details on configuring required attributes.
+
 Spatial Partitioning
 --------------------
 

@@ -113,6 +113,11 @@ class IcebergSchemaEvolution(catalog: Catalog, tableId: TableIdentifier) extends
 
     override def add(attribute: AttributeDescriptor): CatalogUpdate = {
       stage { tx =>
+        if (!attribute.isNillable) {
+          // any existing data will be null for the new attribute
+          throw new UnsupportedOperationException(
+            s"Attribute '${attribute.getLocalName}' can not be added: attributes added to an existing schema must be nillable")
+        }
         colsFor(attribute).foldLeft(tx.updateSchema())((update, col) => update.addColumn(col.name(), col.`type`())).commit()
         val (columnSpecProp, columnSpec) = attributeProperty(attribute)
         tx.updateProperties().set(columnSpecProp, columnSpec).commit()
@@ -121,6 +126,10 @@ class IcebergSchemaEvolution(catalog: Catalog, tableId: TableIdentifier) extends
 
     /**
      * Update an attribute. The only supported type changes are widening (int -> long, etc) and modifying structural types.
+     *
+     * A non-nillable attribute can be made nillable, but a nillable attribute can't be made non-nillable, as the
+     * existing data may contain nulls.
+     *
      * For structural types, changes are detected based on the field names - fields with the same name will be treated as updates,
      * while fields with different names will be treated as new fields (and missing field names will be dropped).
      *
@@ -155,6 +164,17 @@ class IcebergSchemaEvolution(catalog: Catalog, tableId: TableIdentifier) extends
                 s"Attribute '${existing.getLocalName}' can not be changed to encoding '$encoding': " +
                   "only WKB encoding is supported for geometry types")
             }
+          }
+          // the only column change is whether the geometry is required, which also applies to the derived columns
+          val columns = IcebergSchemaEvolution.colsFor(update).map(c => c -> schema.schema.findField(c.name()))
+          val changed = columns.filter { case (column, existingColumn) => column.isOptional != existingColumn.isOptional }
+          if (changed.nonEmpty) {
+            val updateSchema = tx.updateSchema()
+            changed.foreach { case (column, existingColumn) =>
+              val path = FieldPath(existing.getLocalName, column.name())
+              checkNullabilityUpdates(path, column.isOptional, existingColumn.isOptional, updateSchema)
+            }
+            updateSchema.commit()
           }
         } else {
           // assertion: only geometry types create more than 1 column, so we only need to deal with .head

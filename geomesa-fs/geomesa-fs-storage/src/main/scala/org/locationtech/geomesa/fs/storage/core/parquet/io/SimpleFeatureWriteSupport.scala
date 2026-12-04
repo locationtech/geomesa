@@ -27,7 +27,7 @@ import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.{G
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.SimpleFeatureParquetSchema
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.VisibilityMetadata
 import org.locationtech.geomesa.fs.storage.core.schema.{BoundingBoxField, ColumnName, SimpleFeatureSchema, ZValueField}
-import org.locationtech.geomesa.utils.geotools.ObjectType
+import org.locationtech.geomesa.utils.geotools.{ObjectType, RequiredAttributes}
 import org.locationtech.geomesa.utils.geotools.ObjectType.ObjectType
 import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors.RichAttributeDescriptor
 import org.locationtech.geomesa.utils.io.CloseWithLogging
@@ -109,7 +109,13 @@ object SimpleFeatureWriteSupport {
       }
     }
 
+    // non-nillable attributes, which are written as required columns
+    // note: the storage writers also check this up front, this covers anything that writes files directly
+    private val required = new RequiredAttributes(schema.sft)
+
     def write(consumer: RecordConsumer, value: SimpleFeature): Unit = {
+      // note: we check this before we start the message, so that a failure doesn't leave a partially written record
+      required.validate(value)
       consumer.startMessage()
       fids.apply(consumer, value.getID)
       if (vis != null) {

@@ -283,7 +283,9 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
       Option(properties.get(key)) match {
         case None => logger.warn(s"No attribute spec for column '${f.name()}' (expected property '$key')"); None
         case Some(d) =>
-          try { Some(SimpleFeatureTypes.createDescriptor(d)) } catch {
+          // note: the column determines whether the attribute is nillable, regardless of the spec, as a required
+          // column must never be written with nulls, and it may have been modified outside of geomesa
+          try { Some(SimpleFeatureTypes.createDescriptor(d, f.isOptional)) } catch {
             case NonFatal(e) => logger.warn(s"Error parsing column spec as descriptor: $d", e); None
           }
       }
@@ -292,6 +294,7 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
 
   /**
    * Get a schema based on a simple feature type. Encoding can be configured through `encoding` in a geometry-attribute's user data.
+   * Attributes that are not nillable are created as required columns.
    *
    * Note: this should only be called for creating a new schema, for an existing table the field ids will not be correct
    *
@@ -314,15 +317,17 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
         require(d.getEncoding.map(GeometryEncoding.apply).forall(_ == GeometryEncoding.GeoParquetWkb),
           "Only WKB encoding is supported for Geometry types")
         // not yet supported in spark or trino: GeometryType.crs84()
-        builder += buildField(name.column, fieldIds.getAndIncrement(), BinaryType.get())
-        builder += BoundingBoxField.icebergSchema(name.column, fieldIds)
-        builder += ZValueField.icebergSchema(name.column, objectType(1), fieldIds)
+        builder += buildField(name.column, fieldIds.getAndIncrement(), BinaryType.get(), d.isNillable)
+        // note: the derived columns are always populated if the geometry is
+        builder += BoundingBoxField.icebergSchema(name.column, fieldIds, d.isNillable)
+        builder += ZValueField.icebergSchema(name.column, objectType(1), fieldIds, d.isNillable)
       } else if (objectType.last == ObjectType.JSON) {
         builder +=
           buildField(name.column, fieldIds.getAndIncrement(),
-            d.getJsonSchema().fold[Type](VariantType.get())(buildStructuralType(_, () => fieldIds.getAndIncrement())))
+            d.getJsonSchema().fold[Type](VariantType.get())(buildStructuralType(_, () => fieldIds.getAndIncrement())),
+            d.isNillable)
       } else {
-        builder += buildField(name.column, fieldIds.getAndIncrement(), getType(objectType, fieldIds))
+        builder += buildField(name.column, fieldIds.getAndIncrement(), getType(objectType, fieldIds), d.isNillable)
       }
     }
 
@@ -335,10 +340,11 @@ object SimpleFeatureIcebergSchema extends LazyLogging {
    * @param name field name
    * @param fieldId field id
    * @param fieldType field type
+   * @param nillable whether the field is optional or required
    * @return
    */
-  private def buildField(name: String, fieldId: Int, fieldType: Type): NestedField =
-    NestedField.optional(name).withId(fieldId).ofType(fieldType).build()
+  private def buildField(name: String, fieldId: Int, fieldType: Type, nillable: Boolean = true): NestedField =
+    nestedField(name, nillable).withId(fieldId).ofType(fieldType).build()
 
   /**
    * Builds the schema type for an attribute

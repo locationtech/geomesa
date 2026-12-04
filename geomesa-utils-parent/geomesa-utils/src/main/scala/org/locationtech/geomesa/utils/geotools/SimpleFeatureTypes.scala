@@ -16,7 +16,7 @@ import org.geotools.feature.AttributeTypeBuilder
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder
 import org.locationtech.geomesa.utils.geotools.NameableFeatureTypeFactory.NameableSimpleFeatureType
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.Configs.{DefaultDtgField, IndexIgnoreDtg}
-import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec.GeomAttributeSpec
+import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpec.{AttributeSpec, GeomAttributeSpec}
 import org.locationtech.geomesa.utils.geotools.sft._
 import org.locationtech.geomesa.utils.text.StringSerialization
 import org.parboiled.errors.ParsingException
@@ -264,8 +264,20 @@ object SimpleFeatureTypes {
     * @param spec attribute spec, e.g. 'foo:String'
     * @return
     */
-  def createDescriptor(spec: String): AttributeDescriptor = {
-    try { SimpleFeatureSpecParser.parseAttribute(spec).toDescriptor } catch {
+  def createDescriptor(spec: String): AttributeDescriptor = parseAttribute(spec).toDescriptor
+
+  /**
+    * Create a single attribute descriptor, overriding whether the attribute is nillable
+    *
+    * @param spec attribute spec, e.g. 'foo:String'
+    * @param nillable whether the attribute is nillable, regardless of any `nillable` option in the spec
+    * @return
+    */
+  def createDescriptor(spec: String, nillable: Boolean): AttributeDescriptor =
+    parseAttribute(spec).withNillable(nillable).toDescriptor
+
+  private def parseAttribute(spec: String): AttributeSpec = {
+    try { SimpleFeatureSpecParser.parseAttribute(spec) } catch {
       case e: ParsingException => throw new IllegalArgumentException(e.getMessage, e)
     }
   }
@@ -463,6 +475,8 @@ object SimpleFeatureTypes {
   def renameDescriptor(descriptor: AttributeDescriptor, newName: String): AttributeDescriptor = {
     val builder = new AttributeTypeBuilder()
     builder.init(descriptor)
+    // note: the default value isn't copied by init, and geotools can't create one for all our non-nillable types
+    builder.defaultValue(descriptor.getDefaultValue)
     builder.buildDescriptor(newName)
   }
 

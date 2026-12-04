@@ -119,6 +119,36 @@ The top-level element in the Avro schema must be a record, array or map type.
 
     Any values that do not match the structural type schema will not be persisted.
 
+.. _fsds_required_attributes:
+
+Configuring Required Attributes
+-------------------------------
+
+By default, any attribute may be ``null``. An attribute can be made required by marking it as not nillable, which
+will create the associated column as a required field in the Iceberg table, and in the Parquet data files. See
+:ref:`attribute_nillable` for details on how to specify nillable attributes. For example, to require a date and a
+geometry in every feature:
+
+.. code-block:: java
+
+    String spec = "name:String,dtg:Date:nillable=false,*geom:Point:srid=4326:nillable=false";
+
+Any attempt to write or update a feature with a ``null`` value for a required attribute will fail. Other query
+engines, such as Trino, will see the column as ``NOT NULL``. The internal columns that are derived from a geometry
+(the bounding box and spatial index) are required if the geometry is required, and optional otherwise.
+
+Note that a geometry that is used in a spatial partition scheme must be populated in every feature, even if it is
+nillable, as a feature can't be assigned to a partition without it.
+
+The Iceberg table determines whether an attribute is nillable: if a column is changed outside of GeoMesa (for
+example, with ``ALTER TABLE ... DROP NOT NULL``), the feature type will reflect the change the next time it is loaded.
+
+After a schema has been created:
+
+* A required attribute can be made nillable. Existing data files are not modified.
+* A nillable attribute can not be made required, as the existing data may contain ``null`` values.
+* Any attributes that are added to an existing schema must be nillable, as they will be ``null`` for the existing data.
+
 Configuring Geometry Encoding
 -----------------------------
 

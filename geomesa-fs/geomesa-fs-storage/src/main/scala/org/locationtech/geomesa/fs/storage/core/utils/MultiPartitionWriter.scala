@@ -12,6 +12,7 @@ import org.geotools.api.feature.simple.SimpleFeature
 import org.locationtech.geomesa.fs.storage.core.FileSystemStorage.FileSystemWriter
 import org.locationtech.geomesa.fs.storage.core.StorageTransaction.TableTransaction
 import org.locationtech.geomesa.fs.storage.core.{FileSystemStorage, Partition}
+import org.locationtech.geomesa.utils.geotools.RequiredAttributes
 
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -29,7 +30,13 @@ class MultiPartitionWriter(storage: FileSystemStorage, transaction: TableTransac
 
   transaction.opened()
 
-  override def write(feature: SimpleFeature): Unit = apply(feature)
+  private val required = new RequiredAttributes(storage.sft)
+
+  override def write(feature: SimpleFeature): Unit = {
+    // check this up front, as the partition can't be determined for an attribute that is null
+    required.validate(feature)
+    apply(feature)
+  }
 
   override def size: Long = throw new UnsupportedOperationException("MultiPartitionWriter creates multiple files")
 
