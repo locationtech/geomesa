@@ -551,6 +551,75 @@ class FileSystemStorageTest extends SpecificationWithJUnit with BeforeAfterAll w
       }
     }
 
+    "read and write variant json features" in {
+      val sft = SimpleFeatureTypes.createType("variant-test", "props:String:json=true,dtg:Date,*geom:Point:srid=4326")
+
+      val jsonValues = Seq(
+        """{"name":"alice","age":30,"tags":["a","b"],"nested":{"flag":true}}""",
+        """{"age":7.5,"tags":[]}""",
+        """["a",1,null]""",
+        null // null json value -> null attribute
+      )
+
+      val features = jsonValues.zipWithIndex.map { case (json, i) =>
+        val sf = new ScalaSimpleFeature(sft, i.toString)
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf.setAttribute("props", json)
+        sf.setAttribute("dtg", f"2014-01-${i + 1}%02dT00:00:01.000Z")
+        sf.setAttribute("geom", s"POINT(4$i 5$i)")
+        sf
+      }
+
+      def read(storage: FileSystemStorage, filter: String, transform: String*): Seq[SimpleFeature] = {
+        // note: an empty transform would return no attributes
+        val props = if (transform.isEmpty) { null } else { transform.toArray }
+        val query = new Query(sft.getTypeName, ECQL.toFilter(filter), props: _*)
+        CloseableIterator(storage.getReader(query, 1)).map(ScalaSimpleFeature.copy).toList.sortBy(_.getID)
+      }
+      // compare parsed trees so key ordering / whitespace don't matter
+      def parsed(features: Seq[SimpleFeature], attribute: String = "props"): Seq[AnyRef] =
+        features.map(f => Option(f.getAttribute(attribute).asInstanceOf[String]).map(JsonParser.parseString).orNull)
+
+      WithClose(StorageCatalog(newPath())) { catalog =>
+        WithClose(catalog.create(sft, schemes)) { storage =>
+          WithClose(storage.getMultiPartitionWriter())(writer => features.foreach(writer.write))
+
+          parsed(read(storage, "INCLUDE")) mustEqual parsed(features)
+          parsed(read(storage, "INCLUDE", "props", "geom")) mustEqual parsed(features)
+          read(storage, "props IS NULL").map(_.getID) mustEqual Seq("3")
+          read(storage, """"$.props.name" = 'alice'""").map(_.getID) mustEqual Seq("0")
+          read(storage, """"$.props.age" > 20""").map(_.getID) mustEqual Seq("0")
+          read(storage, "INCLUDE", """"$.props.name"""", "geom").map(_.getAttribute("$.props.name")) mustEqual
+              Seq("alice", null, null, null)
+
+          // a json null is read back as a null attribute
+          val jsonNull = ScalaSimpleFeature.copy(features.head)
+          jsonNull.setId("4")
+          jsonNull.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+          jsonNull.setAttribute("props", "null")
+          WithClose(storage.getMultiPartitionWriter())(_.write(jsonNull))
+          read(storage, "IN('4')").map(_.getAttribute("props")) mustEqual Seq(null)
+
+          // variants are read back as strings, so they can be updated
+          WithClose(storage.getUpdateWriter(ECQL.toFilter("IN('1', '3')"), 1)) { updater =>
+            while (updater.hasNext) {
+              val update = updater.next()
+              if (update.getID == "1") {
+                update.getAttribute("props") must beAnInstanceOf[String]
+                update.setAttribute("dtg", "2014-01-02T12:00:01.000Z")
+              } else {
+                update.setAttribute("props", """{"name":"bob"}""")
+              }
+              updater.write()
+            }
+          }
+          val updated = read(storage, "IN('0', '1', '2', '3')")
+          parsed(updated) mustEqual parsed(features.take(3)) ++ Seq(JsonParser.parseString("""{"name":"bob"}"""))
+          updated.map(_.getAttribute("dtg")).apply(1) mustEqual java.util.Date.from(java.time.Instant.parse("2014-01-02T12:00:01.000Z"))
+        }
+      }
+    }
+
     "read and write structural json with a top-level array of records" in {
       val avro =
         """{

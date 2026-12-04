@@ -11,13 +11,14 @@ package org.locationtech.geomesa.fs.storage.core.iceberg
 import com.google.gson._
 import org.apache.iceberg.types.Type.TypeID
 import org.apache.iceberg.types.Types.TimestampType
+import org.apache.iceberg.variants.{PhysicalType, Variant}
 import org.apache.iceberg.{Accessor, MetadataColumns, StructLike}
 import org.geotools.api.feature.`type`.AttributeDescriptor
 import org.geotools.api.feature.simple.SimpleFeatureType
 import org.geotools.api.filter.identity.FeatureId
 import org.locationtech.geomesa.features.AbstractSimpleFeature.AbstractMutableSimpleFeature
 import org.locationtech.geomesa.fs.storage.core.iceberg.StructSimpleFeature.ColumnAccessor
-import org.locationtech.geomesa.fs.storage.core.parquet.io.StructuralJson
+import org.locationtech.geomesa.fs.storage.core.parquet.io.{StructuralJson, VariantJsonWriter}
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.GeometryEncoding
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.GeometryEncoding.GeoParquetWkb
 import org.locationtech.geomesa.fs.storage.core.schema.{ColumnName, SimpleFeatureSchema}
@@ -29,7 +30,7 @@ import org.locationtech.geomesa.utils.json.JsonPathParser.{JsonPath, PathAttribu
 import org.locationtech.geomesa.utils.json.{JsonPathParser, JsonPathPropertyAccessor}
 import org.locationtech.geomesa.utils.text.WKBUtils
 
-import java.nio.ByteBuffer
+import java.nio.{ByteBuffer, ByteOrder}
 import java.time.{LocalDate, LocalDateTime, LocalTime, OffsetDateTime}
 import java.util.concurrent.atomic.AtomicLong
 import java.util.{Date, UUID}
@@ -140,8 +141,10 @@ object StructSimpleFeature {
         if (typed.isStructType) {
           // note: we might have to extract only a subset of the struct if some fields were added for filtering
           new ConverterAccessor(offset, new StructJsonPathConverter(typed, path.tail))
-        } else if (typed.isVariantType || typed.typeId() == TypeID.STRING) {
-          new VariantPathAccessor(offset, path.tail) // note: also works with string types
+        } else if (typed.isVariantType) {
+          new JsonPathAccessor(offset, path.tail, Some(FromVariantConverter))
+        } else if (typed.typeId() == TypeID.STRING) {
+          new JsonPathAccessor(offset, path.tail, None)
         } else {
           throw new IllegalArgumentException(s"Unexpected column for json path expression: ${cols(offset)}")
         }
@@ -176,9 +179,19 @@ object StructSimpleFeature {
     }
   }
 
-  private class VariantPathAccessor(i: Int, path: JsonPath) extends ColumnAccessor {
-    override def apply(row: StructLike): AnyRef =
-      JsonPathPropertyAccessor.evaluateJsonPath(row.get(i, classOf[String]), path)
+  /**
+   * Evaluates a json path against a json string
+   *
+   * @param i column index
+   * @param path json path
+   * @param converter converter to a json string, if the column is not already a string
+   */
+  private class JsonPathAccessor(i: Int, path: JsonPath, converter: Option[Converter]) extends ColumnAccessor {
+    override def apply(row: StructLike): AnyRef = {
+      val value = row.get(i, classOf[AnyRef])
+      val json = if (value == null) { null } else { converter.fold(value)(_.apply(value)) }
+      JsonPathPropertyAccessor.evaluateJsonPath(json.asInstanceOf[String], path)
+    }
   }
 
   private sealed trait Converter extends (AnyRef => AnyRef)
@@ -192,8 +205,15 @@ object StructSimpleFeature {
           throw new UnsupportedOperationException(encoding.toString)
         }
         Some(FromWkbConverter)
-      } else if (types.last == ObjectType.JSON && descriptor.getJsonSchema().isDefined) {
-        Some(new StructJsonConverter(schema.schema.findType(col)))
+      } else if (types.last == ObjectType.JSON) {
+        val typed = schema.schema.findType(col)
+        if (descriptor.getJsonSchema().isDefined) {
+          Some(new StructJsonConverter(typed))
+        } else if (typed.isVariantType) {
+          Some(FromVariantConverter)
+        } else {
+          None // plain string column
+        }
       } else if (types.head == ObjectType.LIST) {
         primitive(types.last).map(new ListConverter(_))
       } else if (types.head == ObjectType.MAP) {
@@ -276,6 +296,24 @@ object StructSimpleFeature {
       buffer.get(buf, 0, buf.length)
       buffer.position(pos)
       WKBUtils.read(buf)
+    }
+  }
+
+  /**
+   * Converter for a variant JSON attribute. Re-wraps the iceberg variant as a parquet variant (they share the same
+   * binary encoding), so that the JSON string is identical to the one produced by the native parquet reader.
+   */
+  private object FromVariantConverter extends Converter {
+    override def apply(value: AnyRef): AnyRef = {
+      val variant = value.asInstanceOf[Variant]
+      // a json null is treated the same as a null attribute
+      if (variant.value().`type`() == PhysicalType.NULL) { null } else {
+        val metadata = ByteBuffer.allocate(variant.metadata().sizeInBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        variant.metadata().writeTo(metadata, 0)
+        val bytes = ByteBuffer.allocate(variant.value().sizeInBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        variant.value().writeTo(bytes, 0)
+        VariantJsonWriter.toJson(new org.apache.parquet.variant.Variant(bytes, metadata))
+      }
     }
   }
 

@@ -72,9 +72,7 @@ class IcebergRequiredColumnsTest extends SpecificationWithJUnit with BeforeAfter
     sf.setAttribute("age", s"$i")
     sf.setAttribute("tags", java.util.Collections.singletonList(s"tag$i"))
     sf.setAttribute("json", s"""{"count":$i,"name":"${i}name"}""")
-    if (sft.indexOf("props") != -1) {
-      sf.setAttribute("props", s"""{"count":$i}""")
-    }
+    sf.setAttribute("props", s"""{"count":$i}""")
     sf.setAttribute("height", s"$i.5")
     sf.setAttribute("geom", s"POINT(4${i % 10} 5${i % 10})")
     sf.setAttribute("dtg", f"2014-01-${(i % 28) + 1}%02dT00:00:01.000Z")
@@ -125,18 +123,8 @@ class IcebergRequiredColumnsTest extends SpecificationWithJUnit with BeforeAfter
   }
 
   // gets the id and attributes of each feature, for comparisons
-  // note: variants aren't read back as strings, so we only check if they're null
-  private def comp(features: Seq[SimpleFeature]): Seq[Seq[AnyRef]] = {
-    features.sortBy(_.getID).map { feature =>
-      Seq[AnyRef](feature.getID) ++ feature.getFeatureType.getAttributeDescriptors.asScala.map { d =>
-        feature.getAttribute(d.getLocalName) match {
-          case null => null
-          case _ if d.getLocalName == "props" => "<variant>"
-          case v => v
-        }
-      }
-    }
-  }
+  private def comp(features: Seq[SimpleFeature]): Seq[Seq[AnyRef]] =
+    features.sortBy(_.getID).map(feature => Seq[AnyRef](feature.getID) ++ feature.getAttributes.asScala)
 
   private def nillable(sft: SimpleFeatureType): Map[String, Boolean] =
     sft.getAttributeDescriptors.asScala.map(d => d.getLocalName -> d.isNillable).toMap
@@ -201,11 +189,7 @@ class IcebergRequiredColumnsTest extends SpecificationWithJUnit with BeforeAfter
     }
 
     "reject null values for non-nillable attributes" in {
-      // note: we don't include a variant, as features with variants can't currently be updated
-      val sft = SimpleFeatureTypes.createType("required-test", spec.replace("props:String:json=true:nillable=false,", ""))
-      val required = this.required.filter(_ != "props")
-      val features = Seq.tabulate(10)(feature(sft, _))
-      withCatalog(Seq.empty, sft) { catalog =>
+      withCatalog(Seq.empty) { catalog =>
         WithClose(catalog.load(sft.getTypeName)) { storage =>
           // appends
           foreach(required) { name =>
@@ -213,10 +197,12 @@ class IcebergRequiredColumnsTest extends SpecificationWithJUnit with BeforeAfter
             invalid.setAttribute(name, null)
             write(storage, invalid) must throwAn[IllegalArgumentException](s"required attribute '$name'")
           }
-          // a json null is stored as a null for structural types
-          val jsonNull = feature(sft, 10)
-          jsonNull.setAttribute("json", "null")
-          write(storage, jsonNull) must throwAn[IllegalArgumentException]("required attribute 'json'")
+          // a json null is considered a null, for both structural types and variants
+          foreach(Seq("json", "props")) { name =>
+            val jsonNull = feature(sft, 10)
+            jsonNull.setAttribute(name, "null")
+            write(storage, jsonNull) must throwAn[IllegalArgumentException](s"required attribute '$name'")
+          }
           // nillable attributes can still be null
           val valid = feature(sft, 10)
           optional.foreach(valid.setAttribute(_, null))
