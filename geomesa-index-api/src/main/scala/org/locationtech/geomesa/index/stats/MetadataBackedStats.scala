@@ -162,6 +162,14 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def write(typeName: String, stats: Seq[WritableStat]): Unit
 
   /**
+    * Remove stats
+    *
+    * @param typeName simple feature type name
+    * @param keys keys of the stats to remove
+    */
+  protected def removeStats(typeName: String, keys: Seq[String]): Unit = metadata.remove(typeName, keys)
+
+  /**
     * Gets keys and stats to write. Some stats end up getting split for writing.
     *
     * @param stat stat to write
@@ -370,13 +378,33 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
       logger.debug(s"Calculating stats for ${sft.getTypeName}: $statString")
 
-      val stats = getStat[SeqStat](sft, statString, exact = true).getOrElse(new SeqStat(sft, Seq.empty))
+      // get the existing keys before calculating the stats, so that keys written concurrently
+      // (e.g. by ingest) aren't removed below
+      val existing = metadata.scan(sft.getTypeName, "", cache = false).map(_._1)
+
+      // note: don't use `getStat`, which returns None on errors - that would look the same as having no data,
+      // and below we would remove all the existing stats
+      val stats = try { execute[SeqStat](sft, Filter.INCLUDE, statString) } catch {
+        case NonFatal(e) =>
+          throw new RuntimeException(
+            s"Error calculating stats for ${sft.getTypeName} - existing stats were not modified", e)
+      }
 
       logger.trace(s"Stats for ${sft.getTypeName}: ${stats.stats.map(_.toJson).mkString(", ")}")
       logger.debug(s"Writing stats for ${sft.getTypeName}")
 
       // write the stats in one go - don't merge, this is the authoritative value
-      write(sft.getTypeName, getStatsForWrite(stats, sft, merge = false))
+      val writable = getStatsForWrite(stats, sft, merge = false)
+      write(sft.getTypeName, writable)
+
+      // remove any stats that weren't re-calculated, e.g. the per-period histograms and frequencies of
+      // time periods with no remaining data, or all stats if there isn't any data
+      val written = writable.map(_.key).toSet
+      val stale = existing.filterNot(written.contains)
+      if (stale.nonEmpty) {
+        logger.debug(s"Removing stale stats for ${sft.getTypeName}: ${stale.mkString(", ")}")
+        removeStats(sft.getTypeName, stale)
+      }
 
       // update our last run time
       ds match {

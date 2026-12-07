@@ -45,3 +45,7 @@ Expired data is removed from disk through compaction, after the table's ``gc_gra
 that expires, the ``TimeWindowCompactionStrategy`` is generally more efficient than the default compaction strategy.
 See the `Cassandra documentation <https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/twcs.html>`__
 for details.
+
+Expired features are removed by Cassandra without going through GeoMesa, so cached statistics still include them until
+the schema is analyzed again. To keep statistics current, re-run ``stats-analyze`` periodically. See
+:ref:`cassandra_stats`.

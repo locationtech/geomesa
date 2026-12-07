@@ -20,7 +20,6 @@ import org.locationtech.geomesa.index.index.id.IdIndex
 import org.locationtech.geomesa.index.index.z2.{XZ2Index, Z2Index}
 import org.locationtech.geomesa.index.index.z3.{XZ3Index, Z3Index}
 import org.locationtech.geomesa.index.metadata.{GeoMesaMetadata, MetadataStringSerializer}
-import org.locationtech.geomesa.index.stats.{GeoMesaStats, RunnableStats}
 import org.locationtech.geomesa.index.utils.DistributedLocking.LocalLocking
 import org.locationtech.geomesa.index.utils.Explainer
 import org.locationtech.geomesa.utils.concurrent.CachedThreadPool
@@ -42,7 +41,7 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override val adapter: CassandraIndexAdapter = new CassandraIndexAdapter(this)
 
-  override val stats: GeoMesaStats = new RunnableStats(this)
+  override val stats: CassandraGeoMesaStats = CassandraGeoMesaStats(this)
 
   override def getQueryPlan(query: Query, index: Option[String], explainer: Explainer): Seq[CassandraQueryPlan] =
     super.getQueryPlan(query, index, explainer).asInstanceOf[Seq[CassandraQueryPlan]]
@@ -50,6 +49,8 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
   override def delete(): Unit = {
     val tables = getTypeNames.flatMap(getAllIndexTableNames).distinct :+ config.catalog
     tables.toList.map(t => CachedThreadPool.submit(() => session.execute(schemaStatement(s"drop table $t")))).foreach(_.get)
+    // the stats table is only created once stats are written
+    session.execute(schemaStatement(s"drop table if exists ${stats.metadata.catalog}"))
   }
 
   override protected def preSchemaCreate(sft: SimpleFeatureType): Unit = {
