@@ -113,32 +113,45 @@ class RunnableStats(ds: DataStore) extends GeoMesaStats with LazyLogging {
   override def close(): Unit = {}
 
   /**
-    * Run an exact query against the data store
+    * Run an exact query against the data store. Errors are logged and an empty option is returned
     *
     * @param sft simple feature type
     * @param filter filter
     * @param query stat string
+    * @param queryHints query hints
     * @tparam T stat type
     * @return
     */
   protected def query[T <: Stat](sft: SimpleFeatureType, filter: Filter, query: String, queryHints: Hints = new Hints()): Option[T] = {
+    try { Some(execute[T](sft, filter, query, queryHints)) } catch {
+      case NonFatal(e) =>
+        logger.error(s"Error running stats query with stats '$query' and filter '${FilterHelper.toString(filter)}'", e)
+        None
+    }
+  }
+
+  /**
+    * Run an exact query against the data store, throwing an exception on any error
+    *
+    * @param sft simple feature type
+    * @param filter filter
+    * @param query stat string
+    * @param queryHints query hints
+    * @tparam T stat type
+    * @return
+    */
+  protected def execute[T <: Stat](sft: SimpleFeatureType, filter: Filter, query: String, queryHints: Hints = new Hints()): T = {
     val q = new Query(sft.getTypeName, filter)
     q.setHints(queryHints)
     q.getHints.put(QueryHints.STATS_STRING, query)
     q.getHints.put(QueryHints.ENCODE_STATS, java.lang.Boolean.TRUE)
 
-    try {
-      WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
-        // stats should always return exactly one result, even if there are no features in the table
-        val result = if (reader.hasNext) { reader.next.getAttribute(0).asInstanceOf[String] } else {
-          throw new IllegalStateException("Stats scan didn't return any rows")
-        }
-        Some(StatsScan.decodeStat(sft)(result).asInstanceOf[T])
+    WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
+      // stats should always return exactly one result, even if there are no features in the table
+      val result = if (reader.hasNext) { reader.next.getAttribute(0).asInstanceOf[String] } else {
+        throw new IllegalStateException("Stats scan didn't return any rows")
       }
-    } catch {
-      case NonFatal(e) =>
-        logger.error(s"Error running stats query with stats '$query' and filter '${FilterHelper.toString(filter)}'", e)
-        None
+      StatsScan.decodeStat(sft)(result).asInstanceOf[T]
     }
   }
 }
@@ -151,19 +164,13 @@ object RunnableStats {
     * @param ds datastore
     */
   class UnoptimizedRunnableStats(ds: DataStore) extends RunnableStats(ds) {
-    override protected def query[T <: Stat](sft: SimpleFeatureType, filter: Filter, query: String, queryHints: Hints): Option[T] = {
-      try {
-        val q = new Query(sft.getTypeName, filter, StatParser.propertyNames(sft, query): _*)
-        q.setHints(queryHints)
-        WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
-          val stat = Stat(reader.getFeatureType, query).asInstanceOf[T]
-          CloseableIterator(reader).foreach(stat.observe)
-          Some(stat)
-        }
-      } catch {
-        case NonFatal(e) =>
-          logger.error(s"Error running stats query with stats '$query' and filter '${FilterHelper.toString(filter)}'", e)
-          None
+    override protected def execute[T <: Stat](sft: SimpleFeatureType, filter: Filter, query: String, queryHints: Hints): T = {
+      val q = new Query(sft.getTypeName, filter, StatParser.propertyNames(sft, query): _*)
+      q.setHints(queryHints)
+      WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
+        val stat = Stat(reader.getFeatureType, query).asInstanceOf[T]
+        CloseableIterator(reader).foreach(stat.observe)
+        stat
       }
     }
   }

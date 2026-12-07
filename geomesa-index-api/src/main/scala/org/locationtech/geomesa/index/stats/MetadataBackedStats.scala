@@ -382,7 +382,13 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
       // (e.g. by ingest) aren't removed below
       val existing = metadata.scan(sft.getTypeName, "", cache = false).map(_._1)
 
-      val stats = getStat[SeqStat](sft, statString, exact = true).getOrElse(new SeqStat(sft, Seq.empty))
+      // note: don't use `getStat`, which returns None on errors - that would look the same as having no data,
+      // and below we would remove all the existing stats
+      val stats = try { execute[SeqStat](sft, Filter.INCLUDE, statString) } catch {
+        case NonFatal(e) =>
+          throw new RuntimeException(
+            s"Error calculating stats for ${sft.getTypeName} - existing stats were not modified", e)
+      }
 
       logger.trace(s"Stats for ${sft.getTypeName}: ${stats.stats.map(_.toJson).mkString(", ")}")
       logger.debug(s"Writing stats for ${sft.getTypeName}")

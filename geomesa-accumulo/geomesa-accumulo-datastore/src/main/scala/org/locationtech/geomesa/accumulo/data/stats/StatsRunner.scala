@@ -8,6 +8,7 @@
 
 package org.locationtech.geomesa.accumulo.data.stats
 
+import com.typesafe.scalalogging.LazyLogging
 import org.apache.accumulo.core.conf.ClientProperty
 import org.geotools.api.feature.simple.SimpleFeatureType
 import org.locationtech.geomesa.accumulo.data.AccumuloDataStore
@@ -21,6 +22,7 @@ import java.time.temporal.ChronoUnit
 import java.time.{Clock, Instant}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Callable, Executors, Future, TimeUnit}
+import scala.util.control.NonFatal
 
 /**
   * Update stats for a data store in a background thread. Uses distributed locking to ensure
@@ -104,7 +106,7 @@ class StatsRunner(ds: AccumuloDataStore) extends Runnable with Closeable {
   *                    If none, will wait indefinitely
   */
 class StatRunner(ds: AccumuloDataStore, sft: SimpleFeatureType, lockTimeout: Option[Long] = None)
-    extends Callable[Instant] with ZookeeperLocking {
+    extends Callable[Instant] with ZookeeperLocking with LazyLogging {
 
   override protected def zookeepers: String =
     ds.client.properties().getProperty(ClientProperty.INSTANCE_ZOOKEEPERS.getKey)
@@ -137,7 +139,10 @@ class StatRunner(ds: AccumuloDataStore, sft: SimpleFeatureType, lockTimeout: Opt
               nextUpdate
             } else {
               // run the update - this updates the last update time too
-              ds.stats.writer.analyze(sft)
+              // catch any errors, so that we don't stop the periodic scheduling, and try again next interval
+              try { ds.stats.writer.analyze(sft) } catch {
+                case NonFatal(e) => logger.error(s"Error running stats analysis for ${sft.getTypeName}:", e)
+              }
               Instant.now(Clock.systemUTC()).plus(updateInterval, ChronoUnit.MINUTES)
             }
           } finally {
