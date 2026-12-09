@@ -15,7 +15,6 @@ import org.locationtech.geomesa.index.api.IndexAdapter
 import org.locationtech.geomesa.index.metadata.MetadataSerializer
 import org.locationtech.geomesa.index.stats.GeoMesaStats.{GeoMesaStatWriter, StatUpdater}
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.{StatsMetadataSerializer, WritableStat}
-import org.locationtech.geomesa.index.stats.impl.CountStat
 import org.locationtech.geomesa.index.stats.{MetadataBackedStats, NoopStatUpdater, Stat}
 import org.locationtech.geomesa.utils.geotools.GeoToolsDateFormat
 
@@ -66,6 +65,8 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
           val values = stats.map { s =>
             if (s.merge) {
               // read without the cache, so that we see the latest value, including writes from other data stores
+              // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
+              // value is missing or incomplete (e.g. after a failed write)
               s.key -> nonNegative(metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat))
             } else {
               s.key -> s.stat
@@ -138,18 +139,6 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
    */
   private def invalidate(typeName: String, stats: Seq[WritableStat]): Unit =
     stats.foreach(s => metadata.invalidateCache(typeName, s.key))
-
-  /**
-   * Deletes are merged as negative counts, which could make the count negative if the stored value is missing or
-   * lower than expected (e.g. after a lost update)
-   *
-   * @param stat stat
-   * @return
-   */
-  private def nonNegative(stat: Stat): Stat = stat match {
-    case s: CountStat if s.count < 0 => new CountStat(s.sft, 0L)
-    case s => s
-  }
 
   class CassandraStatWriter extends MetadataStatWriter {
 

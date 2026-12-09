@@ -170,6 +170,46 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def removeStats(typeName: String, keys: Seq[String]): Unit = metadata.remove(typeName, keys)
 
   /**
+   * Removes negative counts from a stat. Deletes are tracked as negative counts and merged with the stored stats,
+   * which can result in negative counts if the stored value doesn't include the deleted features (e.g. if it's missing
+   * after a failed write). Modifies the stat in place, where possible.
+   *
+   * @param stat stat
+   * @return stat without negative counts
+   */
+  protected def nonNegative(stat: Stat): Stat = {
+    def clamp(counts: Array[Long]): Unit = {
+      var i = 0
+      while (i < counts.length) {
+        if (counts(i) < 0) {
+          counts(i) = 0
+        }
+        i += 1
+      }
+    }
+    stat match {
+      case s: CountStat =>
+        if (s.counter < 0) {
+          s.counter = 0
+        }
+        s
+
+      case s: TopK[Any] @unchecked =>
+        val items = s.summary.topK(TopK.StreamCapacity).toList
+        if (items.forall(_._2 > 0)) { s } else {
+          val clamped = new TopK[Any](s.sft, s.property)
+          items.foreach { case (item, count) => if (count > 0) { clamped.summary.offer(item, count) } }
+          clamped
+        }
+
+      case s: Histogram[_] => clamp(s.bins.counts); s
+      case s: Z3Histogram  => s.binMap.values.foreach(b => clamp(b.counts)); s
+      case s: SeqStat      => new SeqStat(s.sft, s.stats.map(nonNegative))
+      case s => s
+    }
+  }
+
+  /**
     * Gets keys and stats to write. Some stats end up getting split for writing.
     *
     * @param stat stat to write

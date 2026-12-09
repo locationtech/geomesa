@@ -787,7 +787,8 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
     "update cached stats on ingest" in {
       import CassandraGeoMesaStats.{StatsCompleteKey, StatsUpdateKey}
       import SimpleFeatureTypes.Configs.StatsEnabled
-      import org.locationtech.geomesa.index.stats.MetadataBackedStats.CountKey
+      import org.locationtech.geomesa.index.stats.MetadataBackedStats.{CountKey, HistogramKeyPrefix, TopKKeyPrefix}
+      import org.locationtech.geomesa.index.stats.impl.Histogram
 
       val typeName = "teststatsingest"
       val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
@@ -837,8 +838,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         // deletes decrement the count and top-k, but bounds never shrink until re-analyzed
         remove(sft, "IN('0')")
         ds.stats.getCount(sft) must beSome(3L)
-        topK(sft).getOrElse("name0", 0L) must beLessThanOrEqualTo(0L)
-        topK(sft).filter(_._2 > 0).keySet mustEqual Set("name1", "name2", "name3")
+        topK(sft) mustEqual Map("name1" -> 1L, "name2" -> 1L, "name3" -> 1L)
         ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
 
         // many concurrent writers in one data store don't lose updates
@@ -863,8 +863,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         }
         val total = 3L + threads * writers * perWriter
         ds.stats.getCount(sft) must beSome(total)
-        // each name appears total / 10 times (+/- the features written above)
-        topK(sft).keySet mustEqual (0 until 10).map(i => s"name$i").toSet
+        // each name is written threads * writers * perWriter / 10 times, plus names 1-3 from above
+        val perName = threads * writers * perWriter / 10L
+        topK(sft) mustEqual (0 until 10).map(i => s"name$i" -> (if (i >= 1 && i <= 3) { perName + 1 } else { perName })).toMap
         ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name9"))
 
         // analyze replaces the stats with exact values
@@ -893,18 +894,24 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         write(sft, 20020 until 20030)
         ds.stats.getCount(sft) must beSome(total + 30)
 
-        // schemas without complete stats (e.g. analyzed before stats were updated on ingest) aren't updated until
-        // analyzed again
+        // schemas without complete stats (e.g. analyzed before stats were updated on ingest, which wrote the
+        // 'stats-analyzed' key instead) aren't updated until analyzed again
         ds.stats.clearComplete(sft)
+        ds.metadata.insert(typeName, "stats-analyzed", "2026-12-01T00:00:00.000Z")
         write(sft, 20030 until 20040)
         ds.stats.getCount(sft) must beSome(total + 30)
         ds.stats.writer.analyze(sft)
         ds.stats.getCount(sft) must beSome(total + 40)
 
-        // the count doesn't go negative if deletes aren't matched by the stored count, e.g. after a lost update
-        ds.stats.metadata.remove(typeName, CountKey)
+        // stats don't go negative if deletes aren't matched by the stored values, e.g. after a failed write
+        ds.stats.metadata.remove(typeName, Seq(CountKey, s"$TopKKeyPrefix-name", s"$HistogramKeyPrefix-name"))
         remove(sft, "IN('1')")
-        ds.stats.getCount(sft).forall(_ >= 0) must beTrue
+        ds.stats.getCount(sft) must beSome(0L)
+        topK(sft).values.forall(_ > 0) must beTrue
+        ds.stats.metadata.read(typeName, s"$HistogramKeyPrefix-name", cache = false) must beLike {
+          case None => ok
+          case Some(h: Histogram[_]) => (0 until h.length).map(h.count).filter(_ < 0) must beEmpty
+        }
 
         // renaming the schema keeps updating the stats
         ds.stats.writer.analyze(sft)
