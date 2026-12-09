@@ -66,7 +66,9 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
             if (s.merge) {
               // read without the cache, so that we see the latest value, including writes from other data stores
               // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
-              // value is missing or incomplete (e.g. after a failed write)
+              // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
+              // stat in place, which is either a new object, or the updater's tracked stat (which is reset after
+              // flushing)
               s.key -> nonNegative(metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat))
             } else {
               s.key -> s.stat

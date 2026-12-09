@@ -74,7 +74,6 @@ class MetadataBackedStatsTest extends Specification {
       stats.clamp(seq).asInstanceOf[SeqStat].stats.head.asInstanceOf[CountStat].count mustEqual 0L
     }
 
-
     "work with initial values very close together" in {
       val pt0 = ScalaSimpleFeature.create(sft, "0", s"track-0", "2018-01-01T00:00:00.000Z", "POINT (-87.92926054 41.76166190973163)")
       val pt1 = ScalaSimpleFeature.create(sft, "1", s"track-1", "2018-01-01T01:00:00.000Z", "POINT (-87.92926053956762 41.76166191)")
