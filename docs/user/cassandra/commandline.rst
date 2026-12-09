@@ -50,21 +50,27 @@ The setting can be changed with ``updateSchema``. For example:
     sft.getUserData().put("geomesa.cassandra.stats.update", "analyze");
     dataStore.updateSchema("mySchema", sft);
 
+If the setting isn't included in a schema update, the existing value is kept. Values are case-insensitive.
+
 Updates on ingest are only applied once a schema has complete statistics. New schemas start with complete
-(i.e. empty) statistics. Schemas created with an earlier version of GeoMesa, or switched from ``analyze`` to ``ingest``,
-have no cached statistics, or are missing recent changes, until ``stats-analyze`` is run once, after which updates on
-ingest apply.
+(i.e. empty) statistics. Schemas created or analyzed with an earlier version of GeoMesa, switched from ``analyze`` to
+``ingest``, or with statistics newly enabled, have no cached statistics, or are missing recent changes, until
+``stats-analyze`` is run once, after which updates on ingest apply. Feature writers check this when they are created,
+so a long-lived writer (e.g. an ingest that is already running) doesn't pick up a change until it is re-opened.
 
 Statistics updated on ingest are approximate, as with the other data stores:
 
-* Deleted features are removed from the count, top-k and histograms, but the bounds (min/max values) never shrink.
+* Deleted features are removed from the count, top-k and histograms, but not from the frequencies (used to estimate
+  the number of features matching an attribute value), and the bounds (min/max values) never shrink.
 * Updating a feature, or writing a feature with an existing ID, counts it again.
 * Features that expire (see :ref:`cassandra_feature_expiry`), or that are changed without going through GeoMesa, are
   not reflected.
 * Updates are merged into the stored statistics by reading and re-writing them. Writes through one data store instance
   are serialized, but if several processes (e.g. GeoServer and the command-line tools) write to the same schema at the
   same time, an update may occasionally be lost.
-* Errors updating the statistics are logged, and don't fail the feature write.
+* Running ``stats-analyze`` while features are being written may miss or double count the features written during
+  the analysis. For exact values, run it while the schema isn't being written to.
+* Errors updating the statistics are logged, and don't fail the feature write. The failed update is dropped.
 
 Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates, or
 periodically for schemas with feature expiry. Until a schema has been analyzed or updated, no cached statistics are
