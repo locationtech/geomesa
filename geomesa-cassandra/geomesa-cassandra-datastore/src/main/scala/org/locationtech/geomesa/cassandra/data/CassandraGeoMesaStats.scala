@@ -89,7 +89,8 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
    */
   def markComplete(sft: SimpleFeatureType): Unit = {
     val date = GeoToolsDateFormat.format(Instant.now().atZone(ZoneOffset.UTC))
-    marker(s"INSERT INTO ${ds.config.catalog} (sft, key, value) VALUES (?, ?, ?)", sft.getTypeName, StatsCompleteKey, date)
+    val insert = s"INSERT INTO ${ds.config.catalog} (sft, key, value) VALUES (?, ?, ?)"
+    marker(insert, sft.getTypeName, StatsCompleteKey, date)
   }
 
   /**
@@ -168,7 +169,11 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
     override def updater(sft: SimpleFeatureType): StatUpdater = {
       if (!sft.statsEnabled) { NoopStatUpdater } else {
         try {
-          if (!updateOnIngest(sft)) { NoopStatUpdater } else if (isComplete(sft)) { new CassandraStatUpdater(sft) } else {
+          if (!updateOnIngest(sft)) {
+            NoopStatUpdater
+          } else if (isComplete(sft)) {
+            new CassandraStatUpdater(sft)
+          } else {
             logger.debug(s"Not updating stats for schema '${sft.getTypeName}' until it has been analyzed")
             NoopStatUpdater
           }
