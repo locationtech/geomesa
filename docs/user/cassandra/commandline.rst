@@ -35,12 +35,46 @@ data store parameter ``cassandra.query.consistency``. See :ref:`cassandra_parame
 Statistics
 ----------
 
-The Cassandra data store caches statistics in a separate table, ``<catalog>_stats``. Currently, cached statistics are
-only calculated by the ``stats-analyze`` command, described below, and they are not updated when features are written
-or deleted. Until a schema has been analyzed, no cached statistics are available for it. Once analyzed, the statistics
-are a snapshot of the data at that time, and they get out of date as the data changes, including when features
-expire (see :ref:`cassandra_feature_expiry`). To keep them current, re-run ``stats-analyze`` after loading or
-deleting data, or periodically, e.g. through ``cron``.
+The Cassandra data store caches statistics in a separate table, ``<catalog>_stats``. How the statistics are kept up to
+date is configured per schema, through the user data key ``geomesa.cassandra.stats.update``:
+
+* ``ingest`` (the default for new schemas): statistics are updated when features are written or deleted through
+  GeoMesa, and the ``stats-analyze`` command, described below, re-calculates them from the data.
+* ``analyze``: statistics are only calculated by ``stats-analyze``. They are a snapshot of the data at that time.
+
+The setting can be changed with ``updateSchema``. For example:
+
+.. code-block:: java
+
+    SimpleFeatureType sft = SimpleFeatureTypes.copy(dataStore.getSchema("mySchema"));
+    sft.getUserData().put("geomesa.cassandra.stats.update", "analyze");
+    dataStore.updateSchema("mySchema", sft);
+
+If the setting isn't included in a schema update, the existing value is kept. Values are case-insensitive.
+
+Updates on ingest are only applied once a schema has complete statistics. New schemas start with complete
+(i.e. empty) statistics. Schemas created or analyzed with an earlier version of GeoMesa, switched from ``analyze`` to
+``ingest``, or with statistics newly enabled, have no cached statistics, or are missing recent changes, until
+``stats-analyze`` is run once, after which updates on ingest apply. Feature writers check this when they are created,
+so a long-lived writer (e.g. an ingest that is already running) doesn't pick up a change until it is re-opened.
+
+Statistics updated on ingest are approximate, as with the other data stores:
+
+* Deleted features are removed from the count, top-k and histograms, but not from the frequencies (used to estimate
+  the number of features matching an attribute value), and the bounds (min/max values) never shrink.
+* Updating a feature, or writing a feature with an existing ID, counts it again.
+* Features that expire (see :ref:`cassandra_feature_expiry`), or that are changed without going through GeoMesa, are
+  not reflected.
+* Updates are merged into the stored statistics by reading and re-writing them. Writes through one data store instance
+  are serialized, but if several processes (e.g. GeoServer and the command-line tools) write to the same schema at the
+  same time, an update may occasionally be lost.
+* Running ``stats-analyze`` while features are being written may miss or double count the features written during
+  the analysis. For exact values, run it while the schema isn't being written to.
+* Errors updating the statistics are logged, and don't fail the feature write. The failed update is dropped.
+
+Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates, or
+periodically for schemas with feature expiry. Until a schema has been analyzed or updated, no cached statistics are
+available for it.
 
 Cached statistics are used, for example, for layer bounds and feature counts in GeoServer, and by the
 ``stats-bounds``, ``stats-count``, ``stats-histogram`` and ``stats-top-k`` commands, described in :ref:`cli_analytic`.
@@ -54,8 +88,9 @@ form ``--key-space``.
 ^^^^^^^^^^^^^^^^^
 
 Calculates the statistics of a schema by reading all of its data, and stores them in the stats table, replacing any
-previous values. Statistics are not calculated for schemas that have statistics disabled through
-``geomesa.stats.enable``.
+previous values. Once a schema has been analyzed, its statistics are also updated on ingest, unless it is configured
+with ``geomesa.cassandra.stats.update=analyze``. Statistics are not calculated for schemas that have statistics
+disabled through ``geomesa.stats.enable``.
 
 ======================== =========================================================
 Argument                 Description

@@ -17,6 +17,7 @@ import org.junit.runner.RunWith
 import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.index.{InMemoryMetadata, TestGeoMesaDataStore}
 import org.locationtech.geomesa.index.TestGeoMesaDataStore.TestStats
+import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.specs2.mutable.Specification
 import org.specs2.runner.JUnitRunner
@@ -29,6 +30,50 @@ class MetadataBackedStatsTest extends Specification {
   val sft = SimpleFeatureTypes.createType("test", "trackId:String:index=true,dtg:Date,*geom:Point:srid=4326")
 
   "MetadataBackedStatsTest" should {
+    "remove negative counts from merged stats" in {
+      import org.locationtech.geomesa.index.stats.impl.{CountStat, Histogram, SeqStat, TopK, Z3Histogram}
+
+      val stats = new ClampingStats(new TestGeoMesaDataStore(false))
+      val features = Seq.tabulate(2) { i =>
+        ScalaSimpleFeature.create(sft, s"$i", s"track-$i", s"2018-01-01T0$i:00:00.000Z", s"POINT (4$i 5$i)")
+      }
+      val f0 = features.head
+
+      // deletes without matching inserts are tracked as negative counts
+      val count = Stat(sft, Stat.Count()).asInstanceOf[CountStat]
+      count.unobserve(f0)
+      count.count mustEqual -1L
+      stats.clamp(count).asInstanceOf[CountStat].count mustEqual 0L
+
+      val topK = Stat(sft, Stat.TopK("trackId")).asInstanceOf[TopK[String]]
+      features.foreach(topK.observe)
+      topK.unobserve(f0)
+      topK.unobserve(f0)
+      topK.topK(10).toMap.get("track-0") must beSome(-1L)
+      stats.clamp(topK).asInstanceOf[TopK[String]].topK(10).toMap mustEqual Map("track-1" -> 1L)
+
+      val histogram =
+        Stat(sft, Stat.Histogram[java.util.Date]("dtg", 10, f0.getAttribute("dtg").asInstanceOf[java.util.Date],
+          features.last.getAttribute("dtg").asInstanceOf[java.util.Date])).asInstanceOf[Histogram[java.util.Date]]
+      histogram.unobserve(f0)
+      (0 until histogram.length).map(histogram.count).min mustEqual -1L
+      val clampedHistogram = stats.clamp(histogram).asInstanceOf[Histogram[java.util.Date]]
+      (0 until clampedHistogram.length).map(clampedHistogram.count).min mustEqual 0L
+
+      val z3 = Stat(sft, Stat.Z3Histogram("geom", "dtg", sft.getZ3Interval, 100)).asInstanceOf[Z3Histogram]
+      z3.observe(f0)
+      z3.unobserve(f0)
+      z3.unobserve(f0)
+      def z3Counts(h: Z3Histogram): Seq[Long] = h.timeBins.flatMap(b => (0 until h.length).map(h.count(b, _)))
+      z3Counts(z3).min mustEqual -1L
+      z3Counts(stats.clamp(z3).asInstanceOf[Z3Histogram]).min mustEqual 0L
+
+      // seq stats are clamped recursively
+      val seq = new SeqStat(sft, Seq(Stat(sft, Stat.Count())))
+      seq.stats.head.unobserve(f0)
+      stats.clamp(seq).asInstanceOf[SeqStat].stats.head.asInstanceOf[CountStat].count mustEqual 0L
+    }
+
     "work with initial values very close together" in {
       val pt0 = ScalaSimpleFeature.create(sft, "0", s"track-0", "2018-01-01T00:00:00.000Z", "POINT (-87.92926054 41.76166190973163)")
       val pt1 = ScalaSimpleFeature.create(sft, "1", s"track-1", "2018-01-01T01:00:00.000Z", "POINT (-87.92926053956762 41.76166191)")
@@ -80,6 +125,13 @@ class MetadataBackedStatsTest extends Specification {
       ds.stats.getMinMax[String](schema, "trackId") must beNone
       keys().size must beLessThan(analyzed.size)
     }
+  }
+
+  /**
+   * Exposes the protected methods for testing
+   */
+  class ClampingStats(ds: TestGeoMesaDataStore) extends TestStats(ds, new InMemoryMetadata[Stat]()) {
+    def clamp(stat: Stat): Stat = nonNegative(stat)
   }
 
   /**

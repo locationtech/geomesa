@@ -32,6 +32,9 @@ Parameter                            Type    Description
                                              :ref:`cassandra_stats`
 ==================================== ======= ========================================================================================
 
+Whether statistics are updated on ingest is configured per schema rather than through a data store parameter, using the
+user data key ``geomesa.cassandra.stats.update``. See :ref:`cassandra_stats`.
+
 Specify the keyspace separately from the catalog name. For example, use ``-k abc -c foobar``
 with the command-line tools, or ``cassandra.keyspace=abc`` and ``cassandra.catalog=foobar``
 in data store parameters. Catalog names must not contain a dot.
