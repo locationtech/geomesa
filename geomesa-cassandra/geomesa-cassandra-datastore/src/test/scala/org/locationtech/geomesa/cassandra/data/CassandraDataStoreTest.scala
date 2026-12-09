@@ -904,13 +904,12 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         ds.stats.getCount(sft) must beSome(total + 40)
 
         // stats don't go negative if deletes aren't matched by the stored values, e.g. after a failed write
-        ds.stats.metadata.remove(typeName, Seq(CountKey, s"$TopKKeyPrefix-name", s"$HistogramKeyPrefix-name"))
+        ds.stats.metadata.remove(typeName, Seq(CountKey, s"$TopKKeyPrefix-name", s"$HistogramKeyPrefix-dtg"))
         remove(sft, "IN('1')")
         ds.stats.getCount(sft) must beSome(0L)
-        topK(sft).values.forall(_ > 0) must beTrue
-        ds.stats.metadata.read(typeName, s"$HistogramKeyPrefix-name", cache = false) must beLike {
-          case None => ok
-          case Some(h: Histogram[_]) => (0 until h.length).map(h.count).filter(_ < 0) must beEmpty
+        topK(sft) must beEmpty
+        ds.stats.metadata.read(typeName, s"$HistogramKeyPrefix-dtg", cache = false) must beLike {
+          case Some(h: Histogram[_]) => (0 until h.length).map(h.count).min mustEqual 0L
         }
 
         // renaming the schema keeps updating the stats
@@ -1113,6 +1112,43 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.removeSchema(typeName)
       ds.getSchema(typeName) must beNull
       statRows() must beEmpty
+    }
+
+    "not fail feature writes if the stats can't be updated" in {
+      val catalog = "test_stats_errors"
+      val typeName = "teststatserrors"
+      val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
+          .asInstanceOf[CassandraDataStore]
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        def write(ids: Range): Unit = {
+          val features = ids.map { i =>
+            val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", "2014-01-01T00:00:00.000Z", s"POINT(4$i 5$i)")
+            sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+            sf: SimpleFeature
+          }
+          store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+              .addFeatures(new ListFeatureCollection(sft, features.asJava))
+        }
+        def ids(): Seq[String] =
+          CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
+
+        write(0 until 2)
+        store.stats.getCount(sft) must beSome(2L)
+
+        // make the stats writes fail
+        store.session.execute(SimpleStatement.newInstance(s"DROP TABLE ${store.stats.metadata.catalog}"))
+
+        // the features are still written, and the stats update is dropped
+        write(2 until 4) must not(throwAn[Exception])
+        ids() must containTheSameElementsAs(Seq("0", "1", "2", "3"))
+        // analyze still fails, instead of silently not updating the stats
+        store.stats.writer.analyze(sft) must throwAn[Exception]
+      } finally {
+        store.delete()
+        store.dispose()
+      }
     }
 
     "drop the stats table on delete" in {

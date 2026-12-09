@@ -89,13 +89,6 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
           .foreach(sft.getUserData.put(CassandraGeoMesaStats.StatsUpdateKey, _))
     }
     CassandraGeoMesaStats.normalizeUpdateMode(sft)
-    // if the stats weren't being updated on ingest before, they are missing any changes since then, so wait for
-    // them to be re-analyzed before updating them. this is done before the schema is updated, so that a failure
-    // can't leave the schema updating stats that aren't complete
-    def ingestUpdates(s: SimpleFeatureType): Boolean = s.statsEnabled && CassandraGeoMesaStats.updateOnIngest(s)
-    if (!ingestUpdates(previous) && ingestUpdates(sft)) {
-      stats.clearComplete(previous)
-    }
     // validate any feature expiration - only if changed, so that existing schemas with an unsupported expiration
     // (e.g. shared tables) can still be updated
     if (sft.getFeatureExpiration != previous.getFeatureExpiration) {
@@ -104,6 +97,13 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
       if (sft.isFeatureExpirationEnabled && sft.isTableSharing) {
         throw new IllegalArgumentException("Feature expiration is not supported for schemas with shared tables")
       }
+    }
+    // if the stats weren't being updated on ingest before, they are missing any changes since then, so wait for
+    // them to be re-analyzed before updating them. this is done before the schema is updated, so that a failure
+    // can't leave the schema updating stats that aren't complete
+    def ingestUpdates(s: SimpleFeatureType): Boolean = s.statsEnabled && CassandraGeoMesaStats.updateOnIngest(s)
+    if (!ingestUpdates(previous) && ingestUpdates(sft)) {
+      stats.clearComplete(previous)
     }
   }
 
