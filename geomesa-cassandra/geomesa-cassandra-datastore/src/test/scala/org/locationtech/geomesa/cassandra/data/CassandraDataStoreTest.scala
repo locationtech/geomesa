@@ -609,7 +609,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         CloseableIterator(ds.getFeatureReader(new Query(typeName, ECQL.toFilter(filter)), Transaction.AUTO_COMMIT)).toList
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(8 seconds)'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -697,7 +699,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       def date(value: String): java.util.Date = FastConverter.convert(value, classOf[java.util.Date])
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='365 days'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='365 days',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       var sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -726,7 +730,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       val ttl = "SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
       ds.session.execute(SimpleStatement.newInstance(ttl, "geomesa_cassandra", statsTable)).one().getInt(0) mustEqual 0
 
-      // ingest doesn't update the stats - they are a snapshot until the next analyze
+      // with 'analyze', ingest doesn't update the stats - they are a snapshot until the next analyze
       write(sft, 4 until 6)
       ds.stats.getCount(sft) must beSome(4L)
 
@@ -780,6 +784,112 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.getSchema("teststatsdisabled") must beNull
     }
 
+    "update cached stats on ingest" in {
+      import CassandraGeoMesaStats.{StatsAnalyzedKey, StatsUpdateKey}
+      import SimpleFeatureTypes.Configs.StatsEnabled
+
+      val typeName = "teststatsingest"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+
+      def features(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
+          s"POINT(4${i % 10} 5${i % 10})")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      }
+      def write(sft: SimpleFeatureType, ids: Range): Unit = {
+        val fs = ds.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        fs.addFeatures(new ListFeatureCollection(sft, features(sft, ids).asJava))
+      }
+      def analyzed(): Option[String] = ds.metadata.read(typeName, StatsAnalyzedKey, cache = false)
+      def update(mode: String): SimpleFeatureType = {
+        val update = SimpleFeatureTypes.copy(ds.getSchema(typeName))
+        update.getUserData.put(StatsUpdateKey, mode)
+        ds.updateSchema(typeName, update)
+        ds.getSchema(typeName)
+      }
+
+      ds.getSchema(typeName) must beNull
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+      var sft = ds.getSchema(typeName)
+      sft must not(beNull)
+      // new schemas update stats on ingest, and their (empty) stats are complete
+      sft.getUserData.get(StatsUpdateKey) mustEqual "ingest"
+      analyzed() must beSome
+
+      write(sft, 0 until 4)
+      ds.stats.getCount(sft) must beSome(4L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+      ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
+          beSome(containTheSameElementsAs(Seq("name0", "name1", "name2", "name3")))
+      val bounds = ds.getFeatureSource(typeName).getBounds
+      (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((40d, 50d, 43d, 53d))
+
+      // deletes decrement the count, but bounds never shrink until re-analyzed
+      ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore].removeFeatures(ECQL.toFilter("IN('0')"))
+      ds.stats.getCount(sft) must beSome(3L)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+
+      // concurrent writers in one data store don't lose updates
+      val threads = 8
+      val perThread = 1000
+      val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+      try {
+        val futures = (0 until threads).map { t =>
+          val start = 100 + t * perThread
+          pool.submit(new Runnable() { override def run(): Unit = write(sft, start until start + perThread) })
+        }
+        futures.foreach(_.get())
+      } finally {
+        pool.shutdown()
+      }
+      ds.stats.getCount(sft) must beSome(3L + threads * perThread)
+
+      // analyze replaces the stats with exact values
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(3L + threads * perThread)
+      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name9"))
+
+      // with 'analyze', ingest doesn't update the stats
+      sft = update("analyze")
+      write(sft, 20000 until 20010)
+      ds.stats.getCount(sft) must beSome(3L + threads * perThread)
+
+      // switching back to 'ingest' waits for the next analyze, as the stats are missing the writes since then
+      sft = update("ingest")
+      analyzed() must beNone
+      write(sft, 20010 until 20020)
+      ds.stats.getCount(sft) must beSome(3L + threads * perThread)
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(23L + threads * perThread)
+      write(sft, 20020 until 20030)
+      ds.stats.getCount(sft) must beSome(33L + threads * perThread)
+
+      // schemas without complete stats (e.g. created before stats were supported) aren't updated until analyzed
+      ds.metadata.remove(typeName, StatsAnalyzedKey)
+      write(sft, 20030 until 20040)
+      ds.stats.getCount(sft) must beSome(33L + threads * perThread)
+      ds.stats.writer.analyze(sft)
+      ds.stats.getCount(sft) must beSome(43L + threads * perThread)
+
+      ds.removeSchema(typeName)
+      ds.getSchema(typeName) must beNull
+
+      // invalid values are rejected
+      ds.createSchema(SimpleFeatureTypes.createType("teststatsinvalid", s"$spec;$StatsUpdateKey=foo")) must
+          throwAn[IllegalArgumentException]
+      ds.getSchema("teststatsinvalid") must beNull
+
+      // schemas with stats disabled don't get the setting, and aren't updated
+      ds.createSchema(SimpleFeatureTypes.createType("teststatsoff", s"$spec;$StatsEnabled=false"))
+      sft = ds.getSchema("teststatsoff")
+      sft.getUserData.containsKey(StatsUpdateKey) must beFalse
+      write(sft, 0 until 2)
+      ds.stats.getCount(sft) must beNone
+      ds.removeSchema("teststatsoff")
+      ds.getSchema("teststatsoff") must beNull
+    }
+
     "update cached stats after removing features and re-analyzing" in {
       val typeName = "teststatsremove"
       val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
@@ -793,7 +903,8 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
       val fs = ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
@@ -872,7 +983,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         CloseableIterator(ds.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(8 seconds)'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 

@@ -61,6 +61,19 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
     }
     super.preSchemaCreate(sft)
     CassandraIndexAdapter.timeToLive(sft) // validate any feature expiration
+    // update stats on ingest by default, and validate any configured value
+    if (sft.statsEnabled && !sft.getUserData.containsKey(CassandraGeoMesaStats.StatsUpdateKey)) {
+      sft.getUserData.put(CassandraGeoMesaStats.StatsUpdateKey, CassandraGeoMesaStats.StatsUpdateIngest)
+    }
+    CassandraGeoMesaStats.validateUpdateMode(sft)
+  }
+
+  override protected def onSchemaCreated(sft: SimpleFeatureType): Unit = {
+    super.onSchemaCreated(sft)
+    // the stats of a new schema are complete (i.e. empty), so they can be updated on ingest
+    if (sft.statsEnabled && CassandraGeoMesaStats.updateOnIngest(sft)) {
+      CassandraGeoMesaStats.markComplete(this, sft)
+    }
   }
 
   override protected def preSchemaUpdate(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
@@ -70,6 +83,7 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
     }
     sft.getUserData.put(SimpleFeatureTypes.Configs.UpdateRenameTables, java.lang.Boolean.FALSE)
     super.preSchemaUpdate(sft, previous)
+    CassandraGeoMesaStats.validateUpdateMode(sft)
     // validate any feature expiration - only if changed, so that existing schemas with an unsupported expiration
     // (e.g. shared tables) can still be updated
     if (sft.getFeatureExpiration != previous.getFeatureExpiration) {
@@ -83,6 +97,12 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override protected def onSchemaUpdated(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
     super.onSchemaUpdated(sft, previous)
+    // if the stats weren't being updated on ingest before, they are missing any changes since then, so wait for
+    // them to be re-analyzed before updating them
+    def ingestUpdates(s: SimpleFeatureType): Boolean = s.statsEnabled && CassandraGeoMesaStats.updateOnIngest(s)
+    if (!ingestUpdates(previous) && ingestUpdates(sft)) {
+      metadata.remove(sft.getTypeName, CassandraGeoMesaStats.StatsAnalyzedKey)
+    }
     // update the time-to-live of existing tables - note that this only affects rows written afterwards
     // this is done whenever an expiration is configured, so that tables created before expiration was supported
     // can be updated
