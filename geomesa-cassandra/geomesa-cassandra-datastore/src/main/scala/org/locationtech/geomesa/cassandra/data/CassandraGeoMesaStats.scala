@@ -8,19 +8,21 @@
 
 package org.locationtech.geomesa.cassandra.data
 
-import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
+import com.datastax.oss.driver.api.core.cql.{ResultSet, Row, SimpleStatement}
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
 import org.geotools.api.feature.simple.SimpleFeatureType
 import org.locationtech.geomesa.index.api.IndexAdapter
 import org.locationtech.geomesa.index.metadata.MetadataSerializer
 import org.locationtech.geomesa.index.stats.GeoMesaStats.{GeoMesaStatWriter, StatUpdater}
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.{StatsMetadataSerializer, WritableStat}
+import org.locationtech.geomesa.index.stats.impl.CountStat
 import org.locationtech.geomesa.index.stats.{MetadataBackedStats, NoopStatUpdater, Stat}
 import org.locationtech.geomesa.utils.geotools.GeoToolsDateFormat
 
 import java.nio.ByteBuffer
 import java.time.{Instant, ZoneOffset}
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import scala.util.control.NonFatal
 
 /**
@@ -44,16 +46,19 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
   import CassandraGeoMesaStats._
   import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
 
-  // serializes stats writes in this data store, so that concurrent merges don't lose updates
-  private val lock = new Object()
+  // locks per schema, which serialize stats writes in this data store so that concurrent merges don't lose updates
+  private val locks = new ConcurrentHashMap[String, AnyRef]()
 
   override val writer: GeoMesaStatWriter = new CassandraStatWriter()
 
   override protected def write(typeName: String, stats: Seq[WritableStat]): Unit = {
-    lock.synchronized {
+    locks.computeIfAbsent(typeName, _ => new Object()).synchronized {
+      // note: keys are written one at a time - a single batch could exceed cassandra's batch size limit
       if (stats.forall(!_.merge)) {
         // overwrite from analyze - errors are propagated to the caller
-        metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap)
+        try { metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap) } catch {
+          case NonFatal(e) => invalidate(typeName, stats); throw e
+        }
       } else {
         // updates from ingest - errors are logged and the update is dropped, instead of being retried by the
         // updater, which could count the keys that were already written twice. stats-analyze corrects the values
@@ -61,18 +66,39 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
           val values = stats.map { s =>
             if (s.merge) {
               // read without the cache, so that we see the latest value, including writes from other data stores
-              s.key -> metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat)
+              s.key -> nonNegative(metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat))
             } else {
               s.key -> s.stat
             }
           }
           metadata.insert(typeName, values.toMap)
         } catch {
-          case NonFatal(e) => logger.error(s"Error updating stats for schema '$typeName':", e)
+          case NonFatal(e) =>
+            invalidate(typeName, stats)
+            logger.error(s"Error updating stats for schema '$typeName':", e)
         }
       }
     }
   }
+
+  /**
+   * Marks the stats of a schema as complete, i.e. calculated from the full data set (or empty, for a new schema),
+   * so that they can be updated on ingest
+   *
+   * @param sft simple feature type
+   */
+  def markComplete(sft: SimpleFeatureType): Unit = {
+    val date = GeoToolsDateFormat.format(Instant.now().atZone(ZoneOffset.UTC))
+    marker(s"INSERT INTO ${ds.config.catalog} (sft, key, value) VALUES (?, ?, ?)", sft.getTypeName, StatsCompleteKey, date)
+  }
+
+  /**
+   * Removes the 'complete' marker, so that the stats aren't updated on ingest until the schema is analyzed again
+   *
+   * @param sft simple feature type
+   */
+  def clearComplete(sft: SimpleFeatureType): Unit =
+    marker(s"DELETE FROM ${ds.config.catalog} WHERE sft = ? AND key = ?", sft.getTypeName, StatsCompleteKey)
 
   /**
    * Checks whether the stats for a schema are complete, i.e. calculated from the full data set and kept up to date
@@ -81,8 +107,48 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
    * @param sft simple feature type
    * @return
    */
-  private def isComplete(sft: SimpleFeatureType): Boolean =
-    ds.metadata.read(sft.getTypeName, StatsAnalyzedKey, cache = false).isDefined
+  private def isComplete(sft: SimpleFeatureType): Boolean = {
+    val select = s"SELECT value FROM ${ds.config.catalog} WHERE sft = ? AND key = ?"
+    marker(select, sft.getTypeName, StatsCompleteKey).one() != null
+  }
+
+  /**
+   * Executes a statement on the 'complete' marker. The marker is stored in the catalog table, but is read and written
+   * directly at LOCAL_QUORUM, like the stats, independent of the configured query consistency and without caching,
+   * so that all writers agree on whether to update the stats
+   *
+   * @param cql statement
+   * @param values bound values
+   * @return
+   */
+  private def marker(cql: String, values: AnyRef*): ResultSet = {
+    val result = ds.session.execute(SimpleStatement.newInstance(cql, values: _*).setConsistencyLevel(LocalQuorum))
+    // the marker is also read through the catalog metadata (e.g. when renaming a schema), so clear any cached value
+    ds.metadata.invalidateCache(values.head.toString, StatsCompleteKey)
+    result
+  }
+
+  /**
+   * Removes stats from the cache, in case they weren't written. The values are inserted into the cache before writing,
+   * and the keys are written one at a time, so a failed write may leave cached values that weren't persisted
+   *
+   * @param typeName type name
+   * @param stats stats
+   */
+  private def invalidate(typeName: String, stats: Seq[WritableStat]): Unit =
+    stats.foreach(s => metadata.invalidateCache(typeName, s.key))
+
+  /**
+   * Deletes are merged as negative counts, which could make the count negative if the stored value is missing or
+   * lower than expected (e.g. after a lost update)
+   *
+   * @param stat stat
+   * @return
+   */
+  private def nonNegative(stat: Stat): Stat = stat match {
+    case s: CountStat if s.count < 0 => new CountStat(s.sft, 0L)
+    case s => s
+  }
 
   class CassandraStatWriter extends MetadataStatWriter {
 
@@ -94,7 +160,7 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
       } else {
         val stats = super.analyze(sft)
         // mark the stats as complete, i.e. calculated from the full data set
-        markComplete(ds, sft)
+        markComplete(sft)
         stats
       }
     }
@@ -142,9 +208,12 @@ object CassandraGeoMesaStats {
 
   /**
    * Catalog metadata key recording that the stats for a schema are complete, i.e. calculated from the full data set
-   * (by `stats-analyze`, or for an empty schema on creation), with the time they were calculated
+   * (by `stats-analyze`, or for an empty schema on creation) and kept up to date on ingest since then, with the time
+   * they were calculated
    */
-  val StatsAnalyzedKey = "stats-analyzed"
+  val StatsCompleteKey = "stats-complete"
+
+  private val LocalQuorum = ConsistencyLevel.LOCAL_QUORUM
 
   /**
    * Schema user data key that configures how stats are kept up to date:
@@ -167,21 +236,14 @@ object CassandraGeoMesaStats {
   def updateOnIngest(sft: SimpleFeatureType): Boolean = updateMode(sft) == StatsUpdateIngest
 
   /**
-   * Validates the stats update setting in the schema user data
+   * Validates the stats update setting in the schema user data, and normalizes it (e.g. lower case)
    *
    * @param sft simple feature type
    */
-  def validateUpdateMode(sft: SimpleFeatureType): Unit = updateMode(sft)
-
-  /**
-   * Marks the stats of a schema as complete
-   *
-   * @param ds data store
-   * @param sft simple feature type
-   */
-  def markComplete(ds: CassandraDataStore, sft: SimpleFeatureType): Unit = {
-    val date = GeoToolsDateFormat.format(Instant.now().atZone(ZoneOffset.UTC))
-    ds.metadata.insert(sft.getTypeName, StatsAnalyzedKey, date)
+  def normalizeUpdateMode(sft: SimpleFeatureType): Unit = {
+    if (sft.getUserData.containsKey(StatsUpdateKey)) {
+      sft.getUserData.put(StatsUpdateKey, updateMode(sft))
+    }
   }
 
   private def updateMode(sft: SimpleFeatureType): String = {
