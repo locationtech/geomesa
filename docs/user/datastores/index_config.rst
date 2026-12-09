@@ -497,8 +497,8 @@ user data using the key ``geomesa.stats.enable``.
 
 .. note::
 
-    Cached statistics are currently only implemented for the Accumulo, Redis and Cassandra data stores. The Cassandra
-    data store only calculates them on demand, see :ref:`cassandra_stats`
+    Cached statistics are currently only implemented for the Accumulo, Redis and Cassandra data stores. For Cassandra,
+    see :ref:`cassandra_stats`
 
 If enabled, stats are always collected for the default geometry, default date and any indexed attributes. See
 :ref:`stats_collected` for more details. In addition, other attributes can be flagged for stats by using the key
