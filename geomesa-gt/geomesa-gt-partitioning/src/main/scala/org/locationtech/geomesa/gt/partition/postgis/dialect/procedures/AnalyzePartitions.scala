@@ -28,6 +28,7 @@ object AnalyzePartitions extends SqlProcedure with CronSchedule {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      cur_time timestamp without time zone;        -- current time
        |      to_analyze record;                           -- result

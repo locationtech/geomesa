@@ -45,6 +45,7 @@ object PartitionMaintenance extends SqlProcedure with CronSchedule {
     val retire = info.previous.fold("")(_ => s"\n      CALL ${RetirePreviousGeneration.name(info).quoted}();")
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      cur_time timestamp without time zone;        -- current time
        |    BEGIN

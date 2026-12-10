@@ -144,7 +144,7 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
       SftUserData.Values must containTheSameElementsAs(declared)
       SftUserData.Values.map(_.key).distinct must haveLength(SftUserData.Values.length)
       SftUserData.Values.filter(_.internal).map(_.key) must
-          containTheSameElementsAs(Seq("pg.ident.alias", "pg.fid.col", "pg.geom.col", "pg.type.name", "pg.view.previous"))
+          containTheSameElementsAs(Seq("pg.ident.alias", "pg.fid.col", "pg.geom.col", "pg.type.name", "pg.view.previous", "pg.schema.version"))
     }
   }
 

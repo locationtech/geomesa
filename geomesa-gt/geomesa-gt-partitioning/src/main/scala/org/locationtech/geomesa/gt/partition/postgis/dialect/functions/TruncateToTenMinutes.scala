@@ -16,13 +16,16 @@ object TruncateToTenMinutes extends TruncateToTenMinutes with AdvisoryLockSql {
   override protected val lockId: Long = 2276984964099379703L
 }
 
-class TruncateToTenMinutes extends SqlStatements {
+class TruncateToTenMinutes extends SqlFunction {
+
+  override def name(info: TypeInfo): FunctionName = FunctionName("truncate_to_ten_minutes")
 
   override protected def createStatements(info: TypeInfo): Seq[String] = {
     Seq(
       s"""CREATE OR REPLACE FUNCTION ${info.schema.quoted}.truncate_to_ten_minutes(dtg timestamp without time zone)
          |RETURNS timestamp without time zone AS
          |  $$BODY$$
+         |    $versionComment
          |    SELECT date_trunc('hour', dtg) + INTERVAL '10 MINUTES' * floor(date_part('minute', dtg) / 10);
          |  $$BODY$$
          |LANGUAGE sql IMMUTABLE PARALLEL SAFE;""".stripMargin

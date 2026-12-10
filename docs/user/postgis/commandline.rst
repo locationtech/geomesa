@@ -19,11 +19,29 @@ If attributes have been added to or removed from the schema, then only the curre
 upgraded. Any previous generations will keep their existing procedures until they are dropped - see
 :ref:`postgis_update_schema` for details.
 
-======================== =========================================================
+Each function and procedure is versioned independently, and the installed version is stored in the database as
+part of the function. The command will display the functions that would be changed by an upgrade, with their
+installed and current versions, along with a description of the changes between them. Use ``--check`` to only
+display the versions and changes, without upgrading anything, in order to see if an upgrade is required - with
+``--check``, the command will exit with a status of ``0`` if the schema is up-to-date, ``2`` if an upgrade would
+change anything, and ``1`` if there was an error. Functions that were
+created before versions were tracked will show an unknown version, until they are upgraded, and functions that have
+been dropped from the database will show as missing, until they are re-created by an upgrade.
+
+If any of the installed versions are newer than the current version (i.e. the schema was created or upgraded by a
+newer version of GeoMesa than the command-line tools), then those functions are left as they are - an upgrade will
+never revert a function to an older version. The command will display any functions that are skipped.
+
+Everything other than the functions (tables, views, triggers and cron schedules) is covered by a single version,
+which is displayed along with the functions. These are always re-created by an upgrade.
+
+======================== ===========================================================================
 Argument                 Description
-======================== =========================================================
+======================== ===========================================================================
 ``-f, --feature-name *`` The name of the schema
-======================== =========================================================
+``--check``              Check if the schema is up-to-date, without making any changes - exits with
+                         a status of ``2`` if it is not
+======================== ===========================================================================
 
 .. _postgis_cli_update_schema:
 

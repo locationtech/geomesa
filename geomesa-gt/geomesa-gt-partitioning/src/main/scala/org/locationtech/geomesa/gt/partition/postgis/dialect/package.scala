@@ -738,17 +738,228 @@ package object dialect {
   }
 
   /**
-   * A procedure definition
+   * A change to a versioned sql object
+   *
+   * @param version version that the change was made in
+   * @param description description of the change
    */
-  trait SqlProcedure extends SqlStatements {
+  case class VersionChange(version: Int, description: String)
+
+  /**
+   * A function or procedure that is versioned. The version is stored in the database as a comment in the body of
+   * the function, so that it's always replaced along with the code - this includes being replaced by versions
+   * of GeoMesa that pre-date versioning, in which case the comment is removed.
+   *
+   * Implementations must include `versionComment` on its own line in the body of the function.
+   *
+   * A function is only created (or replaced) if the installed version is not newer than the current version, so
+   * that an older version of GeoMesa doesn't revert a function that was installed by a newer one. Any statements
+   * that aren't part of the function itself (triggers, cron schedules, etc) are always executed.
+   */
+  trait SqlVersioned extends SqlStatements {
+
+    // note: the installed version is checked here, so that the check is made while holding any advisory locks
+    // that synchronize creating the function - otherwise the function could be replaced after we check it
+    override def create(info: TypeInfo)(implicit ex: ExecutionContext): Unit = {
+      val function = name(info).raw
+      val installed = SqlVersioned.installed(ex.cx, info.schema.raw, Seq(function)).get(function).flatten
+      val statements = createStatements(info)
+      if (installed.exists(_ > version)) {
+        SqlVersioned.skipped(function, installed.get, version)
+        // the statements that define the function are the ones that contain the version comment
+        statements.filter(SqlVersioned.version(_).isEmpty).foreach(ex.execute)
+      } else {
+        statements.foreach(ex.execute)
+      }
+    }
 
     /**
-     * The name of the procedure
+     * The name of the function or procedure
      *
      * @param info type info
      * @return
      */
     def name(info: TypeInfo): FunctionName
+
+    /**
+     * Changelog for the function. The last entry defines the current version. By default, a function is at
+     * its initial version.
+     *
+     * To bump the version, override this with `SqlVersioned.InitialVersion`, followed by an entry for each
+     * subsequent version, with the next version number and a short description of what changed - the description
+     * is shown to users when they check or upgrade a schema. The version should be bumped whenever the function
+     * is changed in a way that an existing schema should pick up through an upgrade. Note that there's a unit
+     * test (`PartitionedPostgisVersionTest`) that flags any changes to the generated sql.
+     *
+     * @return
+     */
+    def changelog: Seq[VersionChange] = SqlVersioned.InitialChangelog
+
+    /**
+     * The current version of the function
+     *
+     * @return
+     */
+    def version: Int = changelog.last.version
+
+    /**
+     * Whether the function is only created for some feature types - if so, it's only checked if it exists
+     *
+     * @return
+     */
+    def optional: Boolean = false
+
+    /**
+     * Gets the changes that would be applied by upgrading the function to the current version
+     *
+     * @param installed the version currently installed, if known
+     * @return the changes since the installed version, or all changes if the installed version isn't known
+     */
+    def changes(installed: Option[Int]): Seq[VersionChange] =
+      installed.fold(changelog)(v => changelog.filter(_.version > v))
+
+    /**
+     * A sql comment that identifies the version, to include in the body of the function
+     *
+     * @return
+     */
+    protected def versionComment: String = SqlVersioned.comment(version)
+  }
+
+  object SqlVersioned extends StrictLogging {
+
+    /**
+     * The first entry in the changelog for every function
+     */
+    val InitialVersion: VersionChange = VersionChange(1, "Initial version")
+
+    private[dialect] val InitialChangelog: Seq[VersionChange] = Seq(InitialVersion)
+
+    private val VersionPrefix = "-- geomesa-version: "
+    private val VersionPattern = Pattern.compile(s"^\\s*${Pattern.quote(VersionPrefix)}(\\d+)\\s*$$", Pattern.MULTILINE)
+
+    /**
+     * Gets the sql comment used to identify the version of a function
+     *
+     * @param version version
+     * @return
+     */
+    def comment(version: Int): String = s"$VersionPrefix$version"
+
+    /**
+     * Reads the version out of the source of a function
+     *
+     * @param source function source, as stored in `pg_proc.prosrc`
+     * @return the version, if the function was created with one
+     */
+    def version(source: String): Option[Int] = {
+      val matcher = VersionPattern.matcher(source)
+      if (matcher.find()) { Try(matcher.group(1).toInt).toOption } else { None }
+    }
+
+    /**
+     * Gets the versions of the functions and procedures that are installed in the database
+     *
+     * @param cx connection
+     * @param schema database schema
+     * @param names names of the functions to check
+     * @return the installed version for each function that exists, keyed by function name - the version is None
+     *         if the function was created without one
+     */
+    def installed(cx: Connection, schema: String, names: Seq[String]): Map[String, Option[Int]] = {
+      // note: the version is a comment in the function source, so it's always in sync with the code that's installed
+      val installed = scala.collection.mutable.Map.empty[String, Option[Int]]
+      functionSources(cx, schema, names).foreach { case (name, source) =>
+        val version = SqlVersioned.version(source)
+        // note: we don't create overloaded functions, but if there are any then we use the oldest version
+        val oldest = installed.get(name) match {
+          case None => version
+          case Some(v) => for { a <- v; b <- version } yield { math.min(a, b) }
+        }
+        installed.put(name, oldest)
+      }
+      installed.toMap
+    }
+
+    private[dialect] def skipped(function: String, installed: Int, version: Int): Unit = {
+      logger.warn(
+        s"Function '$function' was installed by a newer version of GeoMesa (version $installed, compared to " +
+            s"version $version) - leaving it as it is")
+    }
+  }
+
+  /**
+   * The version for everything that is created for a feature type other than the functions and procedures
+   * that are versioned individually (see `SqlVersioned`) - i.e. the tables, views, triggers and cron schedules.
+   *
+   * The version is stored in the user data table whenever a feature type is created or upgraded. Unlike with
+   * functions, these things are always re-created by an upgrade, regardless of the version that is installed.
+   */
+  object SchemaObjects {
+
+    /**
+     * The name used to identify this version, when it's reported alongside the function versions
+     */
+    val Name = "tables, views, triggers and schedules"
+
+    /**
+     * Changelog for the schema objects. The last entry defines the current version.
+     *
+     * To bump the version, append an entry with the next version number and a short description of what changed.
+     * The version should be bumped whenever the sql is changed in a way that an existing schema should pick up
+     * through an upgrade. Note that there's a unit test (`PartitionedPostgisVersionTest`) that flags any changes
+     * to the generated sql.
+     */
+    val changelog: Seq[VersionChange] = Seq(SqlVersioned.InitialVersion)
+
+    /**
+     * The current version
+     *
+     * @return
+     */
+    def version: Int = changelog.last.version
+
+    /**
+     * Gets the changes that would be applied by an upgrade
+     *
+     * @param installed the version currently installed, if known
+     * @return the changes since the installed version, or all changes if the installed version isn't known
+     */
+    def changes(installed: Option[Int]): Seq[VersionChange] =
+      installed.fold(changelog)(v => changelog.filter(_.version > v))
+  }
+
+  /**
+   * Gets the source of functions and procedures that are installed in the database
+   *
+   * @param cx connection
+   * @param schema database schema
+   * @param names names of the functions to load
+   * @return (function name, source) for each function that exists - note that an overloaded function will have
+   *         more than one entry
+   */
+  def functionSources(cx: Connection, schema: String, names: Seq[String]): Seq[(String, String)] = {
+    val sql =
+      s"""SELECT p.proname, p.prosrc FROM pg_catalog.pg_proc p
+         |  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         |  WHERE n.nspname = ? AND p.proname IN (${names.map(_ => "?").mkString(", ")});""".stripMargin
+    WithClose(cx.prepareStatement(sql)) { st =>
+      st.setString(1, schema)
+      names.zipWithIndex.foreach { case (name, i) => st.setString(i + 2, name) }
+      WithClose(st.executeQuery()) { rs =>
+        val sources = Seq.newBuilder[(String, String)]
+        while (rs.next()) {
+          sources += rs.getString(1) -> Option(rs.getString(2)).getOrElse("")
+        }
+        sources.result()
+      }
+    }
+  }
+
+  /**
+   * A procedure definition
+   */
+  trait SqlProcedure extends SqlVersioned {
 
     override protected def dropStatements(info: TypeInfo): Seq[String] =
       Seq(s"DROP PROCEDURE IF EXISTS ${info.schema.quoted}.${name(info).quoted};")
@@ -757,15 +968,7 @@ package object dialect {
   /**
    * A function definition
    */
-  trait SqlFunction extends SqlStatements {
-
-    /**
-     * The name of the function
-     *
-     * @param info type info
-     * @return
-     */
-    def name(info: TypeInfo): FunctionName
+  trait SqlFunction extends SqlVersioned {
 
     override protected def dropStatements(info: TypeInfo): Seq[String] =
       Seq(s"DROP FUNCTION IF EXISTS ${info.schema.quoted}.${name(info).quoted};")

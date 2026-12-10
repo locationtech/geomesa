@@ -24,6 +24,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(cur_time timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      seq_val smallint;
        |      write_partition text;                        -- current partition receiving writes

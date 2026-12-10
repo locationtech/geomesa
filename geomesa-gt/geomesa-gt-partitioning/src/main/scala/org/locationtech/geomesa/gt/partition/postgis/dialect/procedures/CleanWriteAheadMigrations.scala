@@ -43,6 +43,7 @@ object CleanWriteAheadMigrations extends SqlProcedure with CronSchedule {
   private def proc(info: TypeInfo): String =
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      migrated record;
        |      partition_name text;

@@ -35,18 +35,21 @@ import org.locationtech.geomesa.gt.partition.postgis.dialect.triggers.{DeleteTri
  * max partitions in sync with the current generation, in case the configuration is changed directly in the user
  * data table.
  */
-object RetirePreviousGeneration extends Sql {
+object RetirePreviousGeneration extends SqlVersioned {
 
-  def name(info: TypeInfo): FunctionName = FunctionName(s"${info.typeIdentifier}_retire_previous")
+  override def name(info: TypeInfo): FunctionName = FunctionName(s"${info.typeIdentifier}_retire_previous")
 
-  override def create(info: TypeInfo)(implicit ex: ExecutionContext): Unit = {
+  // the procedure only exists while there's a previous generation to retire
+  override val optional: Boolean = true
+
+  override protected def createStatements(info: TypeInfo): Seq[String] = {
     info.previous match {
-      case None => drop(info)
-      case Some(prev) => ex.execute(proc(info, prev, statements(info, prev)))
+      case None => dropStatements(info)
+      case Some(prev) => Seq(proc(info, prev, statements(info, prev)))
     }
   }
 
-  override def dropSql(info: TypeInfo): Seq[String] =
+  override protected def dropStatements(info: TypeInfo): Seq[String] =
     Seq(s"DROP PROCEDURE IF EXISTS ${info.schema.quoted}.${name(info).quoted};")
 
   /**
@@ -81,6 +84,7 @@ object RetirePreviousGeneration extends Sql {
     // note: the statements contain $$ and $BODY$ quoting, so we use different tags here
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$RETIRE$$
+       |    $versionComment
        |    DECLARE
        |      cur_max text;
        |      prev_max text;

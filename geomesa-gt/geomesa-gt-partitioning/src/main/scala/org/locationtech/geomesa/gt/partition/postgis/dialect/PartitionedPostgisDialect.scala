@@ -19,7 +19,7 @@ import org.geotools.geometry.jts._
 import org.geotools.jdbc.JDBCDataStore
 import org.geotools.referencing.CRS
 import org.geotools.util.factory.Hints
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{ColumnFlags, SftUserData, getColumnFlags}
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{ColumnFlags, FunctionVersion, SftUserData, getColumnFlags}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.filter.SplitFilterVisitor
 import org.locationtech.geomesa.gt.partition.postgis.dialect.functions.{LogCleaner, TruncateToPartition, TruncateToTenMinutes}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
@@ -32,6 +32,7 @@ import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptio
 import org.locationtech.geomesa.utils.io.{CloseWithLogging, WithClose}
 import org.locationtech.jts.geom._
 
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.sql.{Connection, DatabaseMetaData, ResultSet, Types}
 import java.util.regex.Pattern
@@ -191,6 +192,43 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
    */
   def viewExists(schemaName: String, viewName: String, cx: Connection): Boolean =
     isView(cx, TableIdentifier(schemaName, viewName))
+
+  /**
+   * Gets the versions of the functions and procedures that are installed in the database for a feature type
+   *
+   * @param schemaName database schema
+   * @param viewName name of the main view for the feature type
+   * @param cx connection
+   * @return the versions, ordered by function name, followed by the version for everything other than the
+   *         functions (tables, views, triggers and cron schedules), which is identified by `SchemaObjects.Name`
+   * @throws IOException if the view is not for a partitioned feature type
+   */
+  @throws(classOf[IOException])
+  def versions(schemaName: String, viewName: String, cx: Connection): Seq[FunctionVersion] = {
+    // note: the function names only depend on the schema and the type identifier, so we don't need to load the
+    // feature type, which would require another connection
+    val userData = UserDataTable.read(cx, schemaName, viewName)
+    val identifier = SftUserData.IdentAlias.get(userData).getOrElse(viewName)
+    // note: every partitioned feature type has a write ahead table, so we use that to verify the type
+    val writeAhead = TableConfig(schemaName, identifier, None).name.raw + WriteAheadTableSuffix.raw
+    if (!exists(cx, TableIdentifier(schemaName, writeAhead))) {
+      throw new IOException(s"Schema '$viewName' is not a partitioned feature type")
+    }
+    val info = TypeInfo(SchemaName(schemaName), viewName, identifier, null, null, null)
+    val functions = PartitionedPostgisDialect.Versioned.map(f => f.name(info).raw -> f)
+    val installed = SqlVersioned.installed(cx, schemaName, functions.map(_._1))
+    val versions = functions.sortBy(_._1).flatMap { case (name, f) =>
+      installed.get(name) match {
+        case None if f.optional => None
+        case v => Some(FunctionVersion(name, v.isDefined, v.flatten, f.version, f.changes(v.flatten)))
+      }
+    }
+    // everything other than the functions is covered by a single version, which is stored in the user data
+    val schemaVersion = Try(SftUserData.SchemaVersion.get(userData)).getOrElse(None)
+    val objects =
+      FunctionVersion(SchemaObjects.Name, exists = true, schemaVersion, SchemaObjects.version, SchemaObjects.changes(schemaVersion))
+    versions :+ objects
+  }
 
   /**
    * Gets the names of the attributes that are indexed and/or marked as not-nillable in the main partition table
@@ -566,13 +604,8 @@ class PartitionedPostgisDialect(store: JDBCDataStore, grants: Seq[RoleName] = Se
     val geoms = sft.getAttributeDescriptors.asScala.collect { case d: GeometryDescriptor => d.getLocalName }
     if (geoms.lengthCompare(2) < 0) { None } else {
       val identifier = SftUserData.IdentAlias.get(sft).getOrElse(sft.getTypeName)
-      val sql = "SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = ? AND p.proname = ?"
       try {
-        val source = WithClose(cx.prepareStatement(sql)) { st =>
-          st.setString(1, schemaName)
-          st.setString(2, s"${identifier}_compact_partitions")
-          WithClose(st.executeQuery())(rs => if (rs.next()) { Option(rs.getString(1)) } else { None })
-        }
+        val source = functionSources(cx, schemaName, Seq(s"${identifier}_compact_partitions")).headOption.map(_._2)
         source.flatMap { src =>
           val matcher = PartitionedPostgisDialect.SortColumn.matcher(src)
           if (matcher.find()) { Some(matcher.group(1).replace("\"\"", "\"")).filter(geoms.contains) } else { None }
@@ -720,6 +753,33 @@ object PartitionedPostgisDialect extends StrictLogging {
   // feature type is loaded from the database
   val NotNull: String = "pg.not-null"
 
+  /**
+   * The version of a function or procedure that is stored in the database for a feature type. This is also
+   * used for the version of everything other than the functions (see `SchemaObjects`).
+   *
+   * @param name name of the function or procedure, as defined in the database
+   * @param exists whether the function exists in the database - if not, it has been dropped outside of GeoMesa,
+   *               and will be re-created by an upgrade
+   * @param installed the version that is installed in the database - None if the function doesn't exist, or if it
+   *                  was created by a version of GeoMesa that pre-dates versioning
+   * @param latest the version that would be installed by an upgrade
+   * @param pending the changes that would be applied by an upgrade, in order - empty if the installed version
+   *                is current or newer
+   */
+  case class FunctionVersion(name: String, exists: Boolean, installed: Option[Int], latest: Int, pending: Seq[VersionChange]) {
+
+    /**
+     * Whether the installed version is the same as would be installed by an upgrade
+     */
+    def isCurrent: Boolean = installed.contains(latest)
+
+    /**
+     * Whether the installed version is newer than the version in this data store, in which case an upgrade
+     * will leave it as it is - other than for the schema objects, which are always re-created
+     */
+    def isNewer: Boolean = installed.exists(_ > latest)
+  }
+
   private val SftSeqName = "geomesa_sft_seq"
 
   // the (quoted) column that partitions are sorted by, in the sql for our procedures
@@ -800,6 +860,11 @@ object PartitionedPostgisDialect extends StrictLogging {
   )
 
   /**
+   * The functions and procedures that are versioned
+   */
+  private[postgis] val Versioned: Seq[SqlVersioned] = Commands.collect { case v: SqlVersioned => v }
+
+  /**
    * Feature type user data fields
    *
    * @param key key used to store the data
@@ -865,6 +930,9 @@ object PartitionedPostgisDialect extends StrictLogging {
     // the view for the previous generation of a feature type, which is included in the view for the current generation
     val PreviousView: SftUserData[Option[String]] = SftUserData("pg.view.previous", mutable = false, None, internal = true)
 
+    // the version of everything other than the versioned functions and procedures - see `SchemaObjects`
+    val SchemaVersion: SftUserData[Option[Int]] = SftUserData("pg.schema.version", mutable = false, None, internal = true)
+
     // all the configs - note: there's a unit test that verifies that this list is complete
     val Values: Seq[SftUserData[_]] =
       Seq(
@@ -887,6 +955,7 @@ object PartitionedPostgisDialect extends StrictLogging {
         MainTableSpace,
         TypeName,
         PreviousView,
+        SchemaVersion,
       )
   }
 
