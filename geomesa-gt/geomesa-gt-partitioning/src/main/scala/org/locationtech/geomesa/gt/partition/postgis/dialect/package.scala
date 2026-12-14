@@ -330,14 +330,13 @@ package object dialect {
       val logged = SftUserData.WalLogEnabled.get(sft)
       val view = TableConfig(schema, sft.getTypeName, None)
       val tablePrefix = TableConfig(schema, typeIdentifier, None).name.raw
+      val writeAheadToastTupleTarget = toastTupleTarget(sft, SftUserData.WriteAheadToastTupleTarget)
       // we disable autovacuum for write ahead tables, as they are transient and get dropped fairly quickly
-      val writeAhead = TableConfig(schema, tablePrefix + WriteAheadTableSuffix.raw, SftUserData.WriteAheadTableSpace.get(sft), vacuum = false, logged)
-      val writeAheadPartitions = TableConfig(schema, tablePrefix + PartitionedWriteAheadTableSuffix.raw, SftUserData.WriteAheadPartitionsTableSpace.get(sft), vacuum = false, logged)
-      val toastTupleTarget = SftUserData.ToastTupleTarget.get(sft)
-      require(toastTupleTarget.forall(t => t >= 128 && t <= 8160),
-        s"Toast tuple target must be between 128 and 8160: ${toastTupleTarget.orNull}")
-      val mainPartitions = TableConfig(schema, tablePrefix + PartitionedTableSuffix.raw, SftUserData.MainTableSpace.get(sft), logged = logged, toastTupleTarget = toastTupleTarget)
-      val spillPartitions = TableConfig(schema, tablePrefix + SpillTableSuffix.raw, SftUserData.MainTableSpace.get(sft), logged = logged, toastTupleTarget = toastTupleTarget)
+      val writeAhead = TableConfig(schema, tablePrefix + WriteAheadTableSuffix.raw, SftUserData.WriteAheadTableSpace.get(sft), vacuum = false, logged, writeAheadToastTupleTarget)
+      val writeAheadPartitions = TableConfig(schema, tablePrefix + PartitionedWriteAheadTableSuffix.raw, SftUserData.WriteAheadPartitionsTableSpace.get(sft), vacuum = false, logged, writeAheadToastTupleTarget)
+      val mainToastTupleTarget = toastTupleTarget(sft, SftUserData.ToastTupleTarget)
+      val mainPartitions = TableConfig(schema, tablePrefix + PartitionedTableSuffix.raw, SftUserData.MainTableSpace.get(sft), logged = logged, toastTupleTarget = mainToastTupleTarget)
+      val spillPartitions = TableConfig(schema, tablePrefix + SpillTableSuffix.raw, SftUserData.MainTableSpace.get(sft), logged = logged, toastTupleTarget = mainToastTupleTarget)
       val analyzeQueue = TableConfig(schema, tablePrefix + AnalyzeTableSuffix.raw, None, logged = logged)
       val sortQueue = TableConfig(schema, tablePrefix + SortTableSuffix.raw, None, logged = logged)
       val writeAheadMigrations = TableConfig(schema, tablePrefix + WriteAheadMigrationsTableSuffix.raw, None)
@@ -345,6 +344,14 @@ package object dialect {
       val writeAheadRetirements = TableConfig(schema, tablePrefix + WriteAheadRetirementsTableSuffix.raw, None)
       Tables(view, writeAhead, writeAheadPartitions, mainPartitions, spillPartitions, analyzeQueue, sortQueue,
         writeAheadMigrations, ageOffQueue, writeAheadRetirements)
+    }
+
+    // gets and validates a toast tuple target
+    private def toastTupleTarget(sft: SimpleFeatureType, config: SftUserData[Option[Int]]): Option[Int] = {
+      val target = config.get(sft)
+      require(target.forall(t => t >= 128 && t <= 8160),
+        s"Toast tuple target '${config.key}' must be between 128 and 8160: ${target.orNull}")
+      target
     }
   }
 

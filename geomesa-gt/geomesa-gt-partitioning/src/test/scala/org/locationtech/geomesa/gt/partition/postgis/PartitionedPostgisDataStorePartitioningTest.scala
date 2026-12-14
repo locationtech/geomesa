@@ -224,6 +224,59 @@ class PartitionedPostgisDataStorePartitioningTest extends TestWithSharedPostgisC
       }
     }
 
+    "defer dropping a detached numeric write-ahead table that a reader still has locked" in {
+      WithClose(datastore()) { ds =>
+        testSchema(ds, "numeric_wa_drop_lock") { sft =>
+          val info = TypeInfo(this.schema, sft)
+          val source = TableIdentifier(this.schema, info.tables.writeAhead.name.raw + "_000")
+          val cleanup = s"CALL ${info.schema.quoted}.${CleanWriteAheadRetirements.name(info).quoted}()"
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { observer =>
+            WithClose(observer.createStatement()) { st =>
+              def scalar(sql: String): Int = WithClose(st.executeQuery(sql)) { rs => rs.next(); rs.getInt(1) }
+
+              def exists(table: TableIdentifier): Boolean =
+                scalar(s"SELECT count(*) FROM pg_class WHERE oid = to_regclass('${table.qualified}')") == 1
+
+              // a call that queued behind the reader would fail on this, instead of returning
+              st.execute("SET statement_timeout = '5s'")
+              st.execute(s"UPDATE cron.job SET active = false WHERE jobname LIKE '${info.typeIdentifier}-%'")
+              st.execute(s"CALL ${info.schema.quoted}.${RollWriteAheadLog.name(info).quoted}()")
+              exists(source) must beTrue
+
+              // the state that cleanup leaves when it has detached a retired table, but not yet dropped it
+              st.execute(s"ALTER TABLE ${source.qualified} NO INHERIT ${info.tables.writeAhead.name.qualified}")
+              st.execute(
+                s"""INSERT INTO ${info.tables.writeAheadRetirements.name.qualified} (source_partition, partition_oid, enqueued)
+                   |  VALUES ('${source.qualified}', to_regclass('${source.qualified}')::oid, now())""".stripMargin)
+
+              WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { reader =>
+                reader.setAutoCommit(false)
+                try {
+                  // a query that was planned before the detach keeps its lock on the table
+                  WithClose(reader.createStatement()) { read =>
+                    WithClose(read.executeQuery(s"SELECT count(*) FROM ${source.qualified}")) { rs =>
+                      rs.next() must beTrue
+                    }
+                  }
+                  st.execute(cleanup)
+                  exists(source) must beTrue
+                  scalar(s"SELECT count(*) FROM ${info.tables.writeAheadRetirements.name.qualified}") mustEqual 1
+
+                  // once the reader is done, the table is dropped
+                  reader.rollback()
+                  st.execute(cleanup)
+                  exists(source) must beFalse
+                  scalar(s"SELECT count(*) FROM ${info.tables.writeAheadRetirements.name.qualified}") mustEqual 0
+                } finally {
+                  reader.rollback()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     "recover interrupted timed write-ahead detaches and advance the next queued partition" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "timed_detach_retry") { sft =>

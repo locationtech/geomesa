@@ -671,6 +671,89 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
         }
       }
     }
+
+    "create write ahead tables with their own toast target, and skip the write ahead sort and the merge distinct" in {
+      WithClose(datastore()) { ds =>
+        foreach(Seq(true, false)) { sort =>
+          val opts = s"${SftUserData.WriteAheadToastTupleTarget.key}=8160,${SftUserData.WriteAheadSort.key}=$sort," +
+              s"${SftUserData.MergeDistinct.key}=$sort"
+          testSchema(ds, s"wa_storage_$sort", s"$spec,$opts") { sft =>
+            SftUserData.WriteAheadToastTupleTarget.get(sft) must beSome(8160)
+            SftUserData.WriteAheadSort.get(sft) mustEqual sort
+            SftUserData.MergeDistinct.get(sft) mustEqual sort
+            val features = this.features(sft)
+            WithClose(new DefaultTransaction()) { tx =>
+              WithClose(ds.getFeatureWriterAppend(sft.getTypeName, tx)) { writer =>
+                features.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+              }
+              tx.commit()
+            }
+
+            WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+              val typeInfo = TypeInfo(this.schema, sft)
+
+              def options(sql: String): Seq[String] = {
+                WithClose(cx.createStatement().executeQuery(sql)) { rs =>
+                  Iterator.continually(rs).takeWhile(_.next()).map(r => Option(r.getString(1)).getOrElse("")).toList
+                }
+              }
+              def children(parent: TableConfig): Seq[String] =
+                options(
+                  s"""SELECT array_to_string(c.reloptions, ',')
+                     |  FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+                     |  WHERE i.inhparent = ${parent.name.asRegclass}""".stripMargin)
+
+              // the table that's receiving writes, and the one that replaces it
+              foreach(children(typeInfo.tables.writeAhead))(_ must contain("toast_tuple_target=8160"))
+              WithClose(cx.prepareCall(s"call ${RollWriteAheadLog.name(typeInfo).quoted}();"))(_.execute())
+              foreach(children(typeInfo.tables.writeAhead))(_ must contain("toast_tuple_target=8160"))
+
+              WithClose(cx.prepareCall(s"call ${PartitionMaintenance.name(typeInfo).quoted}();"))(_.execute())
+              // the features span 20 to 200 minutes ago, so there are both main and write ahead partitions
+              val writeAhead = children(typeInfo.tables.writeAheadPartitions)
+              writeAhead must not(beEmpty)
+              foreach(writeAhead)(_ must contain("toast_tuple_target=8160"))
+              // the main partitions keep their own setting, which isn't set here
+              val main = children(typeInfo.tables.mainPartitions)
+              main must not(beEmpty)
+              foreach(main)(_ must not(contain("toast_tuple_target")))
+
+              // the flags are read from the user data table each time the procedures run
+              val userData = options(
+                s"""SELECT key || '=' || value FROM ${typeInfo.schema.quoted}.${UserDataTable.Name.quoted}
+                   |  WHERE type_name = ${literal(sft.getTypeName)}""".stripMargin)
+              userData must contain(s"${SftUserData.WriteAheadSort.key}=$sort", s"${SftUserData.MergeDistinct.key}=$sort")
+
+              // only the copy into a write ahead partition is unsorted - main and spill partitions are always sorted
+              val proc = options(
+                s"""SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                   |  WHERE n.nspname = '${this.schema}' AND p.proname = '${PartitionWriteAheadLog.name(typeInfo).raw}'""".stripMargin)
+              proc must haveLength(1)
+              proc.head must contain(s"sort_clause := ' ORDER BY ${typeInfo.cols.sort}';")
+              proc.head must contain(s"wa_sort_clause := ' ORDER BY ${typeInfo.cols.sort}';")
+              proc.head must contain("sort_clause := wa_sort_clause;")
+
+              // a new main partition is always sorted, with or without removing duplicates
+              val merge = options(
+                s"""SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                   |  WHERE n.nspname = '${this.schema}' AND p.proname = '${MergeWriteAheadPartitions.name(typeInfo).raw}'""".stripMargin)
+              merge must haveLength(1)
+              merge.head must contain(s"distinct_clause := 'DISTINCT ON (${typeInfo.cols.distinct}) ';")
+              merge.head must contain("AS SELECT ' || distinct_clause || '* FROM ' ||")
+
+              // merging the write ahead partitions keeps every row, whether or not they were sorted
+              WithClose(cx.prepareCall(s"call ${MergeWriteAheadPartitions.name(typeInfo).quoted}(now()::timestamp + interval '3 hours');"))(_.execute())
+              WithClose(cx.createStatement().executeQuery(s"SELECT count(*) FROM ${typeInfo.tables.view.name.qualified}")) { rs =>
+                rs.next() must beTrue
+                rs.getInt(1) mustEqual features.length
+              }
+              count(cx, typeInfo.tables.mainPartitions) mustEqual features.length
+              children(typeInfo.tables.mainPartitions).length must beGreaterThan(main.length)
+            }
+          }
+        }
+      }
+    }
   }
 
   def isTableLoggedQuery(tableName: String, schemaName: String): String = {

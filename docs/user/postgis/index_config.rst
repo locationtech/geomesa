@@ -168,9 +168,65 @@ which also re-writes the partition procedures. If the setting is changed directl
 table, run :ref:`postgis_partition_upgrade` to re-write the procedures. Changes apply to subsequently created
 or rebuilt partitions; they do not alter existing partition tables or rows in place.
 
+Write-ahead tables and write-ahead partitions have their own key, ``pg.partitions.wa.toast-tuple-target``, with
+the same range and the same rules for changing it. Every row is copied from a write-ahead table to a write-ahead
+partition, and from there to a main partition. A value that is stored out of line is written out of line again
+by each copy, which can take as long as copying the rest of the row. When rows are larger than PostgreSQL's
+default target, a target above the row size keeps them in line and makes partition maintenance faster, at the
+cost of larger write-ahead tables, as values stored in line are not compressed.
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.wa.toast-tuple-target", "8160");
+
 See the PostgreSQL
 `storage parameter documentation <https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS>`__
 for more details.
+
+Configuring Write-Ahead Sorting
+-------------------------------
+
+Rows are sorted by the default geometry when they are copied into a write-ahead partition, and sorted again
+when the write-ahead partitions are merged into a main partition. The first sort only helps spatial queries
+on the most recent data. If recent data is not queried by location, the first sort can be skipped with the key
+``pg.partitions.wa.sort``:
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.wa.sort", "false");
+
+Main and spill partitions are always sorted.
+
+After the schema has been created, the key can be changed through the :ref:`postgis_cli_update_schema` command,
+or by directly updating the ``geomesa_userdata`` table in Postgres. Changes will take effect the next time
+partition maintenance runs, within the next 10 minutes.
+
+Configuring Merge De-duplication
+--------------------------------
+
+When write-ahead partitions are merged into a new main partition, duplicate rows are removed with a
+``DISTINCT ON`` over the sort expression and the primary key. Each write-ahead partition has its own primary key,
+and they hold separate ranges of dates, so their rows do not normally conflict. The check adds the feature ID
+and the date to the sort, which makes merging a large partition slower. It can be skipped with the key
+``pg.partitions.merge.distinct``:
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.merge.distinct", "false");
+
+.. warning::
+
+    Without the check, a duplicate row will fail the primary key of the new partition, and the merge will be
+    rolled back and re-tried every time partition maintenance runs. Write-ahead partitions are merged oldest
+    first, so until the duplicate is removed or the check is re-enabled, no further partitions will be merged
+    for the feature type, and data will not be aged-off.
+
+After the schema has been created, the key can be changed through the :ref:`postgis_cli_update_schema` command,
+or by directly updating the ``geomesa_userdata`` table in Postgres. Changes will take effect the next time
+partition maintenance runs, within the next 10 minutes.
 
 Configuring Data Age-Off
 ------------------------
