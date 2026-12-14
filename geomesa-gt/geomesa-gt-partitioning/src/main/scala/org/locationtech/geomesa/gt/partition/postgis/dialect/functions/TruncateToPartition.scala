@@ -16,13 +16,16 @@ object TruncateToPartition extends TruncateToPartition with AdvisoryLockSql {
   override protected val lockId: Long = 1616433564832724520L
 }
 
-class TruncateToPartition extends SqlStatements {
+class TruncateToPartition extends SqlFunction {
+
+  override def name(info: TypeInfo): FunctionName = FunctionName("truncate_to_partition")
 
   override protected def createStatements(info: TypeInfo): Seq[String] = {
     Seq(
       s"""CREATE OR REPLACE FUNCTION ${info.schema.quoted}.truncate_to_partition(dtg timestamp without time zone, hours int)
          |RETURNS timestamp without time zone AS
          |  $$BODY$$
+         |    $versionComment
          |    SELECT date_trunc('day', dtg) +
          |      (hours * INTERVAL '1 HOUR' * floor(date_part('hour', dtg) / hours));
          |  $$BODY$$

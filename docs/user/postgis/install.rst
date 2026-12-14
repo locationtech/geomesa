@@ -40,17 +40,35 @@ Upgrading Existing Schemas
 --------------------------
 
 Any existing feature types will not automatically benefit from upgrading the GeoMesa version, as the functions
-and procedures are stored in PostGIS itself. After upgrading GeoMesa versions, the procedures can be upgraded
-in one of two ways:
+and procedures are stored in PostGIS itself.
 
-Command-line Tools Upgrade
-^^^^^^^^^^^^^^^^^^^^^^^^^^
+Checking the Installed Version
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Each function and procedure has its own version number, which is only incremented when that function changes.
+The version is stored in the database as part of the function, as a comment in the function body. The installed
+versions can be compared with the versions in the current GeoMesa release, to see if an upgrade would change anything:
+
+* Using the command-line tools, by running :ref:`postgis_partition_upgrade` with the ``--check`` flag, which will
+  also list the changes that an upgrade would apply
+* Programmatically, with ``PartitionedPostgisDataStore.getFunctionVersions``
+
+Functions that were created before versions were tracked, will not have a version until they are upgraded. Functions
+are never replaced with an older version - if a function was installed by a newer version of GeoMesa, then it is left
+as it is when a feature type is created, updated or upgraded by an older version. Everything other than the functions
+(tables, views, triggers and cron schedules) is covered by a single version, which is stored with the feature type and
+reported alongside the function versions - unlike the functions, these are always re-created by an upgrade. If attributes
+have been added to or removed from a feature type, then the versions are for the current generation of the feature type -
+see :ref:`postgis_update_schema` for details.
+
+Upgrading with the Command-line Tools
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The GeoMesa command line tools come with a command to upgrade the schema. See :ref:`postgis_partition_upgrade` for
 details.
 
-Drop and Re-create the Main View
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Upgrading by Re-creating the Main View
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Alternatively, the main view for a feature type (which has the same name as the feature type) can be dropped
 using ``psql`` or another tool::

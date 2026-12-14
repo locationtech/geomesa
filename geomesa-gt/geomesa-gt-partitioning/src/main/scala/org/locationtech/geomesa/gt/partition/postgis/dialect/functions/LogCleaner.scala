@@ -47,6 +47,7 @@ class LogCleaner extends SqlFunction with CronSchedule {
 
     s"""CREATE OR REPLACE FUNCTION ${schema.quoted}.cron_log_cleaner(name text, tokeep interval) RETURNS void LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      maintenance_name text;
        |      roll_name text;

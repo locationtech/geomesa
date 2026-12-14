@@ -31,7 +31,7 @@ import org.geotools.geometry.jts.ReferencedEnvelope
 import org.geotools.jdbc.{JDBCDataStore, JDBCDataStoreFactory, JDBCFeatureSource, SQLDialect}
 import org.geotools.util.factory.Hints
 import org.locationtech.geomesa.features.ScalaSimpleFeature
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{SftUserData, VisCol}
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{FunctionVersion, SftUserData, VisCol}
 import org.locationtech.geomesa.gt.partition.postgis.dialect.auths.SessionDataSource
 import org.locationtech.geomesa.gt.partition.postgis.dialect.functions.PgVis
 import org.locationtech.geomesa.gt.partition.postgis.dialect.tables.UserDataTable
@@ -179,8 +179,45 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
   }
 
   /**
+   * Gets the installed version of each function and procedure for a feature type, along with the version that
+   * would be installed by this data store, and the changes between them. Each function is versioned independently,
+   * and the version is stored as part of the function itself, so it always reflects the code that is installed -
+   * including any changes made through other data store instances, or by other versions of GeoMesa.
+   *
+   * The versions are for the current generation of the feature type, along with the functions that are shared
+   * between all the feature types in the database schema.
+   *
+   * Everything other than the functions (tables, views, triggers and cron schedules) is covered by a single
+   * version, which is returned as the last entry, identified by `SchemaObjects.Name`.
+   *
+   * @param typeName name of the feature type
+   * @return the versions, ordered by function name, followed by the version for everything else
+   */
+  @throws(classOf[IOException])
+  def getFunctionVersions(typeName: String): Seq[FunctionVersion] = {
+    WithClose(getDataSource.getConnection) { cx =>
+      try {
+        val view = generations(cx).view(typeName).filter(viewExists(cx)).getOrElse {
+          throw new IOException(s"Schema '$typeName' does not exist")
+        }
+        partitionedDialect.versions(getDatabaseSchema, view, cx)
+      } catch {
+        case e: IOException => throw e
+        case NonFatal(e) => throw new IOException(s"Error loading versions for schema '$typeName':", e)
+      }
+    }
+  }
+
+  /**
    * Re-create the PLPG/SQL procedures associated with a feature type. This can be used
-   * to 'upgrade in place' if the code is changed.
+   * to 'upgrade in place' if the code is changed - use `getFunctionVersions` to check whether the code has
+   * changed since the procedures were installed.
+   *
+   * Any function or procedure that was installed by a newer version of GeoMesa (i.e. with a higher version than
+   * the one in this data store) is left as it is, so that an older version of GeoMesa doesn't revert it. This
+   * includes any changes to user data settings that are part of the function. The installed versions are checked
+   * while holding the locks that are used to create each function, so they can't change before it's replaced.
+   * Everything other than the functions (tables, views, triggers and cron schedules) is always re-created.
    *
    * This can be used to alter mutable user data settings, but *cannot* be used to modify the attributes
    * of the feature type, to add indices, or to rename it - use `updateSchema` instead. Any attributes in the
@@ -380,7 +417,8 @@ class PartitionedPostgisDataStore(delegate: JDBCDataStore, maxConnections: Optio
    * tables, etc will keep their existing names.
    *
    * Updating user data configuration will re-create the PLPG/SQL procedures associated with the feature type, same
-   * as with `upgrade`.
+   * as with `upgrade` - as with `upgrade`, any procedures that were installed by a newer version of GeoMesa are left
+   * as they are.
    *
    * Other data store instances that have already loaded the feature type will keep using the previous generation
    * until their cached schema expires, and any feature sources, readers or writers that have already been created

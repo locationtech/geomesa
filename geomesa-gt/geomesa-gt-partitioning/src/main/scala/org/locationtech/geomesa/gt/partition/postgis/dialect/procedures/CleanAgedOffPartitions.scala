@@ -57,6 +57,7 @@ object CleanAgedOffPartitions extends SqlProcedure with CronSchedule {
     }.mkString("\n")
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      partition_name text;
        |      detach_pending boolean;

@@ -50,8 +50,9 @@ package object tools {
      * Exception used to indicate a failure in the command run, without printing a stack trace
      *
      * @param message error message
+     * @param code exit code for the command
      */
-    class CommandException(message: String) extends RuntimeException(message)
+    class CommandException(message: String, val code: Int = 1) extends RuntimeException(message)
   }
 
   trait CommandWithSubCommands extends Command {

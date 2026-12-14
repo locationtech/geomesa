@@ -55,6 +55,7 @@ object UpdateTrigger extends SqlTriggerFunction {
 
     s"""CREATE OR REPLACE FUNCTION ${info.schema.quoted}.${name(info).quoted}() RETURNS trigger AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      del_count integer;
        |    BEGIN
