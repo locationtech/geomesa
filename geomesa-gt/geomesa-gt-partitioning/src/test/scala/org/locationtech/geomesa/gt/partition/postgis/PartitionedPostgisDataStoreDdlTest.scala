@@ -548,13 +548,15 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
       }
     }
 
-    "create write ahead tables with their own toast target, and write ahead partitions without sorting" in {
+    "create write ahead tables with their own toast target, and skip the write ahead sort and the merge distinct" in {
       WithClose(datastore()) { ds =>
         foreach(Seq(true, false)) { sort =>
-          val opts = s"${SftUserData.WriteAheadToastTupleTarget.key}=8160,${SftUserData.WriteAheadSort.key}=$sort"
+          val opts = s"${SftUserData.WriteAheadToastTupleTarget.key}=8160,${SftUserData.WriteAheadSort.key}=$sort," +
+              s"${SftUserData.MergeDistinct.key}=$sort"
           testSchema(ds, s"wa_storage_$sort", s"$spec,$opts") { sft =>
             SftUserData.WriteAheadToastTupleTarget.get(sft) must beSome(8160)
             SftUserData.WriteAheadSort.get(sft) mustEqual sort
+            SftUserData.MergeDistinct.get(sft) mustEqual sort
             val features = this.features(sft)
             WithClose(new DefaultTransaction()) { tx =>
               WithClose(ds.getFeatureWriterAppend(sft.getTypeName, tx)) { writer =>
@@ -603,6 +605,20 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
                 proc.head must not(contain("sort_clause := '';"))
               } else {
                 proc.head must contain("sort_clause := '';")
+              }
+
+              // a new main partition is always sorted, with or without removing duplicates
+              typeInfo.partitions.distinctOnMerge mustEqual sort
+              val merge = options(
+                s"""SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                   |  WHERE n.nspname = '${this.schema}' AND p.proname = '${MergeWriteAheadPartitions.name(typeInfo).raw}'""".stripMargin)
+              merge must haveLength(1)
+              merge.head must contain(s"* FROM ' ||")
+              if (sort) {
+                merge.head must contain(s"AS SELECT DISTINCT ON (${typeInfo.cols.distinct}) * FROM ' ||")
+              } else {
+                merge.head must contain("AS SELECT * FROM ' ||")
+                merge.head must not(contain("DISTINCT ON"))
               }
 
               // merging the write ahead partitions keeps every row, whether or not they were sorted

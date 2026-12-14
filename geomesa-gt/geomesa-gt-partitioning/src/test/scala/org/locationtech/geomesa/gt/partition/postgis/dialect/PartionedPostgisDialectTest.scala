@@ -51,9 +51,12 @@ class PartionedPostgisDialectTest extends SpecificationWithJUnit with Mockito {
       geom.cols.sort mustEqual "_st_sortablehash(\"geom\")"
       // the default geometry, not the first one
       info("name:String,dtg:Date,geom:Point:srid=4326,*area:Polygon:srid=4326").cols.sort mustEqual "_st_sortablehash(\"area\")"
+      geom.cols.distinct mustEqual "_st_sortablehash(\"geom\"), \"fid\", \"dtg\""
       val none = info("name:String,dtg:Date")
       none.cols.geom must beNone
       none.cols.sort mustEqual "\"dtg\""
+      // the date is the sort expression and part of the primary key, but is only listed once
+      none.cols.distinct mustEqual "\"dtg\", \"fid\""
       // each geometry attribute gets a gist and a brin index, so without a geometry there aren't any spatial indices
       none.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must beEmpty
       geom.cols.indices.map(_.using).filter(u => u.contains("gist") || u.contains("brin")) must haveLength(2)

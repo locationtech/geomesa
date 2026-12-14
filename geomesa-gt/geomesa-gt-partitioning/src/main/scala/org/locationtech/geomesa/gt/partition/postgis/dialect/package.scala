@@ -455,6 +455,13 @@ package object dialect {
     val sort: String = geom.fold(dtg.quoted)(g => s"_st_sortablehash(${g.quoted})")
 
     /**
+     * The sql expressions that identify a row when rows are being sorted, for use in a `DISTINCT ON` clause - the
+     * sort expression (which has to come first, to match the `ORDER BY`), followed by the primary key. Without a
+     * geometry the sort expression is the date, which is already part of the primary key, so it's only listed once.
+     */
+    val distinct: String = (Seq(sort, fid.quoted, dtg.quoted)).distinct.mkString(", ")
+
+    /**
      * Returns the columns for a particular table
      *
      * @param table table id
@@ -571,13 +578,15 @@ package object dialect {
    * @param maxPartitions max number of partitions to keep
    * @param cronMinute minute of each 10 minute chunk that partition maintenance will run
    * @param sortWriteAhead sort rows as they're copied from a write ahead table into a write ahead partition
+   * @param distinctOnMerge remove duplicate rows when write ahead partitions are merged into a new main partition
    */
   case class PartitionInfo(
       hoursPerPartition: Int,
       pagesPerRange: Int,
       maxPartitions: Option[Int],
       cronMinute: Option[Int],
-      sortWriteAhead: Boolean = true
+      sortWriteAhead: Boolean = true,
+      distinctOnMerge: Boolean = true
     )
 
   object PartitionInfo {
@@ -590,7 +599,8 @@ package object dialect {
       val pagesPerRange = SftUserData.PagesPerRange.get(sft)
       require(pagesPerRange >= 0, s"Pages per range but be a positive number: $pagesPerRange")
       val maxPartitions = SftUserData.MaxPartitions.get(sft)
-      PartitionInfo(hours, pagesPerRange, maxPartitions, cronMinute, SftUserData.WriteAheadSort.get(sft))
+      PartitionInfo(hours, pagesPerRange, maxPartitions, cronMinute, SftUserData.WriteAheadSort.get(sft),
+        SftUserData.MergeDistinct.get(sft))
     }
   }
 

@@ -860,6 +860,11 @@ object PartitionedPostgisDialect extends StrictLogging {
     // on the write ahead partitions, as rows are sorted again when they're merged into a main partition - can be
     // updated after schema is created, but requires running PartitionedPostgisDialect.upgrade in order to be applied
     val WriteAheadSort: SftUserData[Boolean] = SftUserData("pg.partitions.wa.sort", mutable = true, default = true)
+    // remove duplicate rows when write ahead partitions are merged into a new main partition. Each write ahead
+    // partition has a primary key and they hold separate ranges of dates, so their rows don't normally conflict,
+    // and the check makes the sort wider - can be updated after schema is created, but requires running
+    // PartitionedPostgisDialect.upgrade in order to be applied
+    val MergeDistinct: SftUserData[Boolean] = SftUserData("pg.partitions.merge.distinct", mutable = true, default = true)
     // include the primary geometry if it is a point in the dtg index, so that counts with time/bbox filters can
     // use index-only scans; visibility is always a trailing key - can't be updated after schema is created
     val CoveringDtgIndex: SftUserData[Boolean] =
@@ -893,6 +898,7 @@ object PartitionedPostgisDialect extends StrictLogging {
         ToastTupleTarget,
         WriteAheadToastTupleTarget,
         WriteAheadSort,
+        MergeDistinct,
         CoveringDtgIndex,
         WriteAheadTableSpace,
         WriteAheadPartitionsTableSpace,

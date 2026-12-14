@@ -20,6 +20,10 @@ object MergeWriteAheadPartitions extends SqlProcedure {
 
   override protected def createStatements(info: TypeInfo): Seq[String] = Seq(proc(info))
 
+  // the clause that removes duplicate rows from a new main partition, if it's enabled
+  private def distinct(info: TypeInfo): String =
+    if (info.partitions.distinctOnMerge) { s"DISTINCT ON (${info.cols.distinct}) " } else { "" }
+
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(cur_time timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
@@ -119,11 +123,12 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |          -- upper bounds are exclusive
        |          -- this won't have any indices until we attach it to the parent partition table
        |          -- use "create table as" (vs create then insert) for performance benefits related to WAL skipping
-       |          -- the rows can't conflict on the primary key, so there's no need for a "select distinct" - each
-       |          --   write ahead partition has its own primary key, and they hold separate ranges of dates
+       |          -- a "select distinct" guards against primary key conflicts - it widens the sort, and there should
+       |          --   be few or no conflicts, as each write ahead partition has its own primary key and they hold
+       |          --   separate ranges of dates, so it can be turned off
        |          -- create the partition table with a 'create as' for improved performance
        |          EXECUTE 'CREATE ' || table_wa_logging || 'TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
-       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT * FROM ' ||
+       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT ${distinct(info)}* FROM ' ||
        |            quote_ident(partition_name || '_tmp_migrate') || ' ORDER BY ${info.cols.sort}';
        |          GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |          EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||

@@ -196,6 +196,24 @@ on the most recent data. If recent data is not queried by location, the first so
 Main and spill partitions are always sorted. The key can be changed after the schema has been created, in the
 same way as the TOAST tuple target.
 
+Configuring Merge De-duplication
+--------------------------------
+
+When write-ahead partitions are merged into a new main partition, duplicate rows are removed with a
+``DISTINCT ON`` over the sort expression and the primary key. Each write-ahead partition has its own primary key,
+and they hold separate ranges of dates, so their rows do not normally conflict. The check adds the feature ID
+and the date to the sort, which makes merging a large partition slower. It can be skipped with the key
+``pg.partitions.merge.distinct``:
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.merge.distinct", "false");
+
+Without the check, a duplicate row would fail the primary key of the new partition, and that partition would
+not be merged until the duplicate was removed. The key can be changed after the schema has been created, in the
+same way as the TOAST tuple target.
+
 See the PostgreSQL
 `storage parameter documentation <https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS>`__
 for more details.
