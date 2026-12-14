@@ -180,6 +180,10 @@ cost of larger write-ahead tables, as values stored in line are not compressed.
     SimpleFeatureType sft = ....;
     sft.getUserData().put("pg.partitions.wa.toast-tuple-target", "8160");
 
+See the PostgreSQL
+`storage parameter documentation <https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS>`__
+for more details.
+
 Configuring Write-Ahead Sorting
 -------------------------------
 
@@ -193,8 +197,11 @@ on the most recent data. If recent data is not queried by location, the first so
     SimpleFeatureType sft = ....;
     sft.getUserData().put("pg.partitions.wa.sort", "false");
 
-Main and spill partitions are always sorted. The key can be changed after the schema has been created, in the
-same way as the TOAST tuple target.
+Main and spill partitions are always sorted.
+
+After the schema has been created, the key can be changed through the :ref:`postgis_cli_update_schema` command,
+or by directly updating the ``geomesa_userdata`` table in Postgres. Changes will take effect the next time
+partition maintenance runs, within the next 10 minutes.
 
 Configuring Merge De-duplication
 --------------------------------
@@ -210,13 +217,16 @@ and the date to the sort, which makes merging a large partition slower. It can b
     SimpleFeatureType sft = ....;
     sft.getUserData().put("pg.partitions.merge.distinct", "false");
 
-Without the check, a duplicate row would fail the primary key of the new partition, and that partition would
-not be merged until the duplicate was removed. The key can be changed after the schema has been created, in the
-same way as the TOAST tuple target.
+.. warning::
 
-See the PostgreSQL
-`storage parameter documentation <https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS>`__
-for more details.
+    Without the check, a duplicate row will fail the primary key of the new partition, and the merge will be
+    rolled back and re-tried every time partition maintenance runs. Write-ahead partitions are merged oldest
+    first, so until the duplicate is removed or the check is re-enabled, no further partitions will be merged
+    for the feature type, and data will not be aged-off.
+
+After the schema has been created, the key can be changed through the :ref:`postgis_cli_update_schema` command,
+or by directly updating the ``geomesa_userdata`` table in Postgres. Changes will take effect the next time
+partition maintenance runs, within the next 10 minutes.
 
 Configuring Data Age-Off
 ------------------------

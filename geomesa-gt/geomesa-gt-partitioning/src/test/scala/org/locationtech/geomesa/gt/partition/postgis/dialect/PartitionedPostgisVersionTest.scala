@@ -30,17 +30,17 @@ class PartitionedPostgisVersionTest extends SpecificationWithJUnit with Mockito 
     "AnalyzePartitions"          -> (1, "087f02e5e182d22dc8021847ced5fc6f0296a9df27ac650331f2cab2ab24b8bb"),
     "CleanAgedOffPartitions"     -> (1, "73032ccc77fc1b29deb9ef862bf8c350fc475a3cff845ab0c9afd04577fc4049"),
     "CleanWriteAheadMigrations"  -> (1, "988aed4751019353bcf07fbe3e9a19c3ffff403e56ce9fd2b876160a0210b788"),
-    "CleanWriteAheadRetirements" -> (2, "03d86d9cf37cb499390a0585f6f0fbfa89fee22c57c1dd04cb81a7e1ca2d271c"),
+    "CleanWriteAheadRetirements" -> (2, "bf892cbe6f575a742a8983555f1cd43c32cf631b06d1347b5507aa04afb52bfd"),
     "CompactPartitions"          -> (1, "a2dd3be71c5bbcb260275b7f30e59e1d9192b2209c65d5346f23ffb34158a353"),
     "DeleteTrigger"              -> (1, "6e52bf7301057e2d08662d4a068fc7070d6750da59a2ab0365c0b3816519a8a2"),
     "DropAgedOffPartitions"      -> (1, "684d52218a4516370b3685e5658c3b10b9286eaabfb7fe51124b03f4ce70ac26"),
     "InsertTrigger"              -> (1, "74f6b605988edabc1ef521e3324571a70489cd8c02036ed161013bf8ddde4190"),
     "LogCleaner"                 -> (1, "83f1049ed430f4be1020ea3b5925700ae48b15d92cde86e27af9c86b243bcaf0"),
-    "MergeWriteAheadPartitions"  -> (2, "181b134be5b4ff016fbf8ae7863b60584471c52227f1206809c3c3a363114cc2"),
+    "MergeWriteAheadPartitions"  -> (2, "6f8fa7464d55a4102195b326332969f81dfeb5830cce1e78bd9274b4e3c23690"),
     "PartitionMaintenance"       -> (1, "1b940c8bc31516329beb1a1c6e5bc6a5d1747254ece4c7170336198ff22749a4"),
-    "PartitionWriteAheadLog"     -> (2, "729feccb45d4db95c45daf7e821773bc59ab3b10fc1e809e0f207234aba696b9"),
+    "PartitionWriteAheadLog"     -> (2, "0a68239a4b8ae9d57966aee98d5d3534fa0b21d1f56aafb6e8d88caa63120ad7"),
     "RetirePreviousGeneration"   -> (1, "3646f358d8fe88f7e20cbc7b0ca6b99b1215f69c8c7ea1082441785f7c0ba6c7"),
-    "RollWriteAheadLog"          -> (1, "5e6b1de83b2a328bf6ff5e6acf33df6912697b41cc642cbf387e6366a29b045c"),
+    "RollWriteAheadLog"          -> (1, "e7b826c15cb471969553f4d8844585af3689e0393c9c68f608d4233e369409ad"),
     "TruncateToPartition"        -> (1, "e9d087a4285fe5de55ab3883fcd13c7bbc7339f8b4d2a644e2fdd8f41eea70ff"),
     "TruncateToTenMinutes"       -> (1, "e212261bad4ff077d6646afc89e16345446aaf0165a61c2082824d52b37909e8"),
     "UpdateTrigger"              -> (1, "3252dd55a5b2957fc89005c6e3bd4ae118780a8f4633755531d9e8d9b26bb115"),
@@ -54,7 +54,7 @@ class PartitionedPostgisVersionTest extends SpecificationWithJUnit with Mockito 
   // by adding an entry describing the change to `SchemaObjects.changelog`. either way, update the hash (and
   // version) here
   private val SchemaObjectsVersion: (Int, String) =
-    (1, "03b1f0a9195b7fbf316c1722855ceabd9eaad3a39606e346db6b8d499bb93dc5")
+    (1, "e22eba27553a3212d73e4022f5dcc291ef697cb1dce15902fa7b253e6199bb1d")
 
   // feature types that cover the different branches in the generated sql
   private val specs = Seq(
@@ -64,7 +64,8 @@ class PartitionedPostgisVersionTest extends SpecificationWithJUnit with Mockito 
     "nogeom"   -> "name:String,dtg:Date",
     "config"   -> ("name:String,dtg:Date,*geom:Point:srid=4326;pg.partitions.interval.hours=2,pg.partitions.max=10," +
         "pg.partitions.cron.minute=3,pg.partitions.pages-per-range=64,pg.wal.enabled=false," +
-        "pg.partitions.toast-tuple-target=256,pg.partitions.tablespace.wa=wa,pg.partitions.tablespace.wa-partitions=wap," +
+        "pg.partitions.toast-tuple-target=256,pg.partitions.wa.toast-tuple-target=4096,pg.partitions.wa.sort=false," +
+        "pg.partitions.merge.distinct=false,pg.partitions.tablespace.wa=wa,pg.partitions.tablespace.wa-partitions=wap," +
         "pg.partitions.tablespace.main=main"),
     "an_extra_long_type_name_that_requires_an_alias" -> "name:String,dtg:Date,*geom:Point:srid=4326;pg.ident.alias=alias_0001",
   )

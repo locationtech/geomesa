@@ -691,7 +691,6 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
 
             WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
               val typeInfo = TypeInfo(this.schema, sft)
-              typeInfo.partitions.sortWriteAhead mustEqual sort
 
               def options(sql: String): Seq[String] = {
                 WithClose(cx.createStatement().executeQuery(sql)) { rs =>
@@ -719,31 +718,28 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
               main must not(beEmpty)
               foreach(main)(_ must not(contain("toast_tuple_target")))
 
+              // the flags are read from the user data table each time the procedures run
+              val userData = options(
+                s"""SELECT key || '=' || value FROM ${typeInfo.schema.quoted}.${UserDataTable.Name.quoted}
+                   |  WHERE type_name = ${literal(sft.getTypeName)}""".stripMargin)
+              userData must contain(s"${SftUserData.WriteAheadSort.key}=$sort", s"${SftUserData.MergeDistinct.key}=$sort")
+
               // only the copy into a write ahead partition is unsorted - main and spill partitions are always sorted
               val proc = options(
                 s"""SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                    |  WHERE n.nspname = '${this.schema}' AND p.proname = '${PartitionWriteAheadLog.name(typeInfo).raw}'""".stripMargin)
               proc must haveLength(1)
               proc.head must contain(s"sort_clause := ' ORDER BY ${typeInfo.cols.sort}';")
-              if (sort) {
-                proc.head must not(contain("sort_clause := '';"))
-              } else {
-                proc.head must contain("sort_clause := '';")
-              }
+              proc.head must contain(s"wa_sort_clause := ' ORDER BY ${typeInfo.cols.sort}';")
+              proc.head must contain("sort_clause := wa_sort_clause;")
 
               // a new main partition is always sorted, with or without removing duplicates
-              typeInfo.partitions.distinctOnMerge mustEqual sort
               val merge = options(
                 s"""SELECT prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                    |  WHERE n.nspname = '${this.schema}' AND p.proname = '${MergeWriteAheadPartitions.name(typeInfo).raw}'""".stripMargin)
               merge must haveLength(1)
-              merge.head must contain(s"* FROM ' ||")
-              if (sort) {
-                merge.head must contain(s"AS SELECT DISTINCT ON (${typeInfo.cols.distinct}) * FROM ' ||")
-              } else {
-                merge.head must contain("AS SELECT * FROM ' ||")
-                merge.head must not(contain("DISTINCT ON"))
-              }
+              merge.head must contain(s"distinct_clause := 'DISTINCT ON (${typeInfo.cols.distinct}) ';")
+              merge.head must contain("AS SELECT ' || distinct_clause || '* FROM ' ||")
 
               // merging the write ahead partitions keeps every row, whether or not they were sorted
               WithClose(cx.prepareCall(s"call ${MergeWriteAheadPartitions.name(typeInfo).quoted}(now()::timestamp + interval '3 hours');"))(_.execute())

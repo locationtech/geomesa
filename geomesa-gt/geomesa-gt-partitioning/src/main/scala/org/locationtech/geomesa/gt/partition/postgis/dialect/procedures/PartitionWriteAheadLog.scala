@@ -45,6 +45,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |      wa_tablespace text;                          -- configured tablespace for write ahead partitions
        |      index_tablespace text;                       -- index tablespace
        |      table_wa_logging text;                       -- wa log options
+       |      wa_sort_clause text;                         -- order the rows are copied into write ahead partitions
        |      sort_clause text;                            -- order the rows are copied in
        |      pexists boolean;                             -- table exists check
        |      unsorted_count bigint;
@@ -54,9 +55,11 @@ object PartitionWriteAheadLog extends SqlProcedure {
                 "partition_size" -> SftUserData.IntervalHours,
                 "main_tablespace" -> SftUserData.MainTableSpace,
                 "wa_tablespace" -> SftUserData.WriteAheadPartitionsTableSpace,
-                "table_wa_logging" -> SftUserData.WalLogEnabled)}
+                "table_wa_logging" -> SftUserData.WalLogEnabled,
+                "wa_sort_clause" -> SftUserData.WriteAheadSort)}
        |      partition_size := COALESCE(partition_size, ${SftUserData.IntervalHours.default});
        |      ${UserDataConfig.walLoggingClause("table_wa_logging")}
+       |      ${UserDataConfig.flagClause("wa_sort_clause", SftUserData.WriteAheadSort, s" ORDER BY ${info.cols.sort}")}
        |      ${UserDataConfig.release}
        |
        |      main_cutoff := ${info.schema.quoted}.truncate_to_partition(cur_time, partition_size) - make_interval(hours => partition_size);
@@ -150,7 +153,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |              partition_name := partition_parent || '_' || to_char(partition_start, 'YYYY_MM_DD_HH24_MI');
        |              partition_tablespace := wa_tablespace;
        |              -- write ahead partitions are sorted again when they're merged into a main partition
-       |              sort_clause := '${if (info.partitions.sortWriteAhead) { s" ORDER BY ${info.cols.sort}" } else { "" }}';
+       |              sort_clause := wa_sort_clause;
        |              IF partition_tablespace IS NULL THEN
        |                index_tablespace := '';
        |                partition_tablespace := '${info.tables.writeAheadPartitions.storage.opts}';

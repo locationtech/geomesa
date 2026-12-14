@@ -81,6 +81,24 @@ private[procedures] object UserDataConfig {
   }
 
   /**
+   * Converts a boolean flag into a sql clause, which will be empty if the flag is disabled
+   *
+   * @param variable name of the variable holding the value of the flag, will be updated with the clause
+   * @param config user data for the flag, used for the default value if the user data is not set
+   * @param clause sql clause to use if the flag is enabled
+   * @return
+   */
+  def flagClause(variable: String, config: SftUserData[Boolean], clause: String): String = {
+    Seq(
+      s"IF COALESCE($variable::boolean, ${config.default}) THEN",
+      s"  $variable := ${literal(clause)};",
+      s"ELSE",
+      s"  $variable := '';",
+      s"END IF;"
+    ).mkString(Indent)
+  }
+
+  /**
    * Releases the lock on the user data table
    *
    * @return

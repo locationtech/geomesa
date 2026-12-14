@@ -75,11 +75,10 @@ object CleanWriteAheadRetirements extends SqlProcedure with CronSchedule {
        |          COMMIT; -- release locks
        |        END IF;
        |
-       |        -- now try to drop the table, if it's no longer attached.
-       |        -- a query that was planned before the table was detached still holds a lock on it, until its
-       |        -- transaction ends - never queue behind it, as this is also called by partition maintenance
+       |        -- now try to drop the table, if it's no longer attached
        |        IF NOT is_attached THEN
-       |          -- serialize with rotation and cleanup procedures
+       |          -- serialize with rotation and the other cleanup procedures - this waits for them, but
+       |          -- doesn't conflict with readers or writers
        |          LOCK TABLE ONLY ${info.tables.writeAhead.name.qualified} IN SHARE UPDATE EXCLUSIVE MODE;
        |          -- verify again that table exists and isn't attached
        |          SELECT EXISTS (SELECT FROM ${info.tables.writeAheadRetirements.name.qualified}
@@ -94,6 +93,9 @@ object CleanWriteAheadRetirements extends SqlProcedure with CronSchedule {
        |          IF is_retired AND NOT is_attached THEN
        |            BEGIN
        |              IF table_exists THEN
+       |                -- a query that was planned before the table was detached still holds a lock on it, until its
+       |                -- transaction ends - use NOWAIT so that we never queue behind it, as this is also called by
+       |                -- partition maintenance
        |                EXECUTE 'LOCK TABLE ' || retired.source_partition || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
        |                EXECUTE 'DROP TABLE IF EXISTS' || retired.source_partition;
        |              END IF;

@@ -24,10 +24,6 @@ object MergeWriteAheadPartitions extends SqlProcedure {
 
   override protected def createStatements(info: TypeInfo): Seq[String] = Seq(proc(info))
 
-  // the clause that removes duplicate rows from a new main partition, if it's enabled
-  private def distinct(info: TypeInfo): String =
-    if (info.partitions.distinctOnMerge) { s"DISTINCT ON (${info.cols.distinct}) " } else { "" }
-
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(cur_time timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
@@ -43,6 +39,7 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |      partition_tablespace text;                   -- partition tablespace
        |      index_tablespace text;                       -- index tablespace
        |      table_wa_logging text;                       -- wa log options
+       |      distinct_clause text;                        -- removes duplicate rows from a new main partition
        |      write_ahead_partitions text[];               -- names of the partitions we're migrating
        |      write_ahead_partition text;                  -- name of current partition
        |      pexists boolean;                             -- table exists check
@@ -52,10 +49,12 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |      ${UserDataConfig.select(info,
                 "partition_size" -> SftUserData.IntervalHours,
                 "partition_tablespace" -> SftUserData.MainTableSpace,
-                "table_wa_logging" -> SftUserData.WalLogEnabled)}
+                "table_wa_logging" -> SftUserData.WalLogEnabled,
+                "distinct_clause" -> SftUserData.MergeDistinct)}
        |      partition_size := COALESCE(partition_size, ${SftUserData.IntervalHours.default});
        |      ${UserDataConfig.tablespaceClauses("partition_tablespace", "index_tablespace")}
        |      ${UserDataConfig.walLoggingClause("table_wa_logging")}
+       |      ${UserDataConfig.flagClause("distinct_clause", SftUserData.MergeDistinct, s"DISTINCT ON (${info.cols.distinct}) ")}
        |      ${UserDataConfig.release}
        |
        |      main_cutoff := ${info.schema.quoted}.truncate_to_partition(cur_time, partition_size) - make_interval(hours => partition_size);
@@ -133,7 +132,7 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |          --   separate ranges of dates, so it can be turned off
        |          -- create the partition table with a 'create as' for improved performance
        |          EXECUTE 'CREATE ' || table_wa_logging || 'TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
-       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT ${distinct(info)}* FROM ' ||
+       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT ' || distinct_clause || '* FROM ' ||
        |            quote_ident(partition_name || '_tmp_migrate') || ' ORDER BY ${info.cols.sort}';
        |          GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |          EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
