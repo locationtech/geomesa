@@ -26,6 +26,7 @@ object InsertTrigger extends SqlTriggerFunction {
   private def function(info: TypeInfo): String =
     s"""CREATE OR REPLACE FUNCTION ${info.schema.quoted}.${name(info).quoted}() RETURNS trigger AS
        |  $$BODY$$
+       |    $versionComment
        |    BEGIN
        |      INSERT INTO ${info.tables.writeAhead.name.qualified} VALUES(NEW.*);
        |      RETURN NEW;

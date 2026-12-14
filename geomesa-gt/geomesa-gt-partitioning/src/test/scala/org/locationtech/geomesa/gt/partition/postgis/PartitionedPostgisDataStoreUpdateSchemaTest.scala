@@ -1544,6 +1544,63 @@ class PartitionedPostgisDataStoreUpdateSchemaTest extends TestWithSharedPostgisC
       }
     }
 
+    "track the installed versions for each generation of a schema" in {
+      WithClose(datastore()) { ds =>
+        val sft = this.sft("update-schema-version")
+        val renamed = s"${sft.getTypeName}-renamed"
+        val latest = PartitionMaintenance.version
+        def installed(typeName: String): Map[String, Int] =
+          ds.getFunctionVersions(typeName).flatMap(v => v.installed.map(v.name -> _)).toMap
+        def isCurrent(typeName: String): Boolean = ds.getFunctionVersions(typeName).forall(_.isCurrent)
+        try {
+          ds.createSchema(sft)
+          isCurrent(sft.getTypeName) must beTrue
+          val original = PartitionMaintenance.name(typeInfo(ds, sft.getTypeName)).raw
+          installed(sft.getTypeName).get(original) must beSome(latest)
+          // there isn't a previous generation to retire
+          installed(sft.getTypeName).keys must not(contain(endWith("_retire_previous")))
+
+          // renaming the feature type doesn't re-create anything, so the versions aren't changed
+          setFunctionVersion(ds, original, Some(0))
+          ds.updateSchema(sft.getTypeName, SimpleFeatureTypes.renameSft(ds.getSchema(sft.getTypeName), renamed))
+          installed(renamed).get(original) must beSome(0)
+          isCurrent(renamed) must beFalse
+          ds.getFunctionVersions(sft.getTypeName) must throwAn[java.io.IOException]
+
+          // modifying the attributes creates a new generation, which is created with the current versions
+          ds.updateSchema(renamed, SimpleFeatureTypes.createType(renamed, updatedSpec))
+          val info = typeInfo(ds, renamed)
+          val current = PartitionMaintenance.name(info).raw
+          current must not(beEqualTo(original))
+          installed(renamed).get(current) must beSome(latest)
+          installed(renamed).get(original) must beNone
+          isCurrent(renamed) must beTrue
+          // the procedure to retire the previous generation is included while it exists
+          installed(renamed).get(RetirePreviousGeneration.name(info).raw) must beSome(RetirePreviousGeneration.version)
+          // the previous generation keeps the things that it was created with
+          functionVersion(ds, original) must beSome(0)
+
+          // upgrades only apply to the current generation
+          setFunctionVersion(ds, current, Some(0))
+          isCurrent(renamed) must beFalse
+          ds.upgrade(ds.getSchema(renamed))
+          installed(renamed).get(current) must beSome(latest)
+          isCurrent(renamed) must beTrue
+          functionVersion(ds, original) must beSome(0)
+
+          // changing the configuration re-creates the procedures
+          setFunctionVersion(ds, current, Some(0))
+          val updated = ds.getSchema(renamed)
+          updated.getUserData.put(SftUserData.MaxPartitions.key, "10")
+          ds.updateSchema(renamed, updated)
+          installed(renamed).get(current) must beSome(latest)
+          isCurrent(renamed) must beTrue
+        } finally {
+          typeNames(ds, sft.getTypeName).foreach(ds.removeSchema)
+        }
+      }
+    }
+
     "reject unsupported schema updates" in {
       WithClose(datastore()) { ds =>
         testSchema(ds, "update-schema-invalid") { sft =>

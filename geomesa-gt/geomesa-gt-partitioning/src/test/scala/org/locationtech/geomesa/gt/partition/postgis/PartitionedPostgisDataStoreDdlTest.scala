@@ -13,7 +13,7 @@ import org.geotools.api.data._
 import org.geotools.data._
 import org.geotools.feature.NameImpl
 import org.geotools.jdbc.JDBCDataStore
-import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.SftUserData
+import org.locationtech.geomesa.gt.partition.postgis.dialect.PartitionedPostgisDialect.{FunctionVersion, SftUserData}
 import org.locationtech.geomesa.gt.partition.postgis.dialect._
 import org.locationtech.geomesa.gt.partition.postgis.dialect.procedures._
 import org.locationtech.geomesa.gt.partition.postgis.dialect.tables.{PartitionTablespacesTable, PrimaryKeyTable, SequenceTable, UserDataTable}
@@ -220,6 +220,130 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
       }
     }
 
+    "track the versions of the installed functions and procedures" in {
+      WithClose(datastore()) { ds =>
+        val sft = this.sft("installed-version")
+        val typeName = sft.getTypeName
+        val info = TypeInfo(this.schema, sft)
+        // note: there isn't a previous generation, so we don't have the (optional) procedure to retire it
+        val latest = PartitionedPostgisDialect.Versioned.filterNot(_.optional).map(f => f.name(info).raw -> f.version).toMap
+        latest must haveSize(PartitionedPostgisDialect.Versioned.length - 1)
+        val maintenance = PartitionMaintenance.name(info).raw
+        val rollWal = RollWriteAheadLog.name(info).raw
+
+        // the installed versions, for functions that have one
+        // note: the version for everything other than the functions is checked separately
+        def functions(ds: PartitionedPostgisDataStore): Seq[FunctionVersion] =
+          ds.getFunctionVersions(typeName).filter(_.name != SchemaObjects.Name)
+        def installed(ds: PartitionedPostgisDataStore): Map[String, Int] =
+          functions(ds).flatMap(v => v.installed.map(v.name -> _)).toMap
+        def pending(ds: PartitionedPostgisDataStore): Map[String, Seq[VersionChange]] =
+          ds.getFunctionVersions(typeName).collect { case v if v.pending.nonEmpty => v.name -> v.pending }.toMap
+        def schemaObjects(ds: PartitionedPostgisDataStore): FunctionVersion =
+          ds.getFunctionVersions(typeName).last
+        def setSchemaVersion(version: Option[Int]): Unit = {
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            val table = s""""${this.schema}"."${UserDataTable.Name.raw}""""
+            val key = SftUserData.SchemaVersion.key
+            val sql = version match {
+              case None => s"DELETE FROM $table WHERE type_name = '$typeName' AND key = '$key';"
+              case Some(v) => s"UPDATE $table SET value = '$v' WHERE type_name = '$typeName' AND key = '$key';"
+            }
+            WithClose(cx.createStatement())(_.executeUpdate(sql)) mustEqual 1
+          }
+        }
+
+        ds.getFunctionVersions(typeName) must throwAn[java.io.IOException]
+
+        ds.createSchema(sft)
+        try {
+          val versions = ds.getFunctionVersions(typeName)
+          versions.map(_.name) mustEqual latest.keys.toSeq.sorted :+ SchemaObjects.Name
+          foreach(versions) { v =>
+            v.exists must beTrue
+            v.installed must beSome(v.latest)
+            v.pending must beEmpty
+            v.isCurrent must beTrue
+            v.isNewer must beFalse
+          }
+          installed(ds) mustEqual latest
+          // the functions that are shared between feature types are included
+          installed(ds).keys must containAllOf(Seq("truncate_to_partition", "truncate_to_ten_minutes", "cron_log_cleaner"))
+
+          // functions that were created before we tracked versions
+          setFunctionVersion(ds, maintenance, None)
+          setFunctionVersion(ds, rollWal, None)
+          installed(ds) mustEqual latest - maintenance - rollWal
+          pending(ds) mustEqual Map(maintenance -> PartitionMaintenance.changelog, rollWal -> RollWriteAheadLog.changelog)
+          functions(ds).filterNot(_.isCurrent).map(v => (v.name, v.exists, v.installed)) must
+              containTheSameElementsAs(Seq((maintenance, true, None), (rollWal, true, None)))
+          // a different data store instance, without anything cached
+          WithClose(datastore()) { ds2 =>
+            installed(ds2) mustEqual latest - maintenance - rollWal
+          }
+          ds.upgrade(sft)
+          installed(ds) mustEqual latest
+          pending(ds) must beEmpty
+
+          // a function that was created with an older version
+          setFunctionVersion(ds, maintenance, Some(0))
+          installed(ds) mustEqual latest + (maintenance -> 0)
+          pending(ds) mustEqual Map(maintenance -> PartitionMaintenance.changelog)
+          ds.upgrade(ds.getSchema(typeName))
+          installed(ds) mustEqual latest
+          pending(ds) must beEmpty
+
+          // a function that has been dropped is distinguished from one that doesn't have a version
+          WithClose(ds.getConnection(Transaction.AUTO_COMMIT)) { cx =>
+            WithClose(cx.createStatement())(_.execute(s"""DROP PROCEDURE "${this.schema}"."$rollWal";"""))
+          }
+          ds.getFunctionVersions(typeName).filterNot(_.isCurrent).map(v => (v.name, v.exists, v.installed)) mustEqual
+              Seq((rollWal, false, None))
+          pending(ds) mustEqual Map(rollWal -> RollWriteAheadLog.changelog)
+          ds.upgrade(ds.getSchema(typeName))
+          installed(ds) mustEqual latest
+          ds.getFunctionVersions(typeName).map(_.exists) must not(contain(false))
+
+          // the version for everything other than the functions is tracked in the user data
+          schemaObjects(ds) mustEqual FunctionVersion(SchemaObjects.Name, exists = true, Some(SchemaObjects.version), SchemaObjects.version, Seq.empty)
+          // a schema that was created before we tracked versions
+          setSchemaVersion(None)
+          schemaObjects(ds).installed must beNone
+          schemaObjects(ds).isCurrent must beFalse
+          pending(ds) mustEqual Map(SchemaObjects.Name -> SchemaObjects.changelog)
+          ds.upgrade(ds.getSchema(typeName))
+          schemaObjects(ds).isCurrent must beTrue
+          // everything other than the functions is always re-created, even if it's newer
+          setSchemaVersion(Some(SchemaObjects.version + 1))
+          schemaObjects(ds).isNewer must beTrue
+          ds.upgrade(ds.getSchema(typeName))
+          schemaObjects(ds).isCurrent must beTrue
+          // the version is internal, so it can't be set by a user
+          val spoofed = ds.getSchema(typeName)
+          spoofed.getUserData.put(SftUserData.SchemaVersion.key, "100")
+          ds.upgrade(spoofed)
+          schemaObjects(ds).isCurrent must beTrue
+
+          // a function that was created with a newer version is not replaced
+          val newer = latest + (maintenance -> (PartitionMaintenance.version + 1))
+          setFunctionVersion(ds, maintenance, newer.get(maintenance))
+          installed(ds) mustEqual newer
+          pending(ds) must beEmpty
+          ds.getFunctionVersions(typeName).filter(_.isNewer).map(_.name) mustEqual Seq(maintenance)
+          ds.upgrade(ds.getSchema(typeName))
+          installed(ds) mustEqual newer
+          // changing the configuration doesn't replace it, either
+          val config = ds.getSchema(typeName)
+          config.getUserData.put(SftUserData.MaxPartitions.key, "10")
+          ds.updateSchema(typeName, config)
+          installed(ds) mustEqual newer
+        } finally {
+          ds.removeSchema(typeName)
+        }
+        ds.getFunctionVersions(typeName) must throwAn[java.io.IOException]
+      }
+    }
+
     "clear removed schemas from the jdbc store's cache" in {
       // note: this validates the reflective call that's used to clear feature types from the jdbc store, which only
       // logs a warning if it fails - if this test fails after upgrading geotools, then the reflective call in
@@ -316,10 +440,10 @@ class PartitionedPostgisDataStoreDdlTest extends TestWithSharedPostgisContainer 
             getFunctions must haveLength(14)
             // log_cleaner, analyze_partitions, clean_wa_migrations, clean_wa_retirements, clean_age_off, roll_wa, partition_maintenance
             getCrons must haveLength(7)
-            // 5 user data, 1 seq count, 1 primary key
+            // 6 user data (including the version), 1 seq count, 1 primary key
             val meta = getMeta
             meta must haveSize(3)
-            meta.get(UserDataTable.Name.raw) must beSome(haveLength[Seq[String]](5))
+            meta.get(UserDataTable.Name.raw) must beSome(haveLength[Seq[String]](6))
             meta.get(SequenceTable.Name.raw) must beSome(haveLength[Seq[String]](1))
             meta.get(PrimaryKeyTable.Name.raw) must beSome(haveLength[Seq[String]](1))
           }

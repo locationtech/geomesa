@@ -23,6 +23,7 @@ object DropAgedOffPartitions extends SqlProcedure {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(cur_time timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      num_partitions int;                          -- number of partitions to keep
        |      partition_size int;                          -- size of the partition, in hours

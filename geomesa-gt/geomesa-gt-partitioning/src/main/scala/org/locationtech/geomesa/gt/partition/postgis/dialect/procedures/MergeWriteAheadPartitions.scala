@@ -27,6 +27,7 @@ object MergeWriteAheadPartitions extends SqlProcedure {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(cur_time timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      partition_size int;                          -- size of the partition, in hours
        |      min_dtg timestamp without time zone;         -- min date in our partitioned tables

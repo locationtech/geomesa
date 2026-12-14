@@ -24,6 +24,7 @@ object CompactPartitions extends SqlProcedure {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}(for_date timestamp without time zone) LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      partition_name text;
        |      spill_partition text;

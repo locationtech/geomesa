@@ -28,6 +28,7 @@ object WriteAheadTrigger extends SqlTriggerFunction {
   private def function(info: TypeInfo): String =
     s"""CREATE OR REPLACE FUNCTION ${info.schema.quoted}.${name(info).quoted}() RETURNS trigger AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      seq_val smallint;
        |      partition text;

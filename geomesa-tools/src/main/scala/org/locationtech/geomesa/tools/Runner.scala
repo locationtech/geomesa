@@ -47,9 +47,12 @@ trait Runner extends LazyLogging {
         val msg = s"Warning: Missing dependency for command execution: ${e.getMessage}"
         logger.error(msg, e)
         CommandResult(1, Seq(Left(msg)) ++ getEnvironmentErrors.map(Left.apply[String, Throwable]))
-      case e @ (_: ParameterException | _: CommandException) =>
+      case e: ParameterException =>
         logger.error("Error executing command:", e)
         CommandResult(1, failureMessages(e))
+      case e: CommandException =>
+        logger.error("Error executing command:", e)
+        CommandResult(e.code, failureMessages(e))
       case NonFatal(e) =>
         logger.error("Error executing command:", e)
         CommandResult(1, Seq(Right(e)))

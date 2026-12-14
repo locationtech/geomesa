@@ -87,6 +87,8 @@ class UserDataTable extends Sql {
         SftUserData.CoveringDtgIndex, SftUserData.TypeName).foreach { config =>
       info.userData.get(config.key).foreach(v => insert(config, v))
     }
+    // note: everything other than the functions is always re-created, so this is always our current version
+    insert(SftUserData.SchemaVersion, String.valueOf(SchemaObjects.version))
     // note: we don't use the user data for this, as it may be stale if the previous generation has been retired
     info.previous.foreach(prev => insert(SftUserData.PreviousView, prev.typeName))
   }

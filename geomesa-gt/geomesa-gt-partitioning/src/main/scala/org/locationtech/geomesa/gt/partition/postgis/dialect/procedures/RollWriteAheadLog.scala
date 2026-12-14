@@ -32,6 +32,7 @@ object RollWriteAheadLog extends SqlProcedure with CronSchedule {
   private def proc(info: TypeInfo): String = {
     s"""CREATE OR REPLACE PROCEDURE ${info.schema.quoted}.${name(info).quoted}() LANGUAGE plpgsql AS
        |  $$BODY$$
+       |    $versionComment
        |    DECLARE
        |      seq_val smallint;
        |      attempt integer;
