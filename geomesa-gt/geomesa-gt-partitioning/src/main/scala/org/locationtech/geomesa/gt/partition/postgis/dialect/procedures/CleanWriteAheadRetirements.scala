@@ -19,6 +19,10 @@ object CleanWriteAheadRetirements extends SqlProcedure with CronSchedule {
 
   override def jobName(info: TypeInfo): SqlLiteral = SqlLiteral(s"${info.typeIdentifier}-clean-wa-retirements")
 
+  override def changelog: Seq[VersionChange] = super.changelog ++ Seq(
+    VersionChange(2, "Lock tables with NOWAIT to prevent queued maintenance jobs")
+  )
+
   override protected def schedule(info: TypeInfo): SqlLiteral = SqlLiteral("* * * * *")
 
   override protected def invocation(info: TypeInfo): SqlLiteral =

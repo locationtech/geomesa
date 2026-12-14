@@ -19,6 +19,10 @@ object PartitionWriteAheadLog extends SqlProcedure {
 
   override def name(info: TypeInfo): FunctionName = FunctionName(s"${info.typeIdentifier}_partition_wa")
 
+  override def changelog: Seq[VersionChange] = super.changelog ++ Seq(
+    VersionChange(2, "Flag for creating write-ahead partitions without sorting")
+  )
+
   override protected def createStatements(info: TypeInfo): Seq[String] = Seq(proc(info))
 
   private def proc(info: TypeInfo): String = {

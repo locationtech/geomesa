@@ -18,6 +18,10 @@ object MergeWriteAheadPartitions extends SqlProcedure {
 
   override def name(info: TypeInfo): FunctionName = FunctionName(s"${info.typeIdentifier}_merge_wa_partitions")
 
+  override def changelog: Seq[VersionChange] = super.changelog ++ Seq(
+    VersionChange(2, "Flag for merging write-ahead partitions without DISTINCT")
+  )
+
   override protected def createStatements(info: TypeInfo): Seq[String] = Seq(proc(info))
 
   // the clause that removes duplicate rows from a new main partition, if it's enabled
