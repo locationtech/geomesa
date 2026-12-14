@@ -119,12 +119,11 @@ object MergeWriteAheadPartitions extends SqlProcedure {
        |          -- upper bounds are exclusive
        |          -- this won't have any indices until we attach it to the parent partition table
        |          -- use "create table as" (vs create then insert) for performance benefits related to WAL skipping
-       |          -- we need a "select distinct" to avoid primary key conflicts - this should be fairly cheap since
-       |          --   we're already sorting and there should be few or no conflicts
+       |          -- the rows can't conflict on the primary key, so there's no need for a "select distinct" - each
+       |          --   write ahead partition has its own primary key, and they hold separate ranges of dates
        |          -- create the partition table with a 'create as' for improved performance
        |          EXECUTE 'CREATE ' || table_wa_logging || 'TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
-       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT DISTINCT ON' ||
-       |            ' (${info.cols.distinct}) * FROM ' ||
+       |            '${info.tables.mainPartitions.storage.opts}' || partition_tablespace || ' AS SELECT * FROM ' ||
        |            quote_ident(partition_name || '_tmp_migrate') || ' ORDER BY ${info.cols.sort}';
        |          GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |          EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||

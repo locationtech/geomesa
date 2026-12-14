@@ -168,6 +168,34 @@ which also re-writes the partition procedures. If the setting is changed directl
 table, run :ref:`postgis_partition_upgrade` to re-write the procedures. Changes apply to subsequently created
 or rebuilt partitions; they do not alter existing partition tables or rows in place.
 
+Write-ahead tables and write-ahead partitions have their own key, ``pg.partitions.wa.toast-tuple-target``, with
+the same range and the same rules for changing it. Every row is copied from a write-ahead table to a write-ahead
+partition, and from there to a main partition. A value that is stored out of line is written out of line again
+by each copy, which can take as long as copying the rest of the row. When rows are larger than PostgreSQL's
+default target, a target above the row size keeps them in line and makes partition maintenance faster, at the
+cost of larger write-ahead tables, as values stored in line are not compressed.
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.wa.toast-tuple-target", "8160");
+
+Configuring Write-Ahead Sorting
+-------------------------------
+
+Rows are sorted by the default geometry when they are copied into a write-ahead partition, and sorted again
+when the write-ahead partitions are merged into a main partition. The first sort only helps spatial queries
+on the most recent data. If recent data is not queried by location, the first sort can be skipped with the key
+``pg.partitions.wa.sort``:
+
+.. code-block:: java
+
+    SimpleFeatureType sft = ....;
+    sft.getUserData().put("pg.partitions.wa.sort", "false");
+
+Main and spill partitions are always sorted. The key can be changed after the schema has been created, in the
+same way as the TOAST tuple target.
+
 See the PostgreSQL
 `storage parameter documentation <https://www.postgresql.org/docs/current/sql-createtable.html#SQL-CREATETABLE-STORAGE-PARAMETERS>`__
 for more details.

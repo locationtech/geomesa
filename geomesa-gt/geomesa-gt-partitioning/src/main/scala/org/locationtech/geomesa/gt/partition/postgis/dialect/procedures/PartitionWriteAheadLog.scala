@@ -40,6 +40,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |      wa_tablespace text;                          -- configured tablespace for write ahead partitions
        |      index_tablespace text;                       -- index tablespace
        |      table_wa_logging text;                       -- wa log options
+       |      sort_clause text;                            -- order the rows are copied in
        |      pexists boolean;                             -- table exists check
        |      unsorted_count bigint;
        |    BEGIN
@@ -119,6 +120,8 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |              partition_parent := ${info.tables.mainPartitions.name.asLiteral};
        |              partition_name := partition_parent || '_' || to_char(partition_start, 'YYYY_MM_DD_HH24');
        |              partition_tablespace := main_tablespace;
+       |              -- main and spill partitions are always sorted, for the BRIN index
+       |              sort_clause := ' ORDER BY ${info.cols.sort}';
        |              IF partition_tablespace IS NULL THEN
        |                index_tablespace := '';
        |                partition_tablespace := '${info.tables.mainPartitions.storage.opts}';
@@ -141,6 +144,8 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |              partition_parent := ${info.tables.writeAheadPartitions.name.asLiteral};
        |              partition_name := partition_parent || '_' || to_char(partition_start, 'YYYY_MM_DD_HH24_MI');
        |              partition_tablespace := wa_tablespace;
+       |              -- write ahead partitions are sorted again when they're merged into a main partition
+       |              sort_clause := '${if (info.partitions.sortWriteAhead) { s" ORDER BY ${info.cols.sort}" } else { "" }}';
        |              IF partition_tablespace IS NULL THEN
        |                index_tablespace := '';
        |                partition_tablespace := '${info.tables.writeAheadPartitions.storage.opts}';
@@ -170,7 +175,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |                ' SELECT * FROM ' || quote_ident(write_ahead.name) ||
        |                '   WHERE ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
        |                '     AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) ||
-       |                '   ORDER BY ${info.cols.sort}' ||
+       |                sort_clause ||
        |                '   ON CONFLICT DO NOTHING';
        |              GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |            ELSE
@@ -182,7 +187,7 @@ object PartitionWriteAheadLog extends SqlProcedure {
        |                partition_tablespace || ' AS SELECT * FROM ' || quote_ident(write_ahead.name) ||
        |                '   WHERE ${info.cols.dtg.quoted} >= ' || quote_literal(partition_start) ||
        |                '     AND ${info.cols.dtg.quoted} < ' || quote_literal(partition_end) ||
-       |                '   ORDER BY ${info.cols.sort}';
+       |                sort_clause;
        |              GET DIAGNOSTICS unsorted_count := ROW_COUNT;
        |              EXECUTE 'ALTER TABLE ${info.schema.quoted}.' || quote_ident(partition_name) ||
        |                ' ADD CONSTRAINT ' || quote_ident(partition_name || '_pkey') ||

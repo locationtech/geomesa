@@ -83,7 +83,8 @@ class UserDataTable extends Sql {
       insert(SftUserData.VisEnabled, "true")
     }
     Seq(SftUserData.FilterWholeWorld, SftUserData.QueryInterceptors, SftUserData.ToastTupleTarget,
-        SftUserData.CoveringDtgIndex, SftUserData.TypeName).foreach { config =>
+        SftUserData.WriteAheadToastTupleTarget, SftUserData.WriteAheadSort, SftUserData.CoveringDtgIndex,
+        SftUserData.TypeName).foreach { config =>
       info.userData.get(config.key).foreach(v => insert(config, v))
     }
     // note: we don't use the user data for this, as it may be stale if the previous generation has been retired

@@ -850,6 +850,16 @@ object PartitionedPostgisDialect extends StrictLogging {
     // but requires running PartitionedPostgisDialect.upgrade in order to be applied, and then only affects
     // partitions created afterwards
     val ToastTupleTarget: SftUserData[Option[Int]] = SftUserData("pg.partitions.toast-tuple-target", mutable = true, None)
+    // toast_tuple_target for write ahead tables and write ahead partitions. Every row passes through both on its
+    // way to a main partition, and a value stored out of line is written out of line again by each copy, so a
+    // target above the row size makes those copies cheaper - can be updated after schema is created, but requires
+    // running PartitionedPostgisDialect.upgrade in order to be applied, and then only affects tables created afterwards
+    val WriteAheadToastTupleTarget: SftUserData[Option[Int]] =
+      SftUserData("pg.partitions.wa.toast-tuple-target", mutable = true, None)
+    // sort rows as they're copied from a write ahead table into a write ahead partition. The sort only helps queries
+    // on the write ahead partitions, as rows are sorted again when they're merged into a main partition - can be
+    // updated after schema is created, but requires running PartitionedPostgisDialect.upgrade in order to be applied
+    val WriteAheadSort: SftUserData[Boolean] = SftUserData("pg.partitions.wa.sort", mutable = true, default = true)
     // include the primary geometry if it is a point in the dtg index, so that counts with time/bbox filters can
     // use index-only scans; visibility is always a trailing key - can't be updated after schema is created
     val CoveringDtgIndex: SftUserData[Boolean] =
@@ -881,6 +891,8 @@ object PartitionedPostgisDialect extends StrictLogging {
         FidColumn,
         GeomField,
         ToastTupleTarget,
+        WriteAheadToastTupleTarget,
+        WriteAheadSort,
         CoveringDtgIndex,
         WriteAheadTableSpace,
         WriteAheadPartitionsTableSpace,

@@ -330,9 +330,12 @@ package object dialect {
       val logged = SftUserData.WalLogEnabled.get(sft)
       val view = TableConfig(schema, sft.getTypeName, None)
       val tablePrefix = TableConfig(schema, typeIdentifier, None).name.raw
+      val writeAheadToastTupleTarget = SftUserData.WriteAheadToastTupleTarget.get(sft)
+      require(writeAheadToastTupleTarget.forall(t => t >= 128 && t <= 8160),
+        s"Write ahead toast tuple target must be between 128 and 8160: ${writeAheadToastTupleTarget.orNull}")
       // we disable autovacuum for write ahead tables, as they are transient and get dropped fairly quickly
-      val writeAhead = TableConfig(schema, tablePrefix + WriteAheadTableSuffix.raw, SftUserData.WriteAheadTableSpace.get(sft), vacuum = false, logged)
-      val writeAheadPartitions = TableConfig(schema, tablePrefix + PartitionedWriteAheadTableSuffix.raw, SftUserData.WriteAheadPartitionsTableSpace.get(sft), vacuum = false, logged)
+      val writeAhead = TableConfig(schema, tablePrefix + WriteAheadTableSuffix.raw, SftUserData.WriteAheadTableSpace.get(sft), vacuum = false, logged, writeAheadToastTupleTarget)
+      val writeAheadPartitions = TableConfig(schema, tablePrefix + PartitionedWriteAheadTableSuffix.raw, SftUserData.WriteAheadPartitionsTableSpace.get(sft), vacuum = false, logged, writeAheadToastTupleTarget)
       val toastTupleTarget = SftUserData.ToastTupleTarget.get(sft)
       require(toastTupleTarget.forall(t => t >= 128 && t <= 8160),
         s"Toast tuple target must be between 128 and 8160: ${toastTupleTarget.orNull}")
@@ -452,13 +455,6 @@ package object dialect {
     val sort: String = geom.fold(dtg.quoted)(g => s"_st_sortablehash(${g.quoted})")
 
     /**
-     * The sql expressions that identify a row when rows are being sorted, for use in a `DISTINCT ON` clause - the
-     * sort expression (which has to come first, to match the `ORDER BY`), followed by the primary key. Without a
-     * geometry the sort expression is the date, which is already part of the primary key, so it's only listed once.
-     */
-    val distinct: String = (Seq(sort, fid.quoted, dtg.quoted)).distinct.mkString(", ")
-
-    /**
      * Returns the columns for a particular table
      *
      * @param table table id
@@ -574,12 +570,14 @@ package object dialect {
    * @param pagesPerRange number of pages to add to each range in the BRIN index
    * @param maxPartitions max number of partitions to keep
    * @param cronMinute minute of each 10 minute chunk that partition maintenance will run
+   * @param sortWriteAhead sort rows as they're copied from a write ahead table into a write ahead partition
    */
   case class PartitionInfo(
       hoursPerPartition: Int,
       pagesPerRange: Int,
       maxPartitions: Option[Int],
-      cronMinute: Option[Int]
+      cronMinute: Option[Int],
+      sortWriteAhead: Boolean = true
     )
 
   object PartitionInfo {
@@ -592,7 +590,7 @@ package object dialect {
       val pagesPerRange = SftUserData.PagesPerRange.get(sft)
       require(pagesPerRange >= 0, s"Pages per range but be a positive number: $pagesPerRange")
       val maxPartitions = SftUserData.MaxPartitions.get(sft)
-      PartitionInfo(hours, pagesPerRange, maxPartitions, cronMinute)
+      PartitionInfo(hours, pagesPerRange, maxPartitions, cronMinute, SftUserData.WriteAheadSort.get(sft))
     }
   }
 
