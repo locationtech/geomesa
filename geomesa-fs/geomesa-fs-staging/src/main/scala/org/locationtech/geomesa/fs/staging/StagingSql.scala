@@ -69,6 +69,8 @@ class StagingSql(val schema: String) {
        |  tablespace text,
        |  created timestamp with time zone NOT NULL DEFAULT now()
        |);""".stripMargin,
+    // added in version 2 - note: this is a no-op if the table was just created
+    s"ALTER TABLE $schemasTable ADD COLUMN IF NOT EXISTS tablespace text;",
     s"""CREATE TABLE IF NOT EXISTS $tablesTable (
        |  type_name text NOT NULL,
        |  partition text NOT NULL,
@@ -285,12 +287,15 @@ class StagingSql(val schema: String) {
        |  FROM unnest(?::text[], ?::text[], ?::text[]) AS p(k, s, e);""".stripMargin
 
   /**
-   * Query to get the sealed table for a partition. Parameters are the feature type name and the json-encoded
-   * partition. Returns the table name, if there is one
+   * Query to get the spec for a feature type, along with the sealed table for a partition. Parameters are the
+   * json-encoded partition and the feature type name. Returns a row if the feature type exists, with the spec
+   * and the table name, which will be null if the partition hasn't been sealed
    */
-  val sealedTable: String =
-    s"""SELECT table_name FROM $tablesTable
-       |  WHERE type_name = ? AND partition = $normalize(?) AND state = '$Sealed';""".stripMargin
+  val sealedTableAndSpec: String =
+    s"""SELECT s.spec, t.table_name FROM $schemasTable s
+       |  LEFT JOIN $tablesTable t
+       |    ON t.type_name = s.type_name AND t.partition = $normalize(?) AND t.state = '$Sealed'
+       |  WHERE s.type_name = ?;""".stripMargin
 
   /**
    * Statement to update the offset for a source, if all the offsets being written are newer than the current
@@ -383,10 +388,13 @@ object StagingSql {
 
   // version of the shared tables, views and functions - this must be incremented whenever the statements
   // returned by `StagingSql.create` are changed, or the changes will not be applied to existing databases
-  val Version = 1
+  val Version = 2
 
   val Active = "active"
   val Sealed = "sealed"
+
+  // sql state for a table that doesn't exist
+  val UndefinedTable = "42P01"
 
   // lock used to synchronize creating the shared tables and functions
   val InfrastructureLock: Long = 7310593858020254002L

@@ -117,7 +117,8 @@ object StagingConfig {
   val TablespaceKey = "geomesa.staging.tablespace"
 
   // keys that keep their existing value in a schema update, if they aren't specified
-  private val ConfigKeys = Seq(SchemeKey, SortKey, DurabilityKey, CompressionKey, TablespaceKey)
+  // note: the partition schemes are handled separately, as they may need to be resolved
+  private val ConfigKeys = Seq(SortKey, DurabilityKey, CompressionKey, TablespaceKey)
 
   private val ff = CommonFactoryFinder.getFilterFactory
 
@@ -219,15 +220,12 @@ object StagingConfig {
    */
   def apply(sft: SimpleFeatureType): StagingConfig = {
     val userData = sft.getUserData
-    val names = Option(userData.get(SchemeKey).asInstanceOf[String]).map(_.split(",").map(_.trim).filter(_.nonEmpty).toSeq)
-    if (names.forall(_.isEmpty)) {
+    val names = Option(userData.get(SchemeKey).asInstanceOf[String]).filter(_.split(",").exists(_.trim.nonEmpty)).getOrElse {
       throw new IllegalArgumentException(s"Partition scheme must be specified with the user data key '$SchemeKey'")
     }
-    // note: sort by name to match the partitions created by the file system data store
-    val schemes = names.get.map(PartitionSchemeFactory.load(sft, _)).sortBy(_.name)
+    val schemes = loadSchemes(sft, names)
     if (!schemes.exists(_.isInstanceOf[TemporalScheme])) {
-      throw new IllegalArgumentException(
-        s"At least one date-based partition scheme is required, but found: ${names.get.mkString(",")}")
+      throw new IllegalArgumentException(s"At least one date-based partition scheme is required, but found: $names")
     }
     val sort = Option(userData.get(SortKey).asInstanceOf[String]).filter(_.trim.nonEmpty).map { ecql =>
       val expression = try { ECQL.toExpression(ecql) } catch {
@@ -345,9 +343,18 @@ object StagingConfig {
     }
     // note: the existing schemes may have been configured without an attribute, in which case they use the default
     // date or geometry of the feature type. since those may not be the same in the update, we use the fully
-    // resolved schemes, which always include the attribute
-    if (!update.getUserData.containsKey(SchemeKey)) {
-      copy.getUserData.put(SchemeKey, existing.schemes.map(_.name).mkString(","))
+    // resolved schemes, which always include the attribute. this applies if the schemes aren't specified in the
+    // update, or if they're unchanged from the existing configuration but would now resolve differently -
+    // otherwise, we don't modify the schemes as they were originally configured
+    val schemes = existing.schemes.map(_.name)
+    val resolve = Option(update.getUserData.get(SchemeKey)) match {
+      case None => true
+      case Some(s) if s == previous.getUserData.get(SchemeKey) =>
+        try { loadSchemes(copy, s.asInstanceOf[String]).map(_.name) != schemes } catch { case NonFatal(_) => true }
+      case Some(_) => false // the schemes have been changed, which is validated below
+    }
+    if (resolve) {
+      copy.getUserData.put(SchemeKey, schemes.mkString(","))
     }
     // note: an unchanged sort refers to the attribute names before they were renamed. we only replace it if
     // it's affected by the renames, so that we don't modify the sort as it was originally configured
@@ -390,6 +397,18 @@ object StagingConfig {
     sft.getUserData.put(DurabilityKey, config.durability.toString)
     sft.getUserData.put(CompressionKey, config.compression.toString)
     config
+  }
+
+  /**
+   * Loads partition schemes
+   *
+   * @param sft simple feature type
+   * @param names comma-separated partition scheme names
+   * @return
+   */
+  private def loadSchemes(sft: SimpleFeatureType, names: String): Seq[PartitionScheme] = {
+    // note: sort by name to match the partitions created by the file system data store
+    names.split(",").map(_.trim).filter(_.nonEmpty).toSeq.map(PartitionSchemeFactory.load(sft, _)).sortBy(_.name)
   }
 
   /**
