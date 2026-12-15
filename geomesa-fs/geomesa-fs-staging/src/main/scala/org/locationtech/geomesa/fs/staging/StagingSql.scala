@@ -296,14 +296,28 @@ class StagingSql(val schema: String) {
        |  WHERE s.type_name = ?;""".stripMargin
 
   /**
-   * Statement to update the offset for a source, if all the offsets being written are newer than the current
-   * offset. Parameters are the feature type name, the source, the last offset being written, and the first
-   * offset being written. Does not update anything if there is a newer offset already persisted.
+   * Statement to update the offset for a source, if the current offset is the expected one. Parameters are
+   * the last offset being written, the feature type name, the source, and the expected offset. Does not update
+   * anything if the current offset is missing or is not the expected one.
    */
-  val updateOffset: String =
-    s"""INSERT INTO $offsetsTable AS o (type_name, source, source_offset) VALUES (?, ?, ?)
-       |  ON CONFLICT (type_name, source) DO UPDATE SET source_offset = EXCLUDED.source_offset, updated = now()
-       |  WHERE o.source_offset < ?;""".stripMargin
+  val updateOffsetExpected: String =
+    s"""UPDATE $offsetsTable SET source_offset = ?, updated = now()
+       |  WHERE type_name = ? AND source = ? AND source_offset = ?;""".stripMargin
+
+  /**
+   * Statement to insert the offset for a source, if there is no current offset. Parameters are the feature
+   * type name, the source, and the last offset being written. Does not insert anything if there is already an
+   * offset persisted.
+   */
+  val insertOffset: String =
+    s"""INSERT INTO $offsetsTable (type_name, source, source_offset) VALUES (?, ?, ?)
+       |  ON CONFLICT (type_name, source) DO NOTHING;""".stripMargin
+
+  /**
+   * Query to get the offset for a single source. Parameters are the feature type name and the source. Returns
+   * the offset, if there is one
+   */
+  val offset: String = s"SELECT source_offset FROM $offsetsTable WHERE type_name = ? AND source = ?;"
 
   /**
    * Query to get the offsets for a feature type. The parameter is the feature type name. Returns the source

@@ -212,30 +212,6 @@ class StagingDataStore(
   }
 
   /**
-   * Gets the last offset that has been persisted for each source, for features that were written with
-   * `StagingWriter.write(feature, source, offset)`. To resume reading from a source, start with the offset
-   * following the one returned here.
-   *
-   * @param typeName feature type name
-   * @return map of source to the last offset persisted
-   */
-  def getOffsets(typeName: String): Map[String, Long] = {
-    config(typeName) // validate type exists
-    WithClose(dataSource.getConnection) { cx =>
-      WithClose(cx.prepareStatement(sql.offsets)) { statement =>
-        statement.setString(1, typeName)
-        WithClose(statement.executeQuery()) { rs =>
-          val result = Map.newBuilder[String, Long]
-          while (rs.next()) {
-            result += rs.getString(1) -> rs.getLong(2)
-          }
-          result.result()
-        }
-      }
-    }
-  }
-
-  /**
    * Gets an appending writer for a feature type. Compared to the GeoTools feature writer, this is
    * thread-safe, can be flushed, and can track offsets.
    *

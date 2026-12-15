@@ -230,9 +230,23 @@ To track offsets, use ``StagingDataStore.getWriter``, and pass the source and of
 source can be any string that identifies an ordered stream, for example a Kafka topic and partition. The offsets
 for a source must be written in increasing order.
 
-Use ``StagingDataStore.getOffsets`` to get the last offset that was persisted for each source, and resume
-reading from the following offset. The offsets that are tracked by the source itself, such as the committed
-offsets for a Kafka consumer group, should not be used.
+Use ``StagingWriter.getOffsets`` to get the last offset that was persisted for each source, and resume
+reading from the following offset. A source that does not have a persisted offset must be read from the
+beginning. ``getOffsets`` must be called before the first feature with an offset is written, and again after any
+failed flush that included offsets - until then, writing a feature with an offset will throw an ``IOException``.
+It should also be called whenever the sources may have been written by another writer, for example when Kafka
+partitions are assigned. Any features with offsets that are buffered must be flushed first, or ``getOffsets``
+will throw an ``IllegalStateException``.
+
+The writer remembers the offsets that it read, and its next flush will fail unless they are still the ones in the
+database, so the offsets that are read are always the ones that the following writes are checked against.
+
+The offsets that are tracked by the source itself, such as the committed offsets for a Kafka consumer group,
+should not be used. For Kafka, do not commit offsets to the consumer group (disable ``enable.auto.commit``), and
+set ``auto.offset.reset`` to ``earliest``, so that a source without a persisted offset is read from the beginning.
+
+The offsets are stored in the ``geomesa_staging_offsets`` table, which can be queried directly in order to
+monitor them.
 
 .. code-block:: scala
 
@@ -240,19 +254,27 @@ offsets for a Kafka consumer group, should not be used.
     import org.locationtech.geomesa.fs.staging.StagingWriter.OffsetConflictException
 
     val store = DataStoreFinder.getDataStore(params).asInstanceOf[StagingDataStore]
+    val writer = store.getWriter("my-type")
 
     def source(topic: String, partition: Int): String = s"$topic-$partition"
 
     // seek each assigned partition to the offset following the last one that was persisted, for example
     // in ConsumerRebalanceListener.onPartitionsAssigned
     def seek(): Unit = {
-      val offsets = store.getOffsets("my-type")
+      // any buffered features must be flushed before the offsets can be read - if the flush fails, then
+      // the features are discarded, and will be re-read from the persisted offsets
+      try { writer.flush() } catch {
+        case e: IOException => logger.warn("Error flushing features:", e)
+      }
+      val offsets = writer.getOffsets()
       consumer.assignment().forEach { tp =>
-        offsets.get(source(tp.topic, tp.partition)).foreach(offset => consumer.seek(tp, offset + 1))
+        offsets.get(source(tp.topic, tp.partition)) match {
+          case Some(offset) => consumer.seek(tp, offset + 1)
+          case None => consumer.seekToBeginning(Collections.singleton(tp))
+        }
       }
     }
 
-    var writer = store.getWriter("my-type")
     seek()
     while (running) {
       try {
@@ -262,18 +284,33 @@ offsets for a Kafka consumer group, should not be used.
       } catch {
         case e: IOException =>
           // the features that were buffered have been discarded - start over from the persisted offsets
-          writer = store.getWriter("my-type")
           seek()
       }
     }
 
-If a flush fails for any reason, then none of the features or offsets in that flush are persisted. The writer
-should be discarded, and the source should be re-read starting after the persisted offsets, as shown above.
+If a flush fails for any reason, then none of the features or offsets in that flush are persisted. The source
+should be re-read starting after the persisted offsets, as shown above.
 
-A flush will fail with an ``OffsetConflictException`` if a newer offset has already been persisted for one of
-its sources. This prevents features from being duplicated if two writers read the same part of a source, which
-can happen with Kafka if a consumer keeps writing after its partitions have been assigned to another consumer.
-To avoid unnecessary conflicts, flush the writer when partitions are revoked.
+A flush will fail with an ``OffsetConflictException`` if the offset that is persisted for one of its sources is
+not the one that the writer last persisted or read. The possible causes, which are described in the exception
+message, are:
+
+* The offsets being written are not newer than the offset that the writer last persisted or read. This means
+  that the source was not read starting after the offset returned by ``getOffsets``.
+* The persisted offset is ahead of what the writer expected. This means that another writer has written
+  features from the same source, which can happen with Kafka if a consumer keeps writing after its partitions
+  have been assigned to another consumer. Failing the flush prevents those features from being duplicated. To
+  avoid unnecessary conflicts, flush the writer when partitions are revoked.
+* The persisted offset is behind what the writer expected, or is missing. This means that the database has lost
+  writes that were committed, for example after a crash with ``async`` durability, a fail-over to a standby
+  that was behind, or a restore from a backup. Failing the flush prevents the lost features from being skipped.
+
+The recovery is the same in each case, and is the same as for any other failure: re-read the source starting
+after the persisted offsets. The exception also has the offset that the writer expected and the offset that
+was found.
+
+Since writes are checked against the last offset that a writer persisted or read, only one writer at a time
+can write features from a source, even if the writers do not write the same offsets.
 
 .. note::
 
@@ -437,7 +474,12 @@ The durability setting generally has the largest impact on write throughput.
 
 * Use ``async`` (the default) in most cases. This provides most of the benefit for small, frequent batches, and
   limits the data lost in a crash to the most recent writes. If offsets are being tracked (see
-  :ref:`fsds_staging_offsets`), then nothing is lost, as the offsets for those writes are lost along with them.
+  :ref:`fsds_staging_offsets`), then nothing is lost, as the offsets for those writes are lost along with them,
+  and a writer will fail its next flush if the offsets that it persisted are no longer in the database. The one
+  exception is if the first write for a source is lost, and the writer is then restarted or re-reads its
+  offsets with ``getOffsets``, as there is then nothing to indicate where the source had been read to. To
+  handle this, always read a source that does not have a persisted offset from the beginning, and not from the
+  offsets tracked by the source itself.
 * Use ``unlogged`` only if the writers are able to detect that the database has crashed, and are able to replay
   their source from the last data that was exported. This skips the write-ahead log entirely, which makes writes
   faster, but after a database crash all the staging tables will be empty. The staging store does not track

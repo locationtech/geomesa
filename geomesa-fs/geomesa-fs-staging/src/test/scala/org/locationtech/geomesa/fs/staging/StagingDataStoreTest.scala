@@ -119,6 +119,42 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
     }
   }
 
+  // gets the persisted offset for each source
+  private def offsets(typeName: String): Map[String, Long] = withConnection { cx =>
+    WithClose(cx.prepareStatement("SELECT source, source_offset FROM geomesa_staging_offsets WHERE type_name = ?")) { st =>
+      st.setString(1, typeName)
+      WithClose(st.executeQuery()) { rs =>
+        val result = Map.newBuilder[String, Long]
+        while (rs.next()) {
+          result += rs.getString(1) -> rs.getLong(2)
+        }
+        result.result()
+      }
+    }
+  }
+
+  private def update(sql: String): Unit = withConnection(cx => WithClose(cx.createStatement())(_.executeUpdate(sql)))
+
+  // simulates the database losing (or gaining) writes, by changing the persisted offset for a source
+  private def setOffset(typeName: String, source: String, offset: Long): Unit =
+    update(s"UPDATE geomesa_staging_offsets SET source_offset = $offset WHERE type_name = '$typeName' AND source = '$source'")
+
+  private def deleteOffset(typeName: String, source: String): Unit =
+    update(s"DELETE FROM geomesa_staging_offsets WHERE type_name = '$typeName' AND source = '$source'")
+
+  // seals, counts and drops all the features that have been written
+  private def drain(typeName: String): Int = {
+    val partitions = ds.getPartitions(typeName).map(_.partition).flatMap(p => ds.seal(typeName, p).map(p -> _))
+    try { partitions.map { case (p, _) => read(typeName, p).length }.sum } finally {
+      partitions.foreach { case (p, table) => ds.drop(typeName, p, table) }
+    }
+  }
+
+  private def conflict(fn: => Unit): StagingWriter.OffsetConflictException =
+    try { fn; throw new AssertionError("Expected an offset conflict") } catch {
+      case e: StagingWriter.OffsetConflictException => e
+    }
+
   "StagingDataStore" should {
     "be loaded through the data store finder" in {
       ds must not(beNull)
@@ -877,20 +913,17 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
 
     "track source offsets" in {
       val sft = createType("offsets")
-      ds.getOffsets("offsets") must beEmpty
+      offsets("offsets") must beEmpty
       val all = features(sft, 0 until 30)
-      def count(): Int = {
-        val partitions = ds.getPartitions("offsets").map(_.partition).flatMap(p => ds.seal("offsets", p).map(p -> _))
-        try { partitions.map { case (p, _) => read("offsets", p).length }.sum } finally {
-          partitions.foreach { case (p, table) => ds.drop("offsets", p, table) }
-        }
-      }
       WithClose(ds.getWriter("offsets")) { writer =>
+        // offsets must be read before they can be written
+        writer.write(all.head, "topic-0", 100L) must throwAn[IllegalStateException]
+        writer.getOffsets() must beEmpty
         all.take(10).zipWithIndex.foreach { case (f, i) => writer.write(f, s"topic-${i % 2}", 100L + i) }
         // offsets aren't persisted until the features are flushed
-        ds.getOffsets("offsets") must beEmpty
+        offsets("offsets") must beEmpty
         writer.flush()
-        ds.getOffsets("offsets") mustEqual Map("topic-0" -> 108L, "topic-1" -> 109L)
+        offsets("offsets") mustEqual Map("topic-0" -> 108L, "topic-1" -> 109L)
         // offsets must be increasing
         writer.write(all(10), "topic-0", 110L)
         writer.write(all(11), "topic-0", 110L) must throwAn[IllegalArgumentException]
@@ -898,31 +931,279 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
         // features without offsets can be mixed in
         writer.write(all(11))
       }
-      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
-      count() mustEqual 12
+      offsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
+      drain("offsets") mustEqual 12
 
       // a writer that tries to write offsets that have already been written is rejected
       val stale = ds.getWriter("offsets")
+      stale.getOffsets() mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
       stale.write(all(12), "topic-1", 110L) // this offset is ok
       stale.write(all(13), "topic-0", 110L) // this offset has already been written
       stale.flush() must throwA[StagingWriter.OffsetConflictException]
       stale.close()
       // none of the features in the flush are written, and the offsets are not changed
-      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
+      offsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
       ds.getPartitions("offsets") must beEmpty
 
       // a writer that resumes after the persisted offsets is accepted
       WithClose(ds.getWriter("offsets")) { writer =>
-        ds.getOffsets("offsets").foreach { case (source, offset) =>
+        writer.getOffsets().foreach { case (source, offset) =>
           writer.write(all(if (source == "topic-0") { 14 } else { 15 }), source, offset + 1)
         }
       }
-      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 111L, "topic-1" -> 110L)
-      count() mustEqual 2
+      offsets("offsets") mustEqual Map("topic-0" -> 111L, "topic-1" -> 110L)
+      drain("offsets") mustEqual 2
 
       // offsets are removed with the schema
       ds.removeSchema("offsets")
       queryString("SELECT count(*) FROM geomesa_staging_offsets WHERE type_name = 'offsets'") mustEqual "0"
+    }
+
+    "fail a flush if the persisted offset is behind the last offset written" in {
+      val sft = createType("offsets_behind")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_behind")) { writer =>
+        writer.getOffsets() must beEmpty
+        all.take(10).zipWithIndex.foreach { case (f, i) => writer.write(f, "topic-0", 101L + i) }
+        writer.flush()
+        offsets("offsets_behind") mustEqual Map("topic-0" -> 110L)
+        drain("offsets_behind") mustEqual 10
+        // simulate the database losing committed writes
+        setOffset("offsets_behind", "topic-0", 80L)
+        val e = conflict {
+          writer.write(all(10), "topic-0", 111L)
+          writer.flush()
+        }
+        e.typeName mustEqual "offsets_behind"
+        e.source mustEqual "topic-0"
+        e.offset mustEqual 111L
+        e.expected must beSome(110L)
+        e.actual must beSome(80L)
+        e.getMessage must contain("lost writes")
+        // none of the features in the flush are written, and the offsets are not changed
+        offsets("offsets_behind") mustEqual Map("topic-0" -> 80L)
+        ds.getPartitions("offsets_behind") must beEmpty
+        // after a failure, the same writer can resume from the persisted offset, once it has re-read it
+        // note: this is an i/o error, with the failed flush as the cause
+        writer.write(all(10), "topic-0", 81L) must throwAn[java.io.IOException].like {
+          case t => t.getCause mustEqual e
+        }
+        writer.getOffsets() mustEqual Map("topic-0" -> 80L)
+        all.slice(10, 20).zipWithIndex.foreach { case (f, i) => writer.write(f, "topic-0", 81L + i) }
+        writer.flush()
+        offsets("offsets_behind") mustEqual Map("topic-0" -> 90L)
+        drain("offsets_behind") mustEqual 10
+        // the writer tracks the offsets again after it resumes
+        setOffset("offsets_behind", "topic-0", 85L)
+        val again = conflict {
+          writer.write(all(20), "topic-0", 91L)
+          writer.flush()
+        }
+        again.expected must beSome(90L)
+        again.actual must beSome(85L)
+      }
+      offsets("offsets_behind") mustEqual Map("topic-0" -> 85L)
+      ds.getPartitions("offsets_behind") must beEmpty
+    }
+
+    "fail a flush if the persisted offset has been removed" in {
+      val sft = createType("offsets_missing")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_missing")) { writer =>
+        writer.getOffsets() must beEmpty
+        all.take(10).zipWithIndex.foreach { case (f, i) => writer.write(f, s"topic-${i % 2}", 101L + i) }
+        writer.flush()
+        offsets("offsets_missing") mustEqual Map("topic-0" -> 109L, "topic-1" -> 110L)
+        drain("offsets_missing") mustEqual 10
+        deleteOffset("offsets_missing", "topic-1")
+        val e = conflict {
+          writer.write(all(10), "topic-0", 110L) // this offset is ok
+          writer.write(all(11), "topic-1", 111L)
+          writer.flush()
+        }
+        e.source mustEqual "topic-1"
+        e.offset mustEqual 111L
+        e.expected must beSome(110L)
+        e.actual must beNone
+        e.getMessage must contain("lost writes")
+        offsets("offsets_missing") mustEqual Map("topic-0" -> 109L)
+        ds.getPartitions("offsets_missing") must beEmpty
+        // after a failure, the same writer can resume from the persisted offsets
+        writer.getOffsets() mustEqual Map("topic-0" -> 109L)
+        writer.write(all(10), "topic-0", 110L)
+        writer.write(all(11), "topic-1", 0L)
+      }
+      offsets("offsets_missing") mustEqual Map("topic-0" -> 110L, "topic-1" -> 0L)
+      drain("offsets_missing") mustEqual 2
+    }
+
+    "fail a flush if the persisted offset has changed since a writer read it" in {
+      val sft = createType("offsets_read")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_read")) { writer =>
+        writer.getOffsets() must beEmpty
+        all.take(10).zipWithIndex.foreach { case (f, i) => writer.write(f, "topic-0", 101L + i) }
+      }
+      offsets("offsets_read") mustEqual Map("topic-0" -> 110L)
+      drain("offsets_read") mustEqual 10
+      WithClose(ds.getWriter("offsets_read")) { writer =>
+        writer.getOffsets() mustEqual Map("topic-0" -> 110L)
+        // the offset is checked on the first flush, even though this writer hasn't written anything yet
+        setOffset("offsets_read", "topic-0", 80L)
+        val behind = conflict {
+          writer.write(all(10), "topic-0", 111L)
+          writer.flush()
+        }
+        behind.expected must beSome(110L)
+        behind.actual must beSome(80L)
+        behind.getMessage must contain("lost writes")
+
+        writer.getOffsets() mustEqual Map("topic-0" -> 80L)
+        setOffset("offsets_read", "topic-0", 120L)
+        val ahead = conflict {
+          writer.write(all(10), "topic-0", 81L)
+          writer.flush()
+        }
+        ahead.expected must beSome(80L)
+        ahead.actual must beSome(120L)
+        ahead.getMessage must contain("another writer")
+
+        // offsets that have already been written are still rejected
+        writer.getOffsets() mustEqual Map("topic-0" -> 120L)
+        val stale = conflict {
+          writer.write(all(10), "topic-0", 120L)
+          writer.flush()
+        }
+        stale.expected must beSome(120L)
+        stale.actual must beSome(120L)
+        stale.getMessage must contain("already persisted or read offset 120")
+        stale.getMessage must not(contain("another writer"))
+      }
+      offsets("offsets_read") mustEqual Map("topic-0" -> 120L)
+      ds.getPartitions("offsets_read") must beEmpty
+    }
+
+    "fail a flush if an offset has been persisted since a writer read that there wasn't one" in {
+      val sft = createType("offsets_absent")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_absent")) { writer =>
+        writer.getOffsets() must beEmpty
+        WithClose(ds.getWriter("offsets_absent")) { other =>
+          other.getOffsets() must beEmpty
+          other.write(all.head, "topic-0", 50L)
+        }
+        offsets("offsets_absent") mustEqual Map("topic-0" -> 50L)
+        drain("offsets_absent") mustEqual 1
+        val e = conflict {
+          writer.write(all(1), "topic-0", 51L)
+          writer.flush()
+        }
+        e.expected must beNone
+        e.actual must beSome(50L)
+        e.getMessage must contain("another writer")
+        offsets("offsets_absent") mustEqual Map("topic-0" -> 50L)
+        ds.getPartitions("offsets_absent") must beEmpty
+
+        // the first write for a source is tracked like any other
+        writer.getOffsets() mustEqual Map("topic-0" -> 50L)
+        writer.write(all(1), "topic-1", 50L)
+        writer.flush()
+        offsets("offsets_absent") mustEqual Map("topic-0" -> 50L, "topic-1" -> 50L)
+        drain("offsets_absent") mustEqual 1
+        deleteOffset("offsets_absent", "topic-1")
+        val lost = conflict {
+          writer.write(all(2), "topic-1", 51L)
+          writer.flush()
+        }
+        lost.expected must beSome(50L)
+        lost.actual must beNone
+      }
+      offsets("offsets_absent") mustEqual Map("topic-0" -> 50L)
+      ds.getPartitions("offsets_absent") must beEmpty
+    }
+
+    "not read offsets while offsets are buffered" in {
+      val sft = createType("offsets_buffered")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_buffered")) { writer =>
+        // features without offsets don't prevent reading the offsets
+        writer.write(all.head)
+        writer.getOffsets() must beEmpty
+        writer.write(all(1), "topic-0", 1L)
+        writer.getOffsets() must throwAn[IllegalStateException]
+        writer.flush()
+        writer.getOffsets() mustEqual Map("topic-0" -> 1L)
+      }
+      drain("offsets_buffered") mustEqual 2
+    }
+
+    "fail a flush if another writer has written from the same source" in {
+      val sft = createType("offsets_writers")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_writers")) { a =>
+        WithClose(ds.getWriter("offsets_writers")) { b =>
+          a.getOffsets() must beEmpty
+          all.take(10).zipWithIndex.foreach { case (f, i) => a.write(f, "topic-0", 1L + i) }
+          a.flush()
+          b.getOffsets() mustEqual Map("topic-0" -> 10L)
+          all.slice(10, 20).zipWithIndex.foreach { case (f, i) => b.write(f, "topic-0", 11L + i) }
+          b.flush()
+          offsets("offsets_writers") mustEqual Map("topic-0" -> 20L)
+          drain("offsets_writers") mustEqual 20
+          val e = conflict {
+            all.slice(20, 30).zipWithIndex.foreach { case (f, i) => a.write(f, "topic-0", 21L + i) }
+            a.flush()
+          }
+          e.offset mustEqual 21L
+          e.expected must beSome(10L)
+          e.actual must beSome(20L)
+          e.getMessage must contain("another writer")
+        }
+      }
+      offsets("offsets_writers") mustEqual Map("topic-0" -> 20L)
+      ds.getPartitions("offsets_writers") must beEmpty
+    }
+
+    "surface offset conflicts from background flushes" in {
+      val sft = createType("offsets_background")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_background")) { writer =>
+        writer.getOffsets() must beEmpty
+        writer.write(all.head, "topic-0", 1L)
+        writer.flush()
+        setOffset("offsets_background", "topic-0", 0L)
+        // note: writes don't trigger a flush until the batch size is reached, so the conflict comes from the
+        // periodic flush, and is thrown by a later write
+        var offset = 1L
+        def write(): Unit = {
+          offset += 1
+          writer.write(all(1), "topic-0", offset)
+        }
+        eventually(40, Duration(100, TimeUnit.MILLISECONDS))(write() must throwA[StagingWriter.OffsetConflictException])
+      }
+      offsets("offsets_background") mustEqual Map("topic-0" -> 0L)
+      drain("offsets_background") mustEqual 1
+    }
+
+    "fail a flush with offsets if the schema has been removed" in {
+      val sft = createType("offsets_removed")
+      val all = features(sft, 0 until 30)
+      WithClose(ds.getWriter("offsets_removed")) { writer =>
+        writer.getOffsets() must beEmpty
+        writer.write(all.head, "topic-0", 1L)
+        writer.flush()
+        ds.removeSchema("offsets_removed")
+        val e = conflict {
+          writer.write(all(1), "topic-0", 2L)
+          writer.flush()
+        }
+        e.expected must beSome(1L)
+        e.actual must beNone
+        // the offsets can't be re-read, so that the source isn't re-read from the beginning
+        writer.getOffsets() must throwAn[IllegalArgumentException]
+        writer.write(all(1), "topic-0", 2L) must throwAn[java.io.IOException]
+      }
+      queryString("SELECT count(*) FROM geomesa_staging_offsets WHERE type_name = 'offsets_removed'") mustEqual "0"
     }
 
     "periodically flush buffered features" in {

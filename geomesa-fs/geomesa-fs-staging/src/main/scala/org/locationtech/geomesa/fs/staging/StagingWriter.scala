@@ -35,8 +35,15 @@ import scala.util.control.NonFatal
  *
  * Features can optionally be associated with an offset in an ordered source, for example a Kafka topic and
  * partition. The last offset for each source is persisted in the same transaction as the features, and can be
- * retrieved with `StagingDataStore.getOffsets` in order to resume reading from the source without losing or
- * duplicating any features.
+ * retrieved with `getOffsets` in order to resume reading from the source without losing or duplicating any
+ * features.
+ *
+ * The writer tracks the offset that it expects to find in the database for each source - the one that it last
+ * persisted, or the one that it read with `getOffsets`. A flush will fail with an `OffsetConflictException` if
+ * the database holds a different offset, which means that either another writer has written from the source, or
+ * the database has lost writes that were committed. `getOffsets` must be called before any features with
+ * offsets are written, and again after any failed flush that included offsets - until then, writing a feature
+ * with an offset will fail with an `IOException`.
  *
  * This class is thread-safe. If a flush interval is configured, the writer uses a (daemon) thread for periodic
  * flushes, which is stopped when the writer is closed.
@@ -59,6 +66,13 @@ class StagingWriter(
   private val buffers = scala.collection.mutable.Map.empty[Partition, PartitionBuffer]
   // offsets for the features that are currently buffered, keyed by source
   private val offsets = scala.collection.mutable.Map.empty[String, OffsetRange]
+  // the offset that we expect to find in the database for each source, which is either the offset that we last
+  // persisted or the offset that we last read - we expect there not to be an offset for any other source
+  private val pins = scala.collection.mutable.Map.empty[String, Long]
+  // true if we know what's in the database, i.e. we've read the offsets and haven't had a failed flush since
+  private var pinned = false
+  // the failed flush that caused us to stop tracking the offsets, if any
+  private var failure: Throwable = _
 
   private var count = 0
   private var bytes = 0L
@@ -90,22 +104,37 @@ class StagingWriter(
 
   /**
    * Write a feature that was read from an ordered source, for example a Kafka topic and partition. The offset
-   * will be persisted in the same transaction as the feature, and can be retrieved with
-   * `StagingDataStore.getOffsets`.
+   * will be persisted in the same transaction as the feature, and can be retrieved with `getOffsets`.
    *
-   * Offsets for a source must be written in increasing order. When the feature is flushed, if a newer offset
-   * has already been persisted for the source (generally by another writer), then the flush will fail with an
-   * `OffsetConflictException`, and none of the features in the flush will be persisted. After any failure,
-   * the source should be re-read starting after the persisted offset.
+   * The persisted offsets must be read with `getOffsets` before any features with offsets are written, and
+   * again after any failed flush that included offsets.
+   *
+   * Offsets for a source must be written in increasing order. When the feature is flushed, if the offset
+   * persisted for the source is not the one that this writer last persisted or read, then the flush will fail
+   * with an `OffsetConflictException`, and none of the features in the flush will be persisted. After any
+   * failure, call `getOffsets` and re-read the source starting after the persisted offset.
    *
    * @param feature feature
    * @param source identifier for the source that the feature was read from, e.g. `my-topic-0`
    * @param offset offset of the feature in the source
+   * @throws IllegalStateException if the persisted offsets have never been read with `getOffsets`
+   * @throws IOException if the persisted offsets have not been read with `getOffsets` since a failed flush - the
+   *                     cause is the failure from the flush
    * @throws IllegalArgumentException if the offset is not greater than the offsets already written for the source
    * @return the feature id
    */
   def write(feature: SimpleFeature, source: String, offset: Long): String = synchronized {
     checkState()
+    if (!pinned) {
+      // note: a failed flush is an i/o error and not a usage error, as it may have been seen by a different thread
+      if (failure != null) {
+        throw new IOException(
+          s"A flush has failed for '$typeName', features have been lost - the persisted offsets must be re-read " +
+              "with `getOffsets` before writing features with offsets", failure)
+      }
+      throw new IllegalStateException(
+        "The persisted offsets must be read with `getOffsets` before writing features with offsets")
+    }
     val range = offsets.get(source)
     range.foreach { r =>
       if (offset <= r.last) {
@@ -118,6 +147,65 @@ class StagingWriter(
     offsets.put(source, OffsetRange(source, range.fold(offset)(_.first), offset))
     flushIfNeeded()
     fid
+  }
+
+  /**
+   * Reads the last offset persisted for each source, and pins this writer to them: the next flush
+   * for a source will fail unless the database still holds the offset returned here (or still holds
+   * no offset, for a source that is not returned).
+   *
+   * To resume reading from a source, start with the offset following the one returned here. A source that is
+   * not returned here must be read from the beginning, as there is nothing to indicate whether it has been
+   * written before - a first write that was lost by the database can't be detected.
+   *
+   * This must be called before any features with offsets are written, and again after any failed flush that
+   * included offsets. It should also be called whenever the sources may have been written by someone else, for
+   * example when Kafka partitions are assigned.
+   *
+   * Since the sources are expected to be re-read from the offsets returned here, this clears any error from a
+   * background flush that has not been thrown yet.
+   *
+   * @throws IllegalStateException if features with offsets are buffered - flush first
+   * @throws IllegalArgumentException if the feature type has been removed
+   * @return map of source to the last offset persisted
+   */
+  def getOffsets(): Map[String, Long] = synchronized {
+    if (closed) {
+      throw new IOException("Writer has been closed")
+    } else if (offsets.nonEmpty) {
+      throw new IllegalStateException(
+        s"Can't read offsets while there are features buffered for sources ${offsets.keys.toSeq.sorted.mkString("'", "', '", "'")}" +
+            " - flush the writer first")
+    }
+    val result = WithClose(dataSource.getConnection) { cx =>
+      val offsets = WithClose(cx.prepareStatement(sql.offsets)) { statement =>
+        statement.setString(1, typeName)
+        WithClose(statement.executeQuery()) { rs =>
+          val result = Map.newBuilder[String, Long]
+          while (rs.next()) {
+            result += rs.getString(1) -> rs.getLong(2)
+          }
+          result.result()
+        }
+      }
+      // note: check for the feature type after reading the offsets, as removing it deletes the offsets, which
+      // would otherwise look like the sources have never been written
+      val exists = WithClose(cx.prepareStatement(sql.spec)) { statement =>
+        statement.setString(1, typeName)
+        WithClose(statement.executeQuery())(_.next())
+      }
+      if (!exists) {
+        throw new IllegalArgumentException(s"Schema '$typeName' does not exist")
+      }
+      offsets
+    }
+    pins.clear()
+    pins ++= result
+    pinned = true
+    failure = null
+    // any features lost by a background flush will be re-read from the offsets that we're returning
+    error = null
+    result
   }
 
   private def checkState(): Unit = {
@@ -208,6 +296,7 @@ class StagingWriter(
     offsets.clear()
     count = 0
     bytes = 0L
+    var committed = false
     try {
       StagingSql.transaction(dataSource) { cx =>
         if (config.durability == Durability.Async) {
@@ -233,16 +322,33 @@ class StagingWriter(
           }
         }
       }
+      committed = true
+      // note: we only track the new offsets once they've been committed
+      ranges.foreach(range => pins.put(range.source, range.last))
       logger.debug(s"Flushed $flushed features to ${batch.length} partitions for '$typeName'")
     } catch {
-      case e: OffsetConflictException => throw e
-      case NonFatal(e) => throw new IOException(s"Error writing $flushed features for '$typeName', features have been lost:", e)
+      case NonFatal(e) =>
+        val failed = e match {
+          case conflict: OffsetConflictException => conflict
+          case _ => new IOException(s"Error writing $flushed features for '$typeName', features have been lost:", e)
+        }
+        if (ranges.nonEmpty) {
+          failure = failed
+        }
+        throw failed
+    } finally {
+      // note: a flush without any offsets doesn't change what's in the database for our sources
+      if (!committed && ranges.nonEmpty) {
+        // the transaction may or may not have been applied, so we don't know what's in the database anymore
+        pins.clear()
+        pinned = false
+      }
     }
   }
 
   /**
-   * Persists the offsets for the features being written, verifying that there haven't been any newer offsets
-   * written for each source
+   * Persists the offsets for the features being written, verifying that the offset in the database for each
+   * source is still the one that we last persisted or read
    *
    * @param cx connection
    * @param ranges offsets being written
@@ -255,14 +361,36 @@ class StagingWriter(
         statement.setString(1, typeName)
         statement.execute()
       }
-      WithClose(cx.prepareStatement(sql.updateOffset)) { statement =>
-        ranges.foreach { range =>
-          statement.setString(1, typeName)
-          statement.setString(2, range.source)
-          statement.setLong(3, range.last)
-          statement.setLong(4, range.first)
-          if (statement.executeUpdate() < 1) {
-            throw new OffsetConflictException(typeName, range.source, range.first)
+      WithClose(cx.prepareStatement(sql.updateOffsetExpected)) { update =>
+        WithClose(cx.prepareStatement(sql.insertOffset)) { insert =>
+          ranges.foreach { range =>
+            val expected = pins.get(range.source)
+            val updated = expected match {
+              case Some(e) =>
+                // note: if we're writing offsets that aren't newer than the expected one, then it's a conflict
+                // regardless of what's in the database
+                e < range.first && {
+                  update.setLong(1, range.last)
+                  update.setString(2, typeName)
+                  update.setString(3, range.source)
+                  update.setLong(4, e)
+                  update.executeUpdate() == 1
+                }
+
+              case None =>
+                insert.setString(1, typeName)
+                insert.setString(2, range.source)
+                insert.setLong(3, range.last)
+                insert.executeUpdate() == 1
+            }
+            if (!updated) {
+              val actual = WithClose(cx.prepareStatement(sql.offset)) { statement =>
+                statement.setString(1, typeName)
+                statement.setString(2, range.source)
+                WithClose(statement.executeQuery())(rs => if (rs.next()) { Some(rs.getLong(1)) } else { None })
+              }
+              throw new OffsetConflictException(typeName, range.source, range.first, expected, actual)
+            }
           }
         }
       }
@@ -317,18 +445,66 @@ object StagingWriter {
   }
 
   /**
-   * Indicates that features could not be written, as newer features from the same source have already been
-   * written (generally by another writer). None of the features in the flush were persisted. The source should
-   * be re-read starting after the offset returned by `StagingDataStore.getOffsets`.
+   * Indicates that features could not be written, as the offset persisted for their source is not the one that
+   * the writer expected. Either:
+   *
+   *  - the offsets being written are not newer than the offset that the writer last persisted or read, which
+   *    means that the source was not read starting after that offset
+   *  - the persisted offset is ahead of what the writer expected or was writing, which means that another writer
+   *    has written features from the same source
+   *  - the persisted offset is behind what the writer expected, or is missing, which means that the database has
+   *    lost writes that were committed - for example after a crash with `async` durability, a fail-over or a
+   *    restore
+   *
+   * None of the features in the flush were persisted. In each case, the source should be re-read starting
+   * after the offset returned by `StagingWriter.getOffsets`.
    *
    * @param typeName feature type name
    * @param source source of the features
    * @param offset first offset that was being written
+   * @param expected the persisted offset that the writer expected, i.e. the one that it last persisted or read -
+   *                 empty if the writer expected there not to be an offset
+   * @param actual the persisted offset, if there is one
    */
-  class OffsetConflictException(val typeName: String, val source: String, val offset: Long)
-      extends IOException(
-        s"Could not write features for '$typeName' starting at offset $offset of source '$source', " +
-            "as that offset has already been written")
+  class OffsetConflictException(
+      val typeName: String,
+      val source: String,
+      val offset: Long,
+      val expected: Option[Long],
+      val actual: Option[Long]
+    ) extends IOException(OffsetConflictException.message(typeName, source, offset, expected, actual))
+
+  object OffsetConflictException {
+    private def message(
+        typeName: String,
+        source: String,
+        offset: Long,
+        expected: Option[Long],
+        actual: Option[Long]): String = {
+      val prefix = s"Could not write features for '$typeName' starting at offset $offset of source '$source', as"
+      expected.filter(_ >= offset) match {
+        case Some(e) =>
+          // the offsets being written aren't newer than the expected one, regardless of what's in the database
+          s"$prefix the writer has already persisted or read offset $e for this source - the source must be " +
+              "read starting after the persisted offset"
+
+        case None =>
+          val found = actual.fold("there is no persisted offset")(a => s"the persisted offset is $a")
+          val wanted = expected.fold("")(e => s" instead of the expected offset $e")
+          // the persisted offset is ahead if it covers the offsets being written, or if it's newer than expected
+          // (which includes any offset at all, if we didn't expect one)
+          val ahead = actual.exists(a => a >= offset || expected.forall(_ < a))
+          val cause =
+            if (ahead) {
+              "another writer has written features from this source"
+            } else {
+              "the database has lost writes that were committed (for example after a crash with async " +
+                  "durability, a fail-over or a restore), or the offsets have been removed"
+            }
+          s"$prefix $found$wanted - $cause"
+      }
+    }
+  }
 
   /**
    * Range of offsets for features that have been buffered
