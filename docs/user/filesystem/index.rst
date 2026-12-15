@@ -25,3 +25,4 @@ directory structures.
     partition_schemes
     metadata
     converter_fsds
+    staging
