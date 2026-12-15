@@ -65,7 +65,10 @@ class StagingDataStore(
 
   private val sql = new StagingSql(schema)
 
-  private val configs = new ConcurrentHashMap[String, StagingConfig]()
+  // cached configs, along with the spec that they were loaded from
+  private val configs = new ConcurrentHashMap[String, (String, StagingConfig)]()
+  // per-type locks for modifying the cached configs
+  private val configLocks = new ConcurrentHashMap[String, AnyRef]()
 
   // partition management
 
@@ -146,20 +149,29 @@ class StagingDataStore(
    * @return
    */
   def read(typeName: String, partition: Partition): CloseableIterator[SimpleFeature] = {
-    val config = this.config(typeName)
     val cx = dataSource.getConnection
     // set once we've started the read transaction
     var autoCommit: Option[Boolean] = None
     var copy: PGCopyInputStream = null
     try {
+      if (!exists(cx)) {
+        throw missing(typeName)
+      }
       val table = WithClose(cx.prepareStatement(sql.sealedTable)) { statement =>
         statement.setString(1, typeName)
         statement.setString(2, partition.toString)
         WithClose(statement.executeQuery())(rs => if (rs.next()) { rs.getString(1) } else { null })
       }
       if (table == null) {
+        if (loadSpec(cx, typeName).isEmpty) {
+          throw missing(typeName)
+        }
         throw new IllegalArgumentException(s"Partition $partition of '$typeName' has not been sealed")
       }
+      // note: we can't use a cached config, as the schema may have been updated by another process, and we can't
+      // read features that were written with attributes that we don't know about. since nothing can be written
+      // to the table once it's sealed, the current schema will have all the attributes of any features in it
+      val config = loadConfig(cx, typeName).getOrElse(throw missing(typeName))
       autoCommit = Some(cx.getAutoCommit)
       cx.setAutoCommit(false)
       exportWorkMem.foreach { mem =>
@@ -238,7 +250,8 @@ class StagingDataStore(
     StagingSql.transaction(dataSource) { cx =>
       ensureInfrastructure(cx)
       val insert =
-        s"""INSERT INTO ${sql.schemasTable} (type_name, spec, sort_type, logged, compression) VALUES (?, ?, ?, ?, ?)
+        s"""INSERT INTO ${sql.schemasTable} (type_name, spec, sort_type, logged, compression, tablespace)
+           |  VALUES (?, ?, ?, ?, ?, ?)
            |  ON CONFLICT (type_name) DO NOTHING;""".stripMargin
       val created = WithClose(cx.prepareStatement(insert)) { statement =>
         statement.setString(1, typeName)
@@ -246,9 +259,12 @@ class StagingDataStore(
         statement.setString(3, sortType)
         statement.setBoolean(4, logged)
         statement.setString(5, config.compression.toString)
+        statement.setString(6, config.tablespace.orNull)
         statement.executeUpdate() > 0
       }
       if (created) {
+        // verify that the tablespace can be used now, instead of failing every write later on
+        config.tablespace.foreach(checkTablespace(cx, _))
         // verify that the database supports the compression now, instead of failing every write later on
         if (config.compression != StagingConfig.Compression.None) {
           try { WithClose(cx.createStatement())(_.execute(sql.checkCompression(config.compression.toString))) } catch {
@@ -257,11 +273,20 @@ class StagingDataStore(
                 s"Compression '${config.compression}' is not supported by the database:", e)
           }
         }
-      } else if (!loadSpec(cx, typeName).contains(spec)) {
-        throw new IllegalArgumentException(s"Schema '$typeName' already exists with a different configuration")
+      } else {
+        val existing = loadSpec(cx, typeName).getOrElse {
+          throw new IllegalArgumentException(s"Schema '$typeName' was removed while it was being created")
+        }
+        if (existing != spec) {
+          // note: the schema may have been updated since it was created, so we allow older versions of it
+          try { StagingConfig.update(config, SimpleFeatureTypes.createType(typeName, existing)) } catch {
+            case NonFatal(e) =>
+              throw new IllegalArgumentException(s"Schema '$typeName' already exists with a different configuration:", e)
+          }
+        }
       }
     }
-    configs.remove(typeName)
+    invalidate(typeName)
   }
 
   override def getTypeNames: Array[String] = {
@@ -319,14 +344,62 @@ class StagingDataStore(
         }
       }
     } finally {
-      configs.remove(typeName)
+      invalidate(typeName)
     }
   }
 
   override def updateSchema(name: Name, sft: SimpleFeatureType): Unit = updateSchema(name.getLocalPart, sft)
 
-  override def updateSchema(typeName: String, sft: SimpleFeatureType): Unit =
-    throw new UnsupportedOperationException("The staging store does not support updating schemas")
+  /**
+   * Updates a schema. Since features are serialized by attribute position, updates are restricted to changes
+   * that are compatible with features that have already been written:
+   *
+   *  - attributes may be appended to the end of the feature type
+   *  - attributes may be renamed, other than the attributes that are used for partitioning
+   *  - the tablespace may be changed, which only affects new tables
+   *  - user data that isn't used by the staging store may be changed
+   *
+   * Any staging configuration that isn't specified in the updated feature type will keep its existing value.
+   *
+   * Existing writers, and other data store instances that have already loaded the schema, will continue to
+   * write features using the old schema until they are re-created. Those features will still be exported
+   * correctly, with null values for any new attributes.
+   *
+   * @param typeName feature type name
+   * @param sft updated simple feature type
+   * @throws IllegalArgumentException if the schema does not exist
+   * @throws UnsupportedOperationException if the update is not supported
+   */
+  override def updateSchema(typeName: String, sft: SimpleFeatureType): Unit = {
+    try {
+      StagingSql.transaction(dataSource) { cx =>
+        if (!exists(cx)) {
+          throw missing(typeName)
+        }
+        // note: this locks the schema, so that concurrent updates are validated against each other
+        val spec = WithClose(cx.prepareStatement(sql.specForUpdate)) { statement =>
+          statement.setString(1, typeName)
+          WithClose(statement.executeQuery())(rs => if (rs.next()) { rs.getString(1) } else { throw missing(typeName) })
+        }
+        val existing = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+        val config = StagingConfig.update(existing, sft)
+        val updated = SimpleFeatureTypes.encodeType(config.sft, includeUserData = true)
+        if (updated != spec) {
+          if (config.tablespace != existing.tablespace) {
+            config.tablespace.foreach(checkTablespace(cx, _))
+          }
+          WithClose(cx.prepareStatement(sql.updateSpec)) { statement =>
+            statement.setString(1, updated)
+            statement.setString(2, config.tablespace.orNull)
+            statement.setString(3, typeName)
+            statement.executeUpdate()
+          }
+        }
+      }
+    } finally {
+      invalidate(typeName)
+    }
+  }
 
   // reads and writes
 
@@ -373,26 +446,60 @@ class StagingDataStore(
   }
 
   // gets the config for a feature type that must exist
-  private def config(typeName: String): StagingConfig =
-    loadConfig(typeName).getOrElse(throw new IllegalArgumentException(s"Schema '$typeName' does not exist"))
+  private def config(typeName: String): StagingConfig = loadConfig(typeName).getOrElse(throw missing(typeName))
 
   private def loadConfig(typeName: String): Option[StagingConfig] = {
-    Option(configs.get(typeName)).orElse {
-      val spec = WithClose(dataSource.getConnection)(cx => if (exists(cx)) { loadSpec(cx, typeName) } else { None })
-      spec.map { s =>
-        val config = StagingConfig(SimpleFeatureTypes.createType(typeName, s))
-        configs.put(typeName, config)
-        config
+    Option(configs.get(typeName)).map(_._2).orElse {
+      WithClose(dataSource.getConnection)(cx => if (exists(cx)) { loadConfig(cx, typeName) } else { None })
+    }
+  }
+
+  // loads the current config for a feature type from the database, and caches it
+  private def loadConfig(cx: Connection, typeName: String): Option[StagingConfig] = {
+    // note: the spec is loaded while holding the lock, so that the load is atomic with respect to the cache being
+    // invalidated - otherwise, a spec that was loaded before a schema update could be cached after the update
+    configLock(typeName).synchronized {
+      loadSpec(cx, typeName) match {
+        case None => configs.remove(typeName); None
+        case Some(spec) =>
+          val cached = configs.get(typeName)
+          if (cached != null && cached._1 == spec) { Some(cached._2) } else {
+            val config = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+            configs.put(typeName, spec -> config)
+            Some(config)
+          }
       }
     }
   }
 
+  // removes any cached config for a feature type
+  private def invalidate(typeName: String): Unit = configLock(typeName).synchronized(configs.remove(typeName))
+
+  // note: we use a lock per type, so that a slow database call only blocks operations on the same type
+  private def configLock(typeName: String): AnyRef = configLocks.computeIfAbsent(typeName, _ => new Object())
+
   private def loadSpec(cx: Connection, typeName: String): Option[String] = {
-    WithClose(cx.prepareStatement(s"SELECT spec FROM ${sql.schemasTable} WHERE type_name = ?;")) { statement =>
+    WithClose(cx.prepareStatement(sql.spec)) { statement =>
       statement.setString(1, typeName)
       WithClose(statement.executeQuery())(rs => if (rs.next()) { Option(rs.getString(1)) } else { None })
     }
   }
+
+  private def checkTablespace(cx: Connection, tablespace: String): Unit = {
+    // whether the tablespace can be used, if it exists
+    val usable = WithClose(cx.prepareStatement(sql.tablespaceCheck)) { statement =>
+      statement.setString(1, tablespace)
+      WithClose(statement.executeQuery())(rs => if (rs.next()) { Some(rs.getBoolean(1)) } else { None })
+    }
+    usable match {
+      case Some(true)  => // ok
+      case Some(false) => throw new IllegalArgumentException(s"The database user can't create tables in tablespace '$tablespace'")
+      case None        => throw new IllegalArgumentException(s"Tablespace '$tablespace' does not exist in the database")
+    }
+  }
+
+  private def missing(typeName: String): IllegalArgumentException =
+    new IllegalArgumentException(s"Schema '$typeName' does not exist")
 
   /**
    * Creates or upgrades the shared tables, views and functions, if needed. Nothing is modified if they are
