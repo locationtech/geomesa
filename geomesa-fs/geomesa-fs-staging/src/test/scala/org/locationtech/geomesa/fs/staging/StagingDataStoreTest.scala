@@ -614,32 +614,6 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       ds.getTypeNames.toSeq must containAllOf((1 to 5).map(i => s"version$i"))
     }
 
-    "upgrade the shared tables when updating a schema" in {
-      def version(): String = queryString("SELECT geomesa_staging_version()")
-      def tablespaceColumn(): String =
-        queryString(
-          "SELECT column_name FROM information_schema.columns " +
-              "WHERE table_name = 'geomesa_staging_schemas' AND column_name = 'tablespace'")
-      def execute(sql: String): Unit = withConnection(cx => WithClose(cx.createStatement())(_.execute(sql)))
-
-      val sft = createType("upgrade")
-      try {
-        // revert to the tables that were installed by version 1, which didn't track the tablespace
-        execute("ALTER TABLE geomesa_staging_schemas DROP COLUMN tablespace")
-        execute("CREATE OR REPLACE FUNCTION geomesa_staging_version() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT 1'")
-        tablespaceColumn() must beNull
-
-        ds.updateSchema("upgrade", updated(sft, s"$spec,extra:String"))
-        tablespaceColumn() mustEqual "tablespace"
-        version() mustEqual StagingSql.Version.toString
-        ds.getSchema("upgrade").getAttributeCount mustEqual 5
-      } finally {
-        // ensure that we don't affect any other tests
-        execute("ALTER TABLE geomesa_staging_schemas ADD COLUMN IF NOT EXISTS tablespace text")
-        execute(s"CREATE OR REPLACE FUNCTION geomesa_staging_version() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT ${StagingSql.Version}'")
-      }
-    }
-
     "update schemas by adding and renaming attributes" in {
       val sft = createType("update", userData = Map(StagingConfig.SortKey -> "age", "geomesa.custom" -> "foo"))
       // a second data store, which caches the original schema

@@ -69,8 +69,6 @@ class StagingSql(val schema: String) {
        |  tablespace text,
        |  created timestamp with time zone NOT NULL DEFAULT now()
        |);""".stripMargin,
-    // added in version 2 - note: this is a no-op if the table was just created
-    s"ALTER TABLE $schemasTable ADD COLUMN IF NOT EXISTS tablespace text;",
     s"""CREATE TABLE IF NOT EXISTS $tablesTable (
        |  type_name text NOT NULL,
        |  partition text NOT NULL,
@@ -388,7 +386,7 @@ object StagingSql {
 
   // version of the shared tables, views and functions - this must be incremented whenever the statements
   // returned by `StagingSql.create` are changed, or the changes will not be applied to existing databases
-  val Version = 2
+  val Version = 1
 
   val Active = "active"
   val Sealed = "sealed"

@@ -390,8 +390,6 @@ class StagingDataStore(
         if (!exists(cx)) {
           throw missing(typeName)
         }
-        // the shared tables and functions may have been installed by an older version of the code
-        ensureInfrastructure(cx)
         // note: this locks the schema, so that concurrent updates are validated against each other
         val spec = WithClose(cx.prepareStatement(sql.specForUpdate)) { statement =>
           statement.setString(1, typeName)
