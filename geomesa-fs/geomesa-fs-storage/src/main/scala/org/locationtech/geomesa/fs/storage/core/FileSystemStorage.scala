@@ -13,7 +13,7 @@ import io.micrometer.core.instrument.Tags
 import org.apache.commons.codec.digest.MurmurHash3
 import org.apache.hadoop.fs.Path
 import org.apache.iceberg._
-import org.apache.iceberg.exceptions.CleanableFailure
+import org.apache.iceberg.exceptions.{CleanableFailure, ValidationException}
 import org.apache.iceberg.parquet.ParquetUtil
 import org.apache.iceberg.types.{Conversions, Types}
 import org.apache.iceberg.util.LocationUtil
@@ -431,6 +431,11 @@ case class FileSystemStorage(
       id.foreach { id =>
         require(id != null && id.trim.nonEmpty, "Registration id must not be empty")
         require(!id.startsWith(GeoMesaPropertyPrefix), s"Registration id must not start with '$GeoMesaPropertyPrefix': $id")
+        // fail fast, before copying any files - note that the id is checked again when the files are committed
+        table.refresh()
+        if (table.properties().containsKey(id)) {
+          throw new DuplicateRegistrationException(id, null)
+        }
       }
 
       // copy files into the table location, without adding them to the table
@@ -444,16 +449,34 @@ case class FileSystemStorage(
         }
       }
       if (dataFiles.nonEmpty) {
+        // set if the commit is rejected because the id has already been registered
+        var duplicate = false
         try {
-          // the id is committed atomically with the files
-          val tx = id.map(_ -> table.newTransaction())
-          val append = tx.fold(table.newAppend()) { case (_, tx) => tx.newAppend() }
-          dataFiles.foreach(append.appendFile)
-          append.commit()
-          tx.foreach { case (id, tx) =>
-            // note: snapshot needs to be evaluated after committing the file append
-            tx.updateProperties().set(id, tx.table().currentSnapshot().snapshotId().toString).commit()
-            tx.commitTransaction()
+          id match {
+            case None =>
+              val append = table.newAppend()
+              dataFiles.foreach(append.appendFile)
+              append.commit()
+
+            case Some(id) =>
+              // the id is committed atomically with the files
+              val tx = table.newTransaction()
+              // note: the validation is run against the latest state of the table each time the commit is tried,
+              // so if another process registers the same id concurrently, then our commit will conflict with
+              // their commit, and when it's re-tried the validation will see their id and fail
+              val validator = new SnapshotAncestryValidator() {
+                override def validate(baseSnapshots: java.lang.Iterable[Snapshot]): Boolean = {
+                  duplicate = tx.table().properties().containsKey(id)
+                  !duplicate
+                }
+                override def errorMessage(): String = s"Registration id has already been used: $id"
+              }
+              val append = tx.newAppend().validateWith(validator)
+              dataFiles.foreach(append.appendFile)
+              append.commit()
+              // note: snapshot needs to be evaluated after committing the file append
+              tx.updateProperties().set(id, tx.table().currentSnapshot().snapshotId().toString).commit()
+              tx.commitTransaction()
           }
         } catch {
           case NonFatal(e) =>
@@ -461,6 +484,9 @@ case class FileSystemStorage(
             // otherwise we can't be certain if the files are referenced by the table or not, so leave them for orphan cleanup
             if (e.isInstanceOf[CleanableFailure]) {
               dataFiles.foreach(f => deleteQuietly(f.location()))
+            }
+            if (duplicate && e.isInstanceOf[ValidationException]) {
+              throw new DuplicateRegistrationException(id.orNull, e)
             }
             throw e
         }
@@ -841,6 +867,16 @@ object FileSystemStorage extends LazyLogging {
   }
 
   /**
+   * Indicates that files were not registered, as the registration id has already been used. None of the
+   * files were added to the table.
+   *
+   * @param id registration id
+   * @param cause cause
+   */
+  class DuplicateRegistrationException(val id: String, cause: Throwable)
+      extends RuntimeException(s"Registration id has already been used: $id", cause)
+
+  /**
    * Helper trait for accessing metadata on files and partitions
    */
   trait DataFiles {
@@ -895,20 +931,26 @@ object FileSystemStorage extends LazyLogging {
      * already be in a compatible format.
      *
      * The identifier is used as the name of a table property, which is set to the id of the snapshot that adds the
-     * files. The property is committed atomically with the files - either both are applied, or neither is. This can
-     * be used to make registration idempotent across re-tries, by checking the table for the property before
-     * registering, for example with `table.properties().get(id)`. The property can be removed through the table once
-     * it's no longer needed.
+     * files. The property is committed atomically with the files - either both are applied, or neither is.
      *
-     * Note that the identifier is not checked - registering the same identifier again will add the files again,
-     * and update the property. As it's used as-is, the identifier should be namespaced so that it doesn't conflict
-     * with any other table properties, including the ones defined by Iceberg. Nothing is committed if there are no
-     * files to register.
+     * An identifier can only be registered once. If the table property already exists, then the registration
+     * fails with a `DuplicateRegistrationException`, and no files are added. This holds even if the same
+     * identifier is registered concurrently by different processes - only one of them will succeed. This can be
+     * used to ensure that a set of files is only added once, across re-tries. The files that were added by an
+     * earlier registration can be found through the snapshot referenced by the property, for example with
+     * `table.snapshot(table.properties().get(id).toLong)`. The property can be removed through the table once
+     * it's no longer needed, after which the identifier may be registered again.
+     *
+     * As it's used as-is, the identifier should be namespaced so that it doesn't conflict with any other table
+     * properties, including the ones defined by Iceberg. Nothing is committed if there are no files to register,
+     * in which case the identifier is not recorded.
      *
      * @param id identifier for the files, used as the name of a table property - must not start with `geomesa.`
      * @param files files to register
+     * @throws DuplicateRegistrationException if the identifier has already been registered
      * @return registered files
      */
+    @throws(classOf[DuplicateRegistrationException])
     def register(id: String, files: Map[Partition, Seq[URI]]): Seq[DataFile]
 
     /**
@@ -918,8 +960,10 @@ object FileSystemStorage extends LazyLogging {
      * @see `register(id: String, files: Map[Partition, Seq[URI]])` for details
      * @param id identifier for the files, used as the name of a table property - must not start with `geomesa.`
      * @param files files to register
+     * @throws DuplicateRegistrationException if the identifier has already been registered
      * @return registered files
      */
+    @throws(classOf[DuplicateRegistrationException])
     def register(id: String, files: Seq[URI]): Seq[DataFile]
 
     /**

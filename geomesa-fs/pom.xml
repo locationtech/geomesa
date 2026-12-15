@@ -23,6 +23,7 @@
         <module>geomesa-fs-jobs</module>
         <module>geomesa-fs-storage</module>
         <module>geomesa-fs-storage-convert</module>
+        <module>geomesa-fs-staging</module>
         <module>geomesa-fs-dist</module>
     </modules>
 

@@ -1,0 +1,749 @@
+/***********************************************************************
+ * Copyright (c) 2013-2026 General Atomics Integrated Intelligence, Inc.
+ * All rights reserved. This program and the accompanying materials
+ * are made available under the terms of the Apache License, Version 2.0
+ * which accompanies this distribution and is available at
+ * https://www.apache.org/licenses/LICENSE-2.0
+ ***********************************************************************/
+
+package org.locationtech.geomesa.fs.staging
+
+import org.geotools.api.data.{DataStoreFinder, Query, Transaction}
+import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
+import org.geotools.data.collection.ListFeatureCollection
+import org.geotools.filter.text.ecql.ECQL
+import org.geotools.util.factory.Hints
+import org.junit.runner.RunWith
+import org.locationtech.geomesa.features.ScalaSimpleFeature
+import org.locationtech.geomesa.fs.storage.core.Partition
+import org.locationtech.geomesa.security.SecurityUtils
+import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SimpleFeatureTypes}
+import org.locationtech.geomesa.utils.io.WithClose
+import org.specs2.mutable.Specification
+import org.specs2.runner.JUnitRunner
+import org.specs2.specification.BeforeAfterAll
+import org.testcontainers.containers.PostgreSQLContainer
+import org.postgresql.PGConnection
+import org.postgresql.copy.PGCopyInputStream
+import org.testcontainers.utility.DockerImageName
+
+import java.io.BufferedInputStream
+import java.sql.{Connection, SQLException}
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import scala.concurrent.duration.Duration
+import scala.concurrent.{Await, ExecutionContext, Future, TimeoutException}
+import scala.util.Try
+
+@RunWith(classOf[JUnitRunner])
+class StagingDataStoreTest extends Specification with BeforeAfterAll {
+
+  import scala.collection.JavaConverters._
+
+  sequential
+
+  private var container: PostgreSQLContainer[_] = _
+
+  private lazy val params = Map(
+    "dbtype"   -> "postgres-staging",
+    "host"     -> container.getHost,
+    "port"     -> container.getMappedPort(5432).toString,
+    "database" -> container.getDatabaseName,
+    "user"     -> container.getUsername,
+    "passwd"   -> container.getPassword
+  )
+
+  private lazy val ds = DataStoreFinder.getDataStore(params.asJava).asInstanceOf[StagingDataStore]
+
+  private val spec = "name:String,age:Int,dtg:Date,*geom:Point:srid=4326"
+
+  override def beforeAll(): Unit = {
+    val image = DockerImageName.parse("postgres").withTag(sys.props.getOrElse("postgres.docker.tag", "15.1"))
+    container = new PostgreSQLContainer(image)
+    container.start()
+  }
+
+  override def afterAll(): Unit = {
+    if (ds != null) {
+      ds.dispose()
+    }
+    if (container != null) {
+      container.stop()
+    }
+  }
+
+  private def createType(name: String, spec: String = spec, userData: Map[String, String] = Map.empty): SimpleFeatureType = {
+    val sft = SimpleFeatureTypes.createType(name, spec)
+    sft.getUserData.put(StagingConfig.SchemeKey, "daily")
+    userData.foreach { case (k, v) => sft.getUserData.put(k, v) }
+    ds.createSchema(sft)
+    ds.getSchema(name)
+  }
+
+  // features alternate between two days, with different locations
+  private def features(sft: SimpleFeatureType, range: Range): Seq[SimpleFeature] = range.map { i =>
+    val day = if (i % 2 == 0) { "2026-01-01" } else { "2026-01-02" }
+    val sf = ScalaSimpleFeature.create(sft, s"fid$i", s"name$i", Int.box(100 - i), s"${day}T0${i % 10}:00:00.000Z", s"POINT(${(i * 37) % 170} ${(i * 13) % 80})")
+    sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+    sf
+  }
+
+  private def write(sft: SimpleFeatureType, features: Seq[SimpleFeature]): Unit = {
+    WithClose(ds.getFeatureWriterAppend(sft.getTypeName, Transaction.AUTO_COMMIT)) { writer =>
+      features.foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+    }
+  }
+
+  private def read(typeName: String, partition: Partition): List[SimpleFeature] =
+    WithClose(ds.read(typeName, partition))(_.toList)
+
+  private def partition(typeName: String, day: String): Partition =
+    ds.getPartitions(typeName).map(_.partition).find(partitionValues(_) == day).getOrElse(throw new RuntimeException(s"No partition $day"))
+
+  // the values of a partition, joined with '/'
+  private def partitionValues(partition: Partition): String = partition.values.map(_.value).mkString("/")
+
+  private def withConnection[T](fn: Connection => T): T = WithClose(ds.dataSource.getConnection)(fn)
+
+  private def queryString(sql: String): String = withConnection { cx =>
+    WithClose(cx.createStatement()) { st =>
+      WithClose(st.executeQuery(sql))(rs => if (rs.next()) { rs.getString(1) } else { null })
+    }
+  }
+
+  "StagingDataStore" should {
+    "be loaded through the data store finder" in {
+      ds must not(beNull)
+      ds.getTypeNames must beEmpty
+      ds.getSchema("foo") must beNull
+    }
+
+    "create schemas with a default sort" in {
+      val sft = createType("defaults")
+      ds.getTypeNames.toSeq mustEqual Seq("defaults")
+      SimpleFeatureTypes.encodeType(sft) mustEqual SimpleFeatureTypes.encodeType(SimpleFeatureTypes.createType("defaults", spec))
+      sft.getUserData.get(StagingConfig.SchemeKey) mustEqual "daily"
+      sft.getUserData.get(StagingConfig.SortKey) mustEqual "z3_bytes(geom,dtg)"
+      sft.getUserData.get(StagingConfig.DurabilityKey) mustEqual "async"
+      sft.getUserData.get(StagingConfig.CompressionKey) mustEqual "none"
+      // creating the same schema again is a no-op
+      ds.createSchema(sft) must not(throwAn[Exception])
+      // creating a different schema with the same name fails
+      val other = SimpleFeatureTypes.createType("defaults", "name:String,dtg:Date,*geom:Point:srid=4326")
+      other.getUserData.put(StagingConfig.SchemeKey, "daily")
+      ds.createSchema(other) must throwAn[IllegalArgumentException]
+
+      val lines = createType("lines", "name:String,dtg:Date,*geom:LineString:srid=4326")
+      lines.getUserData.get(StagingConfig.SortKey) mustEqual "xz3_bytes(geom,dtg)"
+      val noGeom = createType("nogeom", "name:String,dtg:Date")
+      noGeom.getUserData.get(StagingConfig.SortKey) mustEqual "dtg"
+      ds.removeSchema("lines")
+      ds.removeSchema("nogeom")
+      ds.getTypeNames.toSeq mustEqual Seq("defaults")
+    }
+
+    "validate schema configuration" in {
+      def create(userData: (String, String)*): Unit = {
+        val sft = SimpleFeatureTypes.createType("invalid", spec)
+        userData.foreach { case (k, v) => sft.getUserData.put(k, v) }
+        ds.createSchema(sft)
+      }
+      // no partition scheme
+      create() must throwAn[IllegalArgumentException]
+      // no date-based partition scheme
+      create(StagingConfig.SchemeKey -> "hash:attribute=name:buckets=4") must throwAn[IllegalArgumentException]
+      // invalid sort expressions
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.SortKey -> "foo") must throwAn[IllegalArgumentException]
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.SortKey -> "geom") must throwAn[IllegalArgumentException]
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.SortKey -> "z3_bytes(geom") must throwAn[IllegalArgumentException]
+      // invalid durability
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.DurabilityKey -> "foo") must throwAn[IllegalArgumentException]
+      // invalid compression
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.CompressionKey -> "foo") must throwAn[IllegalArgumentException]
+      ds.getSchema("invalid") must beNull
+    }
+
+    "write, seal, read and drop partitions" in {
+      val sft = createType("lifecycle")
+      val all = features(sft, 0 until 20)
+      all.take(3).foreach(SecurityUtils.setFeatureVisibility(_, "user&admin"))
+      write(sft, all)
+
+      val partitions = ds.getPartitions("lifecycle")
+      partitions.map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-01", "2026-01-02")
+      partitions.map(_.partition.toString) mustEqual
+          Seq("2026-01-01", "2026-01-02").map(d => s"""[{"name":"days:attribute=dtg","value":"$d"}]""")
+      partitions.map(_.isSealed) mustEqual Seq(false, false)
+      partitions.map(_.start.map(_.toString)) mustEqual Seq(Some("2026-01-01T00:00:00Z"), Some("2026-01-02T00:00:00Z"))
+      partitions.map(_.end.map(_.toString)) mustEqual Seq(Some("2026-01-02T00:00:00Z"), Some("2026-01-03T00:00:00Z"))
+      partitions.map(_.sizeBytes) must contain(beGreaterThan(0L)).forall
+      partitions.map(_.partition.values.map(_.value)) mustEqual Seq(Seq("2026-01-01"), Seq("2026-01-02"))
+
+      val day1 = partitions.head.partition
+
+      // can't read a partition until it's sealed
+      read("lifecycle", day1) must throwAn[IllegalArgumentException]
+
+      ds.seal("lifecycle", day1) must beSome(partitions.head.table)
+      ds.getPartitions("lifecycle").map(_.isSealed) mustEqual Seq(true, false)
+      ds.getPartitions("lifecycle").head.sealedAt must beSome
+
+      val result = read("lifecycle", day1)
+      val expected = all.filter(_.getAttribute("dtg").toString.contains("Jan 01"))
+      expected must haveLength(10)
+      result must containTheSameElementsAs(expected)
+      // verify user data is persisted
+      result.map(SecurityUtils.getVisibility).filter(_ != null) must haveLength(2)
+      // verify the results are sorted by z3
+      val sort = ECQL.toExpression("z3_bytes(geom,dtg)")
+      val values = result.map(sort.evaluate(_).asInstanceOf[Array[Byte]])
+      foreach(values.sliding(2).toSeq) { case Seq(a, b) => java.util.Arrays.compareUnsigned(a, b) must beLessThan(0) }
+
+      ds.drop("lifecycle", day1, partitions.head.table) must beTrue
+      ds.getPartitions("lifecycle").map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-02")
+      // dropping again is a no-op
+      ds.drop("lifecycle", day1, partitions.head.table) must beFalse
+      // sealing a partition with no data is a no-op
+      ds.seal("lifecycle", day1) must beNone
+      queryString(s"SELECT to_regclass('${partitions.head.table}')") must beNull
+
+      // the partition is re-created by new writes
+      write(sft, features(sft, 20 until 24))
+      val recreated = ds.getPartitions("lifecycle")
+      recreated.map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-01", "2026-01-02")
+      recreated.head.table must not(beEqualTo(partitions.head.table))
+      ds.seal("lifecycle", day1) must beSome(recreated.head.table)
+      read("lifecycle", day1).map(_.getID) must containTheSameElementsAs(Seq("fid20", "fid22"))
+    }
+
+    "rotate writes to a new table when a partition is sealed" in {
+      val sft = createType("rotate")
+      write(sft, features(sft, 0 until 10))
+      val day1 = partition("rotate", "2026-01-01")
+      val sealed1 = ds.seal("rotate", day1)
+      sealed1 must beSome
+
+      // writes continue to work, and go to a new table
+      write(sft, features(sft, 10 until 20))
+      val partitions = ds.getPartitions("rotate").filter(p => partitionValues(p.partition) == "2026-01-01")
+      partitions.map(_.isSealed) mustEqual Seq(false, true)
+      partitions.map(_.table).distinct must haveLength(2)
+
+      // sealing again doesn't have any effect until the sealed table is dropped
+      ds.seal("rotate", day1) mustEqual sealed1
+      read("rotate", day1).map(_.getID) must containTheSameElementsAs((0 until 10 by 2).map(i => s"fid$i"))
+      ds.getPartitions("rotate").filter(p => partitionValues(p.partition) == "2026-01-01").map(_.isSealed) mustEqual Seq(false, true)
+
+      ds.drop("rotate", day1, sealed1.get) must beTrue
+      val sealed2 = ds.seal("rotate", day1)
+      sealed2 must beSome
+      sealed2 must not(beEqualTo(sealed1))
+      // a stale drop of the first table doesn't drop the table that has been sealed since then
+      ds.drop("rotate", day1, sealed1.get) must beFalse
+      ds.seal("rotate", day1) mustEqual sealed2
+      read("rotate", day1) must not(beEmpty)
+      read("rotate", day1).map(_.getID) must containTheSameElementsAs((10 until 20 by 2).map(i => s"fid$i"))
+    }
+
+    "wait for in-flight writes when sealing a partition" in {
+      val sft = createType("inflight")
+      write(sft, features(sft, 0 until 2))
+      val day1 = partition("inflight", "2026-01-01")
+      val executor = Executors.newSingleThreadExecutor()
+      try {
+        withConnection { cx =>
+          cx.setAutoCommit(false)
+          // simulate a writer that has started its transaction
+          WithClose(cx.createStatement()) { st =>
+            st.execute(s"SELECT geomesa_staging_table('inflight', '$day1', NULL, NULL)")
+          }
+          val seal = Future(ds.seal("inflight", day1))(ExecutionContext.fromExecutor(executor))
+          Await.result(seal, Duration(1, TimeUnit.SECONDS)) must throwA[TimeoutException]
+          cx.commit()
+          cx.setAutoCommit(true)
+          Await.result(seal, Duration(10, TimeUnit.SECONDS)) must beSome
+        }
+      } finally {
+        executor.shutdownNow()
+      }
+    }
+
+    "prevent modifications to sealed tables" in {
+      val sft = createType("guard")
+      write(sft, features(sft, 0 until 2))
+      val table = ds.seal("guard", partition("guard", "2026-01-01"))
+      table must beSome
+      withConnection { cx =>
+        WithClose(cx.createStatement()) { st =>
+          st.execute(s"""INSERT INTO "${table.get}" (fid) VALUES ('foo')""") must throwA[SQLException]
+          st.execute(s"""DELETE FROM "${table.get}"""") must throwA[SQLException]
+        }
+      }
+      read("guard", partition("guard", "2026-01-01")) must haveLength(1)
+    }
+
+    "support listing, sealing and dropping partitions through sql" in {
+      val sft = createType("sql")
+      write(sft, features(sft, 0 until 10))
+      def list(): Seq[(String, String, String)] = withConnection { cx =>
+        WithClose(cx.createStatement()) { st =>
+          val query =
+            "SELECT partition, state, table_name FROM geomesa_staging_partitions " +
+                "WHERE type_name = 'sql' ORDER BY partition, state"
+          WithClose(st.executeQuery(query)) { rs =>
+            Iterator.continually(rs).takeWhile(_.next()).map(r => (r.getString(1), r.getString(2), r.getString(3))).toList
+          }
+        }
+      }
+      def json(day: String): String = s"""[{"name":"days:attribute=dtg","value":"$day"}]"""
+      val initial = list()
+      // partitions are json, in the same format used by the file system data store
+      initial.map(p => Partition(p._1)) mustEqual Seq("2026-01-01", "2026-01-02").map(d => Partition(json(d)))
+      initial.map(_._2) mustEqual Seq("active", "active")
+      // invalid json is rejected
+      queryString("SELECT geomesa_staging_seal('sql', '2026-01-01')") must throwA[SQLException]
+      // a partition that doesn't exist is a no-op
+      queryString(s"SELECT geomesa_staging_seal('sql', '${json("2026-01-03")}')") must beNull
+      queryString(s"SELECT geomesa_staging_seal('sql', '${json("2026-01-01")}')") mustEqual initial.head._3
+      list().map(_._2) mustEqual Seq("sealed", "active")
+      // the data store sees the partition sealed through sql
+      read("sql", partition("sql", "2026-01-01")) must haveLength(5)
+      // the table must match the sealed table
+      queryString(s"SELECT geomesa_staging_drop('sql', '${json("2026-01-01")}', 'other')") must beNull
+      queryString(s"SELECT geomesa_staging_drop('sql', '${json("2026-01-01")}', '${initial.head._3}')") mustEqual initial.head._3
+      list().map(p => partitionValues(Partition(p._1))) mustEqual Seq("2026-01-02")
+      queryString(s"SELECT geomesa_staging_drop('sql', '${json("2026-01-01")}', '${initial.head._3}')") must beNull
+      // an active partition can't be dropped
+      queryString(s"SELECT geomesa_staging_drop('sql', '${json("2026-01-02")}', '${initial.last._3}')") must beNull
+      list().map(p => partitionValues(Partition(p._1))) mustEqual Seq("2026-01-02")
+    }
+
+    "only allow one partition to be sealed per transaction through sql" in {
+      val sft = createType("sealone")
+      write(sft, features(sft, 0 until 10))
+      def json(day: String): String = s"""[{"name":"days:attribute=dtg","value":"$day"}]"""
+      def states(): Seq[Boolean] = ds.getPartitions("sealone").map(_.isSealed)
+      // sealing multiple partitions in a single statement
+      queryString("SELECT geomesa_staging_seal(type_name, partition) FROM geomesa_staging_partitions " +
+          "WHERE type_name = 'sealone'") must throwA[SQLException]
+      states() mustEqual Seq(false, false)
+      // sealing multiple partitions in a single transaction
+      withConnection { cx =>
+        cx.setAutoCommit(false)
+        try {
+          WithClose(cx.createStatement()) { st =>
+            st.execute(s"SELECT geomesa_staging_seal('sealone', '${json("2026-01-01")}')")
+            // sealing the same partition again is ok
+            st.execute(s"SELECT geomesa_staging_seal('sealone', '${json("2026-01-01")}')")
+            st.execute(s"SELECT geomesa_staging_seal('sealone', '${json("2026-01-02")}')") must throwA[SQLException]
+          }
+        } finally {
+          cx.rollback()
+          cx.setAutoCommit(true)
+        }
+      }
+      states() mustEqual Seq(false, false)
+      // sealing multiple partitions in separate transactions
+      queryString(s"SELECT geomesa_staging_seal('sealone', '${json("2026-01-01")}')") must not(beNull)
+      queryString(s"SELECT geomesa_staging_seal('sealone', '${json("2026-01-02")}')") must not(beNull)
+      states() mustEqual Seq(true, true)
+    }
+
+    "support multiple partition schemes" in {
+      val sft = createType("multi", userData = Map(StagingConfig.SchemeKey -> "daily,hash:attribute=name:buckets=2"))
+      write(sft, features(sft, 0 until 20))
+      val partitions = ds.getPartitions("multi")
+      partitions.map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-01/0", "2026-01-01/1", "2026-01-02/0", "2026-01-02/1")
+      foreach(partitions)(_.partition.values must haveLength(2))
+      val results = partitions.flatMap { p =>
+        ds.seal("multi", p.partition) must beSome(p.table)
+        val result = read("multi", p.partition)
+        ds.drop("multi", p.partition, p.table) must beTrue
+        result
+      }
+      results must containTheSameElementsAs(features(sft, 0 until 20))
+      ds.getPartitions("multi") must beEmpty
+
+      // the order of the elements in a partition, and the formatting of the json, doesn't matter
+      write(sft, features(sft, 0 until 20))
+      val table = ds.getPartitions("multi").find(p => partitionValues(p.partition) == "2026-01-01/1").map(_.table)
+      table must beSome
+      val reordered =
+        """[ { "value" : "1", "name" : "hash:attribute=name:buckets=2" }, { "value" : "2026-01-01", "name" : "days:attribute=dtg" } ]"""
+      queryString(s"SELECT geomesa_staging_seal('multi', '$reordered')") mustEqual table.get
+      val reversed = Partition(partition("multi", "2026-01-01/1").values.reverse)
+      ds.seal("multi", reversed) mustEqual table
+      read("multi", reversed) must not(beEmpty)
+      queryString(s"SELECT geomesa_staging_drop('multi', '$reordered', '${table.get}')") mustEqual table.get
+      ds.getPartitions("multi").map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-01/0", "2026-01-02/0", "2026-01-02/1")
+    }
+
+    "support custom sorts" in {
+      val sft = createType("sorted", userData = Map(StagingConfig.SortKey -> "age"))
+      write(sft, features(sft, 0 until 20))
+      val day1 = partition("sorted", "2026-01-01")
+      ds.seal("sorted", day1) must beSome
+      val ages = read("sorted", day1).map(_.getAttribute("age").asInstanceOf[Int])
+      ages must haveLength(10)
+      ages mustEqual ages.sorted
+
+      val byName = createType("sortedname", userData = Map(StagingConfig.SortKey -> "strToUpperCase(name)"))
+      write(byName, features(byName, 0 until 20))
+      ds.seal("sortedname", partition("sortedname", "2026-01-01")) must beSome
+      val names = read("sortedname", partition("sortedname", "2026-01-01")).map(_.getAttribute("name").asInstanceOf[String])
+      names must haveLength(10)
+      names mustEqual names.sorted
+
+      val byDate = createType("sorteddate", userData = Map(StagingConfig.SortKey -> "dtg"))
+      write(byDate, features(byDate, 0 until 20))
+      ds.seal("sorteddate", partition("sorteddate", "2026-01-01")) must beSome
+      val dates = read("sorteddate", partition("sorteddate", "2026-01-01")).map(_.getAttribute("dtg").asInstanceOf[java.util.Date].getTime)
+      dates must haveLength(10)
+      dates mustEqual dates.sorted
+
+      val unsorted = createType("unsorted", userData = Map(StagingConfig.SortKey -> ""))
+      write(unsorted, features(unsorted, 0 until 20))
+      ds.seal("unsorted", partition("unsorted", "2026-01-01")) must beSome
+      read("unsorted", partition("unsorted", "2026-01-01")) must haveLength(10)
+    }
+
+    "support durability levels" in {
+      foreach(Seq("sync" -> "p", "async" -> "p", "unlogged" -> "u")) { case (durability, persistence) =>
+        val sft = createType(s"durability_$durability", userData = Map(StagingConfig.DurabilityKey -> durability))
+        write(sft, features(sft, 0 until 4))
+        val partitions = ds.getPartitions(sft.getTypeName)
+        partitions must haveLength(2)
+        foreach(partitions) { p =>
+          queryString(s"SELECT relpersistence FROM pg_class WHERE relname = '${p.table}'") mustEqual persistence
+        }
+      }
+    }
+
+    "support compression of large features" in {
+      // storage: e = external (uncompressed), x = extended (compressed) - compression: l = lz4, p = pglz
+      foreach(Seq("none" -> "e", "lz4" -> "xl", "pglz" -> "xp")) { case (compression, expected) =>
+        val sft = createType(s"compression_$compression", userData = Map(StagingConfig.CompressionKey -> compression))
+        val large = features(sft, 0 until 4)
+        large.foreach(_.setAttribute("name", "abcdefghij" * 1000))
+        write(sft, large)
+        val partitions = ds.getPartitions(sft.getTypeName)
+        partitions must haveLength(2)
+        foreach(partitions) { p =>
+          val column =
+            "SELECT attstorage::text || attcompression::text FROM pg_attribute " +
+                s"WHERE attrelid = '${p.table}'::regclass AND attname = 'data'"
+          queryString(column) mustEqual expected
+        }
+        ds.seal(sft.getTypeName, partitions.head.partition) must beSome
+        val result = read(sft.getTypeName, partitions.head.partition)
+        result must haveLength(2)
+        foreach(result)(_.getAttribute("name") mustEqual "abcdefghij" * 1000)
+      }
+    }
+
+    "append features through the feature store api" in {
+      val sft = createType("store")
+      val store = ds.getFeatureSource("store").asInstanceOf[org.geotools.api.data.SimpleFeatureStore]
+      val ids = store.addFeatures(new ListFeatureCollection(sft, features(sft, 0 until 4).asJava))
+      ids.asScala.map(_.getID) mustEqual Seq("fid0", "fid1", "fid2", "fid3")
+      // without the provided fid hint, ids are generated
+      val generated = features(sft, 4 until 6)
+      generated.foreach(_.getUserData.remove(Hints.USE_PROVIDED_FID))
+      val generatedIds = store.addFeatures(new ListFeatureCollection(sft, generated.asJava)).asScala.map(_.getID)
+      generatedIds must haveLength(2)
+      generatedIds must not(contain("fid4"))
+      ds.seal("store", partition("store", "2026-01-01")) must beSome
+      read("store", partition("store", "2026-01-01")).map(_.getID) must containTheSameElementsAs(Seq("fid0", "fid2", generatedIds.head))
+    }
+
+    "align features by attribute name when appending through the feature store api" in {
+      val sft = createType("align")
+      val store = ds.getFeatureSource("align").asInstanceOf[org.geotools.api.data.SimpleFeatureStore]
+      // same attributes, in a different order
+      val reordered = SimpleFeatureTypes.createType("align", "*geom:Point:srid=4326,dtg:Date,age:Int,name:String")
+      val sf = ScalaSimpleFeature.create(reordered, "fid0", "POINT(10 20)", "2026-01-01T00:00:00.000Z", Int.box(30), "name0")
+      sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+      store.addFeatures(new ListFeatureCollection(reordered, Seq[SimpleFeature](sf).asJava))
+      ds.seal("align", partition("align", "2026-01-01")) must beSome
+      val result = read("align", partition("align", "2026-01-01"))
+      result must haveLength(1)
+      result.head.getFeatureType mustEqual sft
+      foreach(Seq("name", "age", "dtg", "geom")) { attribute =>
+        result.head.getAttribute(attribute) mustEqual sf.getAttribute(attribute)
+      }
+    }
+
+    "complete the copy and restore the connection when reading a partition" in {
+      val sft = createType("copy")
+      write(sft, features(sft, 0 until 10))
+      val day1 = partition("copy", "2026-01-01")
+      // reading an unsealed partition fails cleanly, without trying to roll back a transaction that wasn't started
+      val unsealed = Try(ds.read("copy", day1))
+      unsealed must beAFailedTry
+      unsealed.failed.get must beAnInstanceOf[IllegalArgumentException]
+      unsealed.failed.get.getSuppressed must beEmpty
+      val table = ds.seal("copy", day1)
+      table must beSome
+      // once all the rows have been read, the copy operation is complete, so that closing it doesn't send a
+      // cancel request to the database
+      withConnection { cx =>
+        val query = s"""COPY (SELECT fid, data FROM "${table.get}") TO STDOUT (FORMAT binary)"""
+        val copy = new PGCopyInputStream(cx.unwrap(classOf[PGConnection]), query)
+        try {
+          val reader = new CopyFormat.RowReader(new BufferedInputStream(copy, 1 << 16))
+          Iterator.continually(reader.next()).takeWhile(_ != null).length mustEqual 5
+          copy.isActive must beFalse
+        } finally {
+          copy.close()
+        }
+      }
+      // connections are returned to the pool in auto-commit mode, after full, partial and failed reads
+      read("copy", day1) must haveLength(5)
+      WithClose(ds.read("copy", day1))(_.next() must not(beNull))
+      Try(ds.read("copy", partition("copy", "2026-01-02"))) must beAFailedTry
+      val pool = ds.dataSource.asInstanceOf[org.apache.commons.dbcp2.BasicDataSource]
+      val connections = Seq.fill(pool.getMaxTotal)(pool.getConnection)
+      try { foreach(connections)(_.getAutoCommit must beTrue) } finally {
+        connections.foreach(_.close())
+      }
+    }
+
+    "order partition schemes consistently, regardless of the database collation" in {
+      // note: 'Name' sorts before 'age' in the jvm, but after it in most database collations
+      val sft =
+        createType(
+          "collate",
+          "Name:String,age:Int,dtg:Date,*geom:Point:srid=4326",
+          Map(StagingConfig.SchemeKey -> "daily,hash:attribute=Name:buckets=2,hash:attribute=age:buckets=2"))
+      val written = features(sft, 0 until 20)
+      write(sft, written)
+      val config = StagingConfig(sft)
+      val expected = written.map(config.partition).distinct
+      expected.head.values.map(_.name) mustEqual
+          Seq("days:attribute=dtg", "hash:attribute=Name:buckets=2", "hash:attribute=age:buckets=2")
+      ds.getPartitions("collate").map(_.partition) must containTheSameElementsAs(expected)
+    }
+
+    "not create tables for features that can't be written" in {
+      val sft = createType("invalid")
+      val valid = features(sft, 0 until 2)
+      // not a valid int, so the feature can't be serialized
+      val invalid = new org.geotools.feature.simple.SimpleFeatureImpl(
+        Array[AnyRef]("name", "not-an-int", valid.head.getAttribute("dtg"), valid.head.getAttribute("geom")),
+        sft,
+        new org.geotools.filter.identity.FeatureIdImpl("invalid"),
+        false)
+      invalid.setAttribute("dtg", "2026-01-05T00:00:00.000Z")
+      WithClose(ds.getWriter("invalid")) { writer =>
+        writer.write(invalid) must throwAn[Exception]
+        valid.foreach(writer.write)
+      }
+      ds.getPartitions("invalid").map(p => partitionValues(p.partition)) mustEqual Seq("2026-01-01", "2026-01-02")
+    }
+
+    "discard the connection when a read is closed before all the rows have been read" in {
+      val sft = createType("early")
+      // note: enough data that the database is still sending rows when the reader is closed
+      val large = features(sft, 0 until 8000)
+      large.foreach(_.setAttribute("name", "abcdefghij" * 1000))
+      write(sft, large)
+      val day1 = partition("early", "2026-01-01")
+      ds.seal("early", day1) must beSome
+      WithClose(ds.read("early", day1))(_.next() must not(beNull))
+      // all the connections in the pool are usable, and return the results for the correct statement
+      val pool = ds.dataSource.asInstanceOf[org.apache.commons.dbcp2.BasicDataSource]
+      val connections = Seq.fill(pool.getMaxTotal)(pool.getConnection)
+      try {
+        foreach(connections.zipWithIndex) { case (cx, i) =>
+          cx.getAutoCommit must beTrue
+          WithClose(cx.createStatement()) { st =>
+            WithClose(st.executeQuery(s"SELECT $i"))(rs => if (rs.next()) { rs.getInt(1) } else { -1 }) mustEqual i
+          }
+        }
+      } finally {
+        connections.foreach(_.close())
+      }
+      // the partition can still be read
+      read("early", day1) must haveLength(4000)
+    }
+
+    "only install the shared tables and functions when they are missing or out of date" in {
+      // note: the transaction id of a function changes whenever it's replaced
+      def installed(): String = queryString("SELECT xmin::text FROM pg_proc WHERE proname = 'geomesa_staging_seal'")
+      def version(): String = queryString("SELECT geomesa_staging_version()")
+      def setVersion(v: Int): Unit = withConnection { cx =>
+        WithClose(cx.createStatement()) { st =>
+          st.execute(s"CREATE OR REPLACE FUNCTION geomesa_staging_version() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $v'")
+        }
+      }
+      createType("version1")
+      version() mustEqual StagingSql.Version.toString
+      val initial = installed()
+      // nothing is re-installed if the version is current
+      createType("version2")
+      createType("version1")
+      installed() mustEqual initial
+      try {
+        // nothing is replaced if the installed version is newer
+        setVersion(StagingSql.Version + 1)
+        createType("version3")
+        installed() mustEqual initial
+        version() mustEqual (StagingSql.Version + 1).toString
+        // everything is re-installed if the installed version is older
+        setVersion(StagingSql.Version - 1)
+        createType("version4")
+        installed() must not(beEqualTo(initial))
+        version() mustEqual StagingSql.Version.toString
+        // everything is installed if there isn't a version
+        val upgraded = installed()
+        withConnection(cx => WithClose(cx.createStatement())(_.execute("DROP FUNCTION geomesa_staging_version()")))
+        createType("version5")
+        installed() must not(beEqualTo(upgraded))
+        version() mustEqual StagingSql.Version.toString
+      } finally {
+        setVersion(StagingSql.Version)
+      }
+      ds.getTypeNames.toSeq must containAllOf((1 to 5).map(i => s"version$i"))
+    }
+
+    "not process parameters for other data stores" in {
+      val factory = new StagingDataStoreFactory()
+      factory.canProcess(params.asJava) must beTrue
+      factory.canProcess((params - "dbtype").asJava) must beFalse
+      factory.canProcess((params + ("dbtype" -> "postgis")).asJava) must beFalse
+    }
+
+    "not support queries or modifications" in {
+      createType("unsupported")
+      ds.getFeatureReader(new Query("unsupported"), Transaction.AUTO_COMMIT) must throwAn[UnsupportedOperationException]
+      ds.getFeatureSource("unsupported").getFeatures must throwAn[UnsupportedOperationException]
+      ds.getFeatureWriter("unsupported", Transaction.AUTO_COMMIT) must throwAn[UnsupportedOperationException]
+      ds.updateSchema("unsupported", ds.getSchema("unsupported")) must throwAn[UnsupportedOperationException]
+      ds.getFeatureSource("missing") must throwAn[IllegalArgumentException]
+    }
+
+    "not lose or duplicate features when sealing during concurrent writes" in {
+      val sft = createType("concurrent")
+      val threads = 4
+      val perThread = 2000
+      val executor = Executors.newFixedThreadPool(threads)
+      val done = new CountDownLatch(threads)
+      val exported = scala.collection.mutable.ArrayBuffer.empty[String]
+      def export(): Unit = {
+        ds.getPartitions("concurrent").map(_.partition).distinct.foreach { p =>
+          ds.seal("concurrent", p).foreach { table =>
+            exported ++= read("concurrent", p).map(_.getID)
+            ds.drop("concurrent", p, table)
+          }
+        }
+      }
+      try {
+        (0 until threads).foreach { t =>
+          executor.submit(new Runnable() {
+            override def run(): Unit = {
+              try {
+                // note: use the thread-safe writer directly, so that we can flush small batches
+                WithClose(ds.getWriter("concurrent")) { writer =>
+                  features(sft, 0 until perThread).foreach { f =>
+                    f.getUserData.put(Hints.PROVIDED_FID, s"$t-${f.getID}")
+                    writer.write(f)
+                    if (f.getAttribute("age").asInstanceOf[Int] % 50 == 0) {
+                      writer.flush()
+                    }
+                  }
+                }
+              } finally {
+                done.countDown()
+              }
+            }
+          })
+        }
+        // continually seal, export and drop partitions while the writers are running
+        while (!done.await(10, TimeUnit.MILLISECONDS)) {
+          export()
+        }
+        export()
+      } finally {
+        executor.shutdownNow()
+      }
+      ds.getPartitions("concurrent") must beEmpty
+      exported must haveLength(threads * perThread)
+      exported.distinct must haveLength(threads * perThread)
+    }
+
+    "track source offsets" in {
+      val sft = createType("offsets")
+      ds.getOffsets("offsets") must beEmpty
+      val all = features(sft, 0 until 30)
+      def count(): Int = {
+        val partitions = ds.getPartitions("offsets").map(_.partition).flatMap(p => ds.seal("offsets", p).map(p -> _))
+        try { partitions.map { case (p, _) => read("offsets", p).length }.sum } finally {
+          partitions.foreach { case (p, table) => ds.drop("offsets", p, table) }
+        }
+      }
+      WithClose(ds.getWriter("offsets")) { writer =>
+        all.take(10).zipWithIndex.foreach { case (f, i) => writer.write(f, s"topic-${i % 2}", 100L + i) }
+        // offsets aren't persisted until the features are flushed
+        ds.getOffsets("offsets") must beEmpty
+        writer.flush()
+        ds.getOffsets("offsets") mustEqual Map("topic-0" -> 108L, "topic-1" -> 109L)
+        // offsets must be increasing
+        writer.write(all(10), "topic-0", 110L)
+        writer.write(all(11), "topic-0", 110L) must throwAn[IllegalArgumentException]
+        writer.write(all(11), "topic-0", 105L) must throwAn[IllegalArgumentException]
+        // features without offsets can be mixed in
+        writer.write(all(11))
+      }
+      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
+      count() mustEqual 12
+
+      // a writer that tries to write offsets that have already been written is rejected
+      val stale = ds.getWriter("offsets")
+      stale.write(all(12), "topic-1", 110L) // this offset is ok
+      stale.write(all(13), "topic-0", 110L) // this offset has already been written
+      stale.flush() must throwA[StagingWriter.OffsetConflictException]
+      stale.close()
+      // none of the features in the flush are written, and the offsets are not changed
+      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 110L, "topic-1" -> 109L)
+      ds.getPartitions("offsets") must beEmpty
+
+      // a writer that resumes after the persisted offsets is accepted
+      WithClose(ds.getWriter("offsets")) { writer =>
+        ds.getOffsets("offsets").foreach { case (source, offset) =>
+          writer.write(all(if (source == "topic-0") { 14 } else { 15 }), source, offset + 1)
+        }
+      }
+      ds.getOffsets("offsets") mustEqual Map("topic-0" -> 111L, "topic-1" -> 110L)
+      count() mustEqual 2
+
+      // offsets are removed with the schema
+      ds.removeSchema("offsets")
+      queryString("SELECT count(*) FROM geomesa_staging_offsets WHERE type_name = 'offsets'") mustEqual "0"
+    }
+
+    "periodically flush buffered features" in {
+      val sft = createType("flush")
+      WithClose(ds.getWriter("flush")) { writer =>
+        features(sft, 0 until 4).foreach(writer.write)
+        // the default flush interval is 1 second
+        eventually(40, Duration(100, TimeUnit.MILLISECONDS))(ds.getPartitions("flush") must haveLength(2))
+      }
+      ds.seal("flush", partition("flush", "2026-01-01")) must beSome
+      read("flush", partition("flush", "2026-01-01")) must haveLength(2)
+    }
+
+    "remove schemas" in {
+      val sft = createType("remove")
+      write(sft, features(sft, 0 until 10))
+      ds.seal("remove", partition("remove", "2026-01-01")) must beSome
+      val tables = ds.getPartitions("remove").map(_.table)
+      tables must haveLength(2)
+      ds.removeSchema("remove")
+      ds.getSchema("remove") must beNull
+      ds.getTypeNames.toSeq must not(contain("remove"))
+      foreach(tables)(t => queryString(s"SELECT to_regclass('$t')") must beNull)
+      queryString("SELECT count(*) FROM geomesa_staging_tables WHERE type_name = 'remove'") mustEqual "0"
+      // removing a schema that doesn't exist is a no-op
+      ds.removeSchema("remove") must not(throwAn[Exception])
+    }
+  }
+}

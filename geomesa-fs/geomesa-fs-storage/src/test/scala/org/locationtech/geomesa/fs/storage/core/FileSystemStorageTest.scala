@@ -25,7 +25,7 @@ import org.geotools.geometry.jts.ReferencedEnvelope
 import org.geotools.util.factory.Hints
 import org.json.{JSONObject, JSONTokener}
 import org.locationtech.geomesa.features.ScalaSimpleFeature
-import org.locationtech.geomesa.fs.storage.core.FileSystemStorage.FileSystemWriter
+import org.locationtech.geomesa.fs.storage.core.FileSystemStorage.{DuplicateRegistrationException, FileSystemWriter}
 import org.locationtech.geomesa.fs.storage.core.FileSystemStorageTest.{IcebergRestContainer, SeaweedFsContainer}
 import org.locationtech.geomesa.fs.storage.core.fs.S3ObjectStore
 import org.locationtech.geomesa.fs.storage.core.parquet.BloomFilterConfig
@@ -1058,10 +1058,17 @@ class FileSystemStorageTest extends SpecificationWithJUnit with BeforeAfterAll w
           registerOnce(storage, "test.batch-1") mustEqual registered
           paths() mustEqual registered
 
-          // the id is not checked by the registration itself, and the partition is read out of the file footer
-          storage.metadata.register("test.batch-1", Seq(source)) must haveLength(1)
+          // an id can only be registered once
+          storage.metadata.register("test.batch-1", Seq(source)) must throwA[DuplicateRegistrationException]
+          storage.metadata.register("test.batch-1", Map(partition -> Seq(source))) must throwA[DuplicateRegistrationException]
+          storage.table.refresh()
+          paths() mustEqual registered
+          copied() must haveLength(1)
+
+          // the partition is read out of the file footer
+          storage.metadata.register("test.batch-2", Seq(source)) must haveLength(1)
           paths() must haveLength(2)
-          storage.table.properties().get("test.batch-1") mustEqual storage.table.currentSnapshot().snapshotId().toString
+          storage.table.properties().get("test.batch-2") mustEqual storage.table.currentSnapshot().snapshotId().toString
 
           // concurrent registrations each keep their properties
           val threads = 4
@@ -1088,6 +1095,32 @@ class FileSystemStorageTest extends SpecificationWithJUnit with BeforeAfterAll w
             paths() must containAllOf(results.flatten)
             paths() must haveLength(2 + threads)
             foreach(0 until threads)(i => storage.table.properties().asScala must haveKey(s"test.concurrent-$i"))
+
+            // concurrent registrations of the same id only succeed once
+            val barrier = new java.util.concurrent.CyclicBarrier(threads)
+            val duplicates = Seq.fill(threads) {
+              pool.submit(new java.util.concurrent.Callable[scala.util.Try[Seq[String]]]() {
+                override def call(): scala.util.Try[Seq[String]] = {
+                  WithClose(StorageCatalog(path)) { catalog =>
+                    WithClose(catalog.load(sft.getTypeName)) { storage =>
+                      barrier.await()
+                      scala.util.Try(storage.metadata.register("test.duplicate", Map(partition -> Seq(source))).map(_.location()))
+                    }
+                  }
+                }
+              })
+            }
+            val attempts = duplicates.map(_.get(2, java.util.concurrent.TimeUnit.MINUTES))
+            val (succeeded, failed) = attempts.partition(_.isSuccess)
+            succeeded must haveLength(1)
+            foreach(failed)(_.failed.get must beAnInstanceOf[DuplicateRegistrationException])
+            storage.table.refresh()
+            paths() must haveLength(3 + threads)
+            paths() must containAllOf(succeeded.head.get)
+            // the files copied by the failed registrations are cleaned up
+            copied() must haveLength(3 + threads)
+            val snapshot = storage.table.snapshot(storage.table.properties().get("test.duplicate").toLong)
+            snapshot.addedDataFiles(storage.table.io()).asScala.map(_.location()).toSeq mustEqual succeeded.head.get
           } finally {
             pool.shutdownNow()
           }
@@ -1095,7 +1128,9 @@ class FileSystemStorageTest extends SpecificationWithJUnit with BeforeAfterAll w
           // the property can be removed through the table, without affecting the files
           storage.table.updateProperties().remove("test.batch-1").commit()
           storage.table.properties().asScala must not(haveKey("test.batch-1"))
-          paths() must haveLength(2 + threads)
+          paths() must haveLength(3 + threads)
+          // once the property is removed, the id can be registered again
+          storage.metadata.register("test.batch-1", Seq(source)) must haveLength(1)
         }
       }
     }

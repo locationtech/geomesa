@@ -60,7 +60,7 @@ jobs:
           - name: fs
             list: geomesa-fs/geomesa-fs-datastore,geomesa-fs/geomesa-fs-dist,geomesa-fs/geomesa-fs-gs-plugin,geomesa-fs/geomesa-fs-tools
           - name: fs-storage
-            list: geomesa-fs/geomesa-fs-storage,geomesa-fs/geomesa-fs-storage-convert,geomesa-fs/geomesa-fs-jobs
+            list: geomesa-fs/geomesa-fs-storage,geomesa-fs/geomesa-fs-storage-convert,geomesa-fs/geomesa-fs-jobs,geomesa-fs/geomesa-fs-staging
             list-2.13: geomesa-fs/geomesa-fs-spark
           - name: gt-pg15
             list: geomesa-gt/geomesa-gt-dist,geomesa-gt/geomesa-gt-gs-plugin,geomesa-gt/geomesa-gt-partitioning,geomesa-gt/geomesa-gt-tools

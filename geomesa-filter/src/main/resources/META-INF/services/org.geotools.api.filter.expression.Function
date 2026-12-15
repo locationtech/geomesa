@@ -6,3 +6,5 @@ org.locationtech.geomesa.filter.function.MurmurHashFunction
 org.locationtech.geomesa.filter.function.ProxyIdFunction
 org.locationtech.geomesa.filter.function.XZ2Function
 org.locationtech.geomesa.filter.function.Z2Function
+org.locationtech.geomesa.filter.function.XZ3BytesFunction
+org.locationtech.geomesa.filter.function.Z3BytesFunction
