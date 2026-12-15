@@ -760,6 +760,12 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       }
       write(extended, features(extended, 0 until 10))
       ds.getPartitions("incompatible") must haveLength(2)
+
+      // unchanged partition schemes keep using their existing attributes, even if the default date is changed
+      val redated = createType("redated")
+      ds.updateSchema("redated", updated(redated, s"$spec,other:Date", Map("geomesa.index.dtg" -> "other")))
+      ds.getSchema("redated").getUserData.get(StagingConfig.SchemeKey) mustEqual "days:attribute=dtg"
+      ds.getSchema("redated").getUserData.get(StagingConfig.SortKey) mustEqual redated.getUserData.get(StagingConfig.SortKey)
     }
 
     "support tablespaces" in {

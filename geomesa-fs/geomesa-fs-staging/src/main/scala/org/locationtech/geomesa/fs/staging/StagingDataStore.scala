@@ -154,24 +154,29 @@ class StagingDataStore(
     var autoCommit: Option[Boolean] = None
     var copy: PGCopyInputStream = null
     try {
-      if (!exists(cx)) {
-        throw missing(typeName)
-      }
-      val table = WithClose(cx.prepareStatement(sql.sealedTable)) { statement =>
-        statement.setString(1, typeName)
-        statement.setString(2, partition.toString)
-        WithClose(statement.executeQuery())(rs => if (rs.next()) { rs.getString(1) } else { null })
-      }
-      if (table == null) {
-        if (loadSpec(cx, typeName).isEmpty) {
-          throw missing(typeName)
-        }
-        throw new IllegalArgumentException(s"Partition $partition of '$typeName' has not been sealed")
-      }
       // note: we can't use a cached config, as the schema may have been updated by another process, and we can't
       // read features that were written with attributes that we don't know about. since nothing can be written
-      // to the table once it's sealed, the current schema will have all the attributes of any features in it
-      val config = loadConfig(cx, typeName).getOrElse(throw missing(typeName))
+      // to the table once it's sealed, the current schema will have all the attributes of any features in it.
+      // the spec is loaded along with the sealed table, while holding the config lock - see `loadConfig`
+      val (config, table) = configLock(typeName).synchronized {
+        val result = try {
+          WithClose(cx.prepareStatement(sql.sealedTableAndSpec)) { statement =>
+            statement.setString(1, partition.toString)
+            statement.setString(2, typeName)
+            WithClose(statement.executeQuery())(rs => if (rs.next()) { Some(rs.getString(1) -> rs.getString(2)) } else { None })
+          }
+        } catch {
+          // the shared tables haven't been created
+          case e: SQLException if e.getSQLState == StagingSql.UndefinedTable => None
+        }
+        result match {
+          case None => configs.remove(typeName); throw missing(typeName)
+          case Some((spec, table)) => (cacheConfig(typeName, spec), table)
+        }
+      }
+      if (table == null) {
+        throw new IllegalArgumentException(s"Partition $partition of '$typeName' has not been sealed")
+      }
       autoCommit = Some(cx.getAutoCommit)
       cx.setAutoCommit(false)
       exportWorkMem.foreach { mem =>
@@ -279,9 +284,18 @@ class StagingDataStore(
         }
         if (existing != spec) {
           // note: the schema may have been updated since it was created, so we allow older versions of it
-          try { StagingConfig.update(config, SimpleFeatureTypes.createType(typeName, existing)) } catch {
+          val current = SimpleFeatureTypes.createType(typeName, existing)
+          try { StagingConfig.update(config, current) } catch {
             case NonFatal(e) =>
               throw new IllegalArgumentException(s"Schema '$typeName' already exists with a different configuration:", e)
+          }
+          // note: the tablespace may have been changed since the schema was created, so this isn't an error,
+          // but the requested tablespace is not validated or used
+          val tablespace = StagingConfig(current).tablespace
+          if (tablespace != config.tablespace) {
+            logger.warn(
+              s"Schema '$typeName' already exists with ${describe(tablespace)} - ignoring the requested " +
+                  s"${describe(config.tablespace)}. Use `updateSchema` to change the tablespace")
           }
         }
       }
@@ -461,14 +475,19 @@ class StagingDataStore(
     configLock(typeName).synchronized {
       loadSpec(cx, typeName) match {
         case None => configs.remove(typeName); None
-        case Some(spec) =>
-          val cached = configs.get(typeName)
-          if (cached != null && cached._1 == spec) { Some(cached._2) } else {
-            val config = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
-            configs.put(typeName, spec -> config)
-            Some(config)
-          }
+        case Some(spec) => Some(cacheConfig(typeName, spec))
       }
+    }
+  }
+
+  // gets the config for a spec that was just loaded from the database, and caches it
+  // note: the spec must be loaded and cached while holding the config lock for the type, see `loadConfig`
+  private def cacheConfig(typeName: String, spec: String): StagingConfig = {
+    val cached = configs.get(typeName)
+    if (cached != null && cached._1 == spec) { cached._2 } else {
+      val config = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+      configs.put(typeName, spec -> config)
+      config
     }
   }
 
@@ -497,6 +516,9 @@ class StagingDataStore(
       case None        => throw new IllegalArgumentException(s"Tablespace '$tablespace' does not exist in the database")
     }
   }
+
+  private def describe(tablespace: Option[String]): String =
+    tablespace.map(t => s"tablespace '$t'").getOrElse("the default tablespace")
 
   private def missing(typeName: String): IllegalArgumentException =
     new IllegalArgumentException(s"Schema '$typeName' does not exist")
