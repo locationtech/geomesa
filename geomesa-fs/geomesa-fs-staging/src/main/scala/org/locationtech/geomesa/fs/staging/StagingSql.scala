@@ -66,6 +66,7 @@ class StagingSql(val schema: String) {
        |  sort_type text NOT NULL,
        |  logged boolean NOT NULL,
        |  compression text NOT NULL,
+       |  tablespace text,
        |  created timestamp with time zone NOT NULL DEFAULT now()
        |);""".stripMargin,
     s"""CREATE TABLE IF NOT EXISTS $tablesTable (
@@ -137,6 +138,7 @@ class StagingSql(val schema: String) {
        |      v_sort_type text;
        |      v_logged boolean;
        |      v_compression text;
+       |      v_tablespace text;
        |      v_partition text := $normalize(p_partition);
        |    BEGIN
        |      PERFORM pg_advisory_xact_lock_shared($lockId(p_type, NULL));
@@ -149,7 +151,8 @@ class StagingSql(val schema: String) {
        |        SELECT t.table_name INTO result FROM $tablesTable t
        |          WHERE t.type_name = p_type AND t.partition = v_partition AND t.state = '$Active';
        |        IF result IS NULL THEN
-       |          SELECT s.sort_type, s.logged, s.compression INTO v_sort_type, v_logged, v_compression
+       |          SELECT s.sort_type, s.logged, s.compression, s.tablespace
+       |            INTO v_sort_type, v_logged, v_compression, v_tablespace
        |            FROM $schemasTable s WHERE s.type_name = p_type;
        |          IF NOT FOUND THEN
        |            RAISE EXCEPTION 'Feature type % does not exist', p_type USING ERRCODE = 'undefined_object';
@@ -160,8 +163,9 @@ class StagingSql(val schema: String) {
        |          -- once, and then dropped
        |          EXECUTE format(
        |            'CREATE %s TABLE %I.%I (fid text, sort %s, data bytea)'
-       |              || ' WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)',
-       |            CASE WHEN v_logged THEN '' ELSE 'UNLOGGED' END, ${literal(schema)}, result, v_sort_type);
+       |              || ' WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)%s',
+       |            CASE WHEN v_logged THEN '' ELSE 'UNLOGGED' END, ${literal(schema)}, result, v_sort_type,
+       |            CASE WHEN v_tablespace IS NULL THEN '' ELSE format(' TABLESPACE %I', v_tablespace) END);
        |          IF v_compression = 'none' THEN
        |            -- storage 'external' skips compression of large values
        |            EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE EXTERNAL', ${literal(schema)}, result);
@@ -307,6 +311,33 @@ class StagingSql(val schema: String) {
   val seal: String = s"SELECT $s.${quote(SealFunction)}(?, ?);"
 
   val drop: String = s"SELECT $s.${quote(DropFunction)}(?, ?, ?);"
+
+  /**
+   * Query to check if tables can be created in a tablespace. The parameter is the name of the tablespace.
+   * Returns a row if the tablespace exists, with a boolean indicating if the current user can create tables
+   * in it. Note that 'pg_global' is reserved for the system catalogs, and that permissions aren't checked for
+   * the default tablespace of the database
+   */
+  val tablespaceCheck: String =
+    """SELECT t.spcname <> 'pg_global' AND (t.oid = d.dattablespace OR has_tablespace_privilege(t.oid, 'CREATE'))
+      |  FROM pg_tablespace t, pg_database d
+      |  WHERE t.spcname = ? AND d.datname = current_database();""".stripMargin
+
+  /**
+   * Query to get the spec for a feature type. The parameter is the feature type name
+   */
+  val spec: String = s"SELECT spec FROM $schemasTable WHERE type_name = ?;"
+
+  /**
+   * Query to get the spec for a feature type, locking it against concurrent updates for the duration of the
+   * current transaction. The parameter is the feature type name
+   */
+  val specForUpdate: String = s"SELECT spec FROM $schemasTable WHERE type_name = ? FOR UPDATE;"
+
+  /**
+   * Statement to update a feature type. Parameters are the spec, the tablespace and the feature type name
+   */
+  val updateSpec: String = s"UPDATE $schemasTable SET spec = ?, tablespace = ? WHERE type_name = ?;"
 
   /**
    * Statement to verify that a compression type is supported by the database, by creating a temporary table

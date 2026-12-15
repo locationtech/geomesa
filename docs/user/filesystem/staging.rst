@@ -83,7 +83,8 @@ Schema Configuration
 --------------------
 
 Schemas are configured through user data in the ``SimpleFeatureType``, which must be set before calling
-``createSchema``. The configuration can not be changed once the schema has been created.
+``createSchema``. Other than the tablespace, the configuration can not be changed once the schema has been
+created - see :ref:`fsds_staging_update_schema`.
 
 ``geomesa.fs.scheme``
 ^^^^^^^^^^^^^^^^^^^^^
@@ -141,6 +142,63 @@ Value     Description
 ``pglz``  Features are compressed with the built-in PostgreSQL compression, which is slower than LZ4
 ========= ==========================================================================================================
 
+``geomesa.staging.tablespace``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The tablespace used for the tables that hold the staged features. By default, tables are created in the default
+tablespace of the database. Since staged features are written once, read once and then dropped, it may be
+beneficial to keep them on a separate, fast disk.
+
+The tablespace must already exist in the database, and the database user must have permission to create tables
+in it.
+
+.. code-block:: java
+
+    sft.getUserData().put("geomesa.staging.tablespace", "fasttablespace");
+
+The tablespace can be changed after the schema has been created, by calling ``updateSchema``. Use an empty string
+to go back to the default tablespace. Changes are only applied to new tables - existing tables will stay in their
+current tablespace until they are exported and dropped.
+
+.. _fsds_staging_update_schema:
+
+Updating Schemas
+----------------
+
+Schemas can be updated through the standard GeoTools ``updateSchema`` method. As features are serialized by
+attribute position, updates are restricted to changes that are compatible with the features that have already been
+staged:
+
+* New attributes can be added to the end of the feature type. Features that were written before the update will
+  be exported with null values for the new attributes.
+* Attributes can be renamed, except for attributes that are used by a partition scheme. If a renamed attribute is
+  used in the sort expression, the expression will be updated automatically.
+* The tablespace can be changed, which will only affect new tables.
+
+Removing attributes, re-ordering attributes, changing the type of an attribute, renaming the feature type, and
+changing the partition schemes, sort, durability or compression are not supported. Any staging configuration that
+is not set in the updated feature type will keep its existing value.
+
+.. code-block:: java
+
+    SimpleFeatureType existing = ds.getSchema("my-type");
+    SimpleFeatureTypeBuilder builder = new SimpleFeatureTypeBuilder();
+    builder.init(existing);
+    builder.add("my-new-attribute", String.class);
+    SimpleFeatureType update = builder.buildFeatureType();
+    update.getUserData().putAll(existing.getUserData());
+    ds.updateSchema("my-type", update);
+
+Exports always use the latest schema. However, existing writers, and any other data store instances that have
+already loaded the schema, will continue to write features using the old schema until they are re-created. Those
+features will still be exported correctly, but will not have values for any new attributes. In order to start
+writing new attributes, restart any clients after updating the schema.
+
+.. note::
+
+    The staging store only updates its own schema. The corresponding schema in the FileSystem data store must be
+    updated separately, before exporting any features that use the updated schema.
+
 Writing Features
 ----------------
 
@@ -156,7 +214,7 @@ flush is a single database transaction. If a flush fails, the features in that f
 which returns a thread-safe writer with a ``flush`` method. That writer can also track the offsets of the
 features it writes - see :ref:`fsds_staging_offsets`.
 
-The staging store does not support queries, transactions, updating or deleting features, or updating schemas.
+The staging store does not support queries, transactions, or updating or deleting features.
 
 .. _fsds_staging_offsets:
 

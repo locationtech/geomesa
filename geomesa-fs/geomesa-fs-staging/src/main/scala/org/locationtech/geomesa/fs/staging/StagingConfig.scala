@@ -12,15 +12,18 @@ import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.expression.{Expression, Function, Literal, PropertyName}
 import org.geotools.factory.CommonFactoryFinder
 import org.geotools.filter.text.ecql.ECQL
+import org.geotools.filter.visitor.DuplicatingFilterVisitor
 import org.locationtech.geomesa.features.SerializationOption
 import org.locationtech.geomesa.features.kryo.KryoFeatureSerializer
+import org.locationtech.geomesa.features.kryo.impl.KryoFeatureSerialization
 import org.locationtech.geomesa.fs.staging.StagingConfig.Compression.Compression
 import org.locationtech.geomesa.fs.staging.StagingConfig.Durability.Durability
 import org.locationtech.geomesa.fs.staging.StagingConfig.SortConfig
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionScheme.TemporalScheme
 import org.locationtech.geomesa.fs.storage.core.schemes.{PartitionScheme, PartitionSchemeFactory}
 import org.locationtech.geomesa.fs.storage.core.{Partition, StorageKeys}
-import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
+import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypeComparator.TypeComparison
+import org.locationtech.geomesa.utils.geotools.{SimpleFeatureTypeComparator, SimpleFeatureTypes}
 import org.locationtech.jts.geom.Point
 
 import java.time.{Instant, ZoneOffset, ZonedDateTime}
@@ -35,13 +38,15 @@ import scala.util.control.NonFatal
  * @param sort sort config, if any
  * @param durability durability
  * @param compression compression of large features
+ * @param tablespace tablespace used for new tables, if any
  */
 class StagingConfig(
     val sft: SimpleFeatureType,
     val schemes: Seq[PartitionScheme],
     val sort: Option[SortConfig],
     val durability: Durability,
-    val compression: Compression) {
+    val compression: Compression,
+    val tablespace: Option[String]) {
 
   // note: the fid is stored in a separate column
   val serializer: KryoFeatureSerializer =
@@ -104,6 +109,15 @@ object StagingConfig {
    * Compression used for large features, one of 'none', 'lz4' or 'pglz'
    */
   val CompressionKey = "geomesa.staging.compression"
+
+  /**
+   * Tablespace used for the staging tables - the tablespace must already exist. This is the only configuration
+   * that can be changed after the schema has been created, which will only affect new tables
+   */
+  val TablespaceKey = "geomesa.staging.tablespace"
+
+  // keys that keep their existing value in a schema update, if they aren't specified
+  private val ConfigKeys = Seq(SchemeKey, SortKey, DurabilityKey, CompressionKey, TablespaceKey)
 
   private val ff = CommonFactoryFinder.getFilterFactory
 
@@ -237,7 +251,8 @@ object StagingConfig {
             s"Invalid compression '$c' - valid values are: ${Compression.values.mkString(", ")}")
         }
     }
-    new StagingConfig(sft, schemes, sort, durability, compression)
+    val tablespace = Option(userData.get(TablespaceKey).asInstanceOf[String]).map(_.trim).filter(_.nonEmpty)
+    new StagingConfig(sft, schemes, sort, durability, compression, tablespace)
   }
 
   /**
@@ -252,11 +267,146 @@ object StagingConfig {
     if (!copy.getUserData.containsKey(SortKey)) {
       copy.getUserData.put(SortKey, defaultSort(copy).map(ECQL.toCQL).getOrElse(""))
     }
-    val config = StagingConfig(copy)
-    // normalize the enumerated values
-    copy.getUserData.put(DurabilityKey, config.durability.toString)
-    copy.getUserData.put(CompressionKey, config.compression.toString)
+    normalized(copy)
+  }
+
+  /**
+   * Validates an update to a feature type, and populates any configuration that isn't specified in the update
+   * with the existing values.
+   *
+   * Updates are restricted to changes that don't affect features that have already been written, which are
+   * serialized by attribute position, or the tables that they are stored in:
+   *
+   *  - attributes may be appended to the end of the feature type
+   *  - attributes may be renamed, other than the attributes that are used for partitioning (as the partitions
+   *    are identified by attribute name)
+   *  - the tablespace may be changed, which only affects new tables
+   *  - user data that isn't used by the staging store may be changed
+   *
+   * @param existing existing configuration
+   * @param update updated simple feature type
+   * @throws UnsupportedOperationException if the update is not supported
+   * @return
+   */
+  def update(existing: StagingConfig, update: SimpleFeatureType): StagingConfig = {
+    val previous = existing.sft
+    if (update.getTypeName != previous.getTypeName) {
+      throw new UnsupportedOperationException(
+        s"Renaming a feature type is not supported: '${previous.getTypeName}' changed to '${update.getTypeName}'")
+    }
+    SimpleFeatureTypeComparator.compare(previous, update) match {
+      case TypeComparison.AttributeRemoved =>
+        throw new UnsupportedOperationException(
+          "Removing attributes is not supported - attributes may only be renamed, or added to the end of the feature type")
+
+      case TypeComparison.AttributeTypeChanged(changes) =>
+        val msg = changes.map { case (name, (from, to)) => s"$name from ${from.getName} to ${to.getName}" }
+        throw new UnsupportedOperationException(s"Changing the type of an attribute is not supported: ${msg.mkString(", ")}")
+
+      case TypeComparison.Compatible(_, _, true) =>
+        // note: a more general type may not work with the existing sort or partition schemes
+        val msg = Seq.range(0, previous.getAttributeCount).flatMap { i =>
+          val (from, to) = (previous.getDescriptor(i).getType.getBinding, update.getDescriptor(i).getType.getBinding)
+          if (from == to) { None } else { Some(s"${previous.getDescriptor(i).getLocalName} from ${from.getName} to ${to.getName}") }
+        }
+        throw new UnsupportedOperationException(s"Changing the type of an attribute is not supported: ${msg.mkString(", ")}")
+
+      case _: TypeComparison.Compatible => // ok
+    }
+    // verify that features that have already been written can be read with the new type
+    val incompatible = Seq.range(0, previous.getAttributeCount).filter { i =>
+      KryoFeatureSerialization.writer(previous.getDescriptor(i)) != KryoFeatureSerialization.writer(update.getDescriptor(i))
+    }
+    if (incompatible.nonEmpty) {
+      throw new UnsupportedOperationException(
+        "Changing the serialization of an attribute is not supported: " +
+            incompatible.map(previous.getDescriptor(_).getLocalName).mkString(", "))
+    }
+
+    val renames = Seq.range(0, previous.getAttributeCount).flatMap { i =>
+      val (from, to) = (previous.getDescriptor(i).getLocalName, update.getDescriptor(i).getLocalName)
+      if (from == to) { None } else { Some(from -> to) }
+    }.toMap
+    // note: we check this up front, as the partition schemes can't be loaded if their attributes don't exist
+    val partitioning = existing.schemes.map(_.attribute).distinct.filter(renames.contains)
+    if (partitioning.nonEmpty) {
+      throw new UnsupportedOperationException(
+        "Renaming the attributes used for partitioning is not supported: " +
+            partitioning.map(a => s"'$a' changed to '${renames(a)}'").mkString(", "))
+    }
+    // the existing sort, updated for any renamed attributes
+    val sort = existing.sort.map(s => ECQL.toCQL(rename(s.expression, renames)))
+
+    val copy = SimpleFeatureTypes.copy(update)
+    ConfigKeys.foreach { key =>
+      if (!copy.getUserData.containsKey(key) && previous.getUserData.containsKey(key)) {
+        copy.getUserData.put(key, previous.getUserData.get(key))
+      }
+    }
+    // note: the existing schemes may have been configured without an attribute, in which case they use the default
+    // date or geometry of the feature type. since those may not be the same in the update, we use the fully
+    // resolved schemes, which always include the attribute
+    if (!update.getUserData.containsKey(SchemeKey)) {
+      copy.getUserData.put(SchemeKey, existing.schemes.map(_.name).mkString(","))
+    }
+    // note: an unchanged sort refers to the attribute names before they were renamed. we only replace it if
+    // it's affected by the renames, so that we don't modify the sort as it was originally configured
+    if (copy.getUserData.get(SortKey) == previous.getUserData.get(SortKey) &&
+        sort != existing.sort.map(s => ECQL.toCQL(s.expression))) {
+      copy.getUserData.put(SortKey, sort.getOrElse(""))
+    }
+
+    val config = normalized(copy)
+
+    if (config.schemes.map(_.name) != existing.schemes.map(_.name)) {
+      throw new UnsupportedOperationException(
+        "Changing the partition schemes is not supported: " +
+            s"'${existing.schemes.map(_.name).mkString(",")}' changed to '${config.schemes.map(_.name).mkString(",")}'")
+    }
+    val updatedSort = config.sort.map(s => ECQL.toCQL(s.expression))
+    if (updatedSort != sort || config.sort.map(_.sortType) != existing.sort.map(_.sortType)) {
+      throw new UnsupportedOperationException(
+        s"Changing the sort is not supported: '${sort.getOrElse("")}' changed to '${updatedSort.getOrElse("")}'")
+    }
+    if (config.durability != existing.durability) {
+      throw new UnsupportedOperationException(
+        s"Changing the durability is not supported: '${existing.durability}' changed to '${config.durability}'")
+    }
+    if (config.compression != existing.compression) {
+      throw new UnsupportedOperationException(
+        s"Changing the compression is not supported: '${existing.compression}' changed to '${config.compression}'")
+    }
     config
+  }
+
+  /**
+   * Loads the configuration for a feature type, and normalizes the enumerated values in its user data
+   *
+   * @param sft simple feature type, will be modified
+   * @return
+   */
+  private def normalized(sft: SimpleFeatureType): StagingConfig = {
+    val config = StagingConfig(sft)
+    sft.getUserData.put(DurabilityKey, config.durability.toString)
+    sft.getUserData.put(CompressionKey, config.compression.toString)
+    config
+  }
+
+  /**
+   * Updates an expression for attributes that have been renamed
+   *
+   * @param expression expression
+   * @param renames map of old attribute name to new attribute name
+   * @return
+   */
+  private def rename(expression: Expression, renames: Map[String, String]): Expression = {
+    if (renames.isEmpty) { expression } else {
+      val visitor = new DuplicatingFilterVisitor() {
+        override def visit(p: PropertyName, data: AnyRef): AnyRef =
+          renames.get(p.getPropertyName).map(ff.property).getOrElse(super.visit(p, data))
+      }
+      expression.accept(visitor, null).asInstanceOf[Expression]
+    }
   }
 
   /**

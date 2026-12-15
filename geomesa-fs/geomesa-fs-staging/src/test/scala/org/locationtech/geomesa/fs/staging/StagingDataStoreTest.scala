@@ -11,6 +11,7 @@ package org.locationtech.geomesa.fs.staging
 import org.geotools.api.data.{DataStoreFinder, Query, Transaction}
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.data.collection.ListFeatureCollection
+import org.geotools.feature.simple.SimpleFeatureTypeBuilder
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.util.factory.Hints
 import org.junit.runner.RunWith
@@ -77,6 +78,14 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
     userData.foreach { case (k, v) => sft.getUserData.put(k, v) }
     ds.createSchema(sft)
     ds.getSchema(name)
+  }
+
+  // creates an update to a feature type, with new attributes and/or user data
+  private def updated(sft: SimpleFeatureType, spec: String, userData: Map[String, String] = Map.empty): SimpleFeatureType = {
+    val update = SimpleFeatureTypes.createType(sft.getTypeName, spec)
+    update.getUserData.putAll(sft.getUserData)
+    userData.foreach { case (k, v) => update.getUserData.put(k, v) }
+    update
   }
 
   // features alternate between two days, with different locations
@@ -605,6 +614,185 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       ds.getTypeNames.toSeq must containAllOf((1 to 5).map(i => s"version$i"))
     }
 
+    "update schemas by adding and renaming attributes" in {
+      val sft = createType("update", userData = Map(StagingConfig.SortKey -> "age", "geomesa.custom" -> "foo"))
+      // a second data store, which caches the original schema
+      val stale = DataStoreFinder.getDataStore(params.asJava).asInstanceOf[StagingDataStore]
+      try {
+        stale.getSchema("update").getAttributeCount mustEqual 4
+        write(sft, features(sft, 0 until 10))
+
+        val updatedSpec = "title:String,years:Int,dtg:Date,*geom:Point:srid=4326,count:Long,tags:List[String]"
+        ds.updateSchema("update", updated(sft, updatedSpec, Map("geomesa.custom" -> "bar")))
+        val update = ds.getSchema("update")
+        SimpleFeatureTypes.encodeType(update) mustEqual
+            SimpleFeatureTypes.encodeType(SimpleFeatureTypes.createType("update", updatedSpec))
+        // the sort is updated for the renamed attribute
+        update.getUserData.get(StagingConfig.SortKey) mustEqual "years"
+        update.getUserData.get(StagingConfig.SchemeKey) mustEqual "daily"
+        update.getUserData.get("geomesa.custom") mustEqual "bar"
+        ds.getFeatureSource("update").getSchema mustEqual update
+        // applying the same update again is a no-op
+        ds.updateSchema("update", update) must not(throwAn[Exception])
+
+        // write to the existing tables with the new schema
+        val added = (10 until 20).map { i =>
+          val sf = ScalaSimpleFeature.create(update, s"fid$i", s"name$i", Int.box(100 - i), s"2026-01-0${i % 2 + 1}T00:00:00.000Z", s"POINT($i $i)", Long.box(i), null)
+          sf.setAttribute("tags", java.util.Arrays.asList(s"tag$i"))
+          sf
+        }
+        write(update, added)
+        // the other data store will keep writing with the old schema
+        stale.getSchema("update").getAttributeCount mustEqual 4
+        WithClose(stale.getFeatureWriterAppend("update", Transaction.AUTO_COMMIT)) { writer =>
+          features(sft, 20 until 30).foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+        }
+
+        ds.getPartitions("update") must haveLength(2)
+        val day1 = partition("update", "2026-01-01")
+        ds.seal("update", day1) must beSome
+        // reads always use the latest schema, even if an older one has been cached
+        foreach(Seq(ds, stale)) { store =>
+          val result = WithClose(store.read("update", day1))(_.toList)
+          result must haveLength(15)
+          foreach(result)(f => SimpleFeatureTypes.encodeType(f.getFeatureType) mustEqual SimpleFeatureTypes.encodeType(update))
+          // sorted by years, which is the inverse of the feature number
+          result.map(_.getID) mustEqual Seq.range(28, -1, -2).map(i => s"fid$i")
+          foreach(result) { f =>
+            val i = f.getID.substring(3).toInt
+            f.getAttribute("title") mustEqual s"name$i"
+            f.getAttribute("years") mustEqual 100 - i
+            f.getAttribute("dtg") must not(beNull)
+            f.getAttribute("geom") must not(beNull)
+            if (i >= 10 && i < 20) {
+              f.getAttribute("count") mustEqual i.toLong
+              f.getAttribute("tags") mustEqual java.util.Arrays.asList(s"tag$i")
+            } else {
+              f.getAttribute("count") must beNull
+              f.getAttribute("tags") must beNull
+            }
+          }
+        }
+        stale.getSchema("update").getAttributeCount mustEqual 6
+
+        // creating the schema with the original feature type is still a no-op
+        ds.createSchema(sft) must not(throwAn[Exception])
+        SimpleFeatureTypes.encodeType(ds.getSchema("update"), includeUserData = true) mustEqual
+            SimpleFeatureTypes.encodeType(update, includeUserData = true)
+        // but not with an incompatible feature type, or a newer version of the feature type
+        ds.createSchema(updated(sft, "name:String,age:Long,dtg:Date,*geom:Point:srid=4326")) must throwAn[IllegalArgumentException]
+        ds.createSchema(updated(sft, s"$updatedSpec,extra:String")) must throwAn[IllegalArgumentException]
+        ds.createSchema(updated(sft, spec, Map(StagingConfig.SortKey -> "name"))) must throwAn[IllegalArgumentException]
+      } finally {
+        stale.dispose()
+      }
+
+      // an update without any changes keeps the sort as it was originally specified, even if it is not normalized
+      val noop = createType("update-noop", userData = Map(StagingConfig.SortKey -> "strConcat( name, 'a' )"))
+      ds.updateSchema("update-noop", noop)
+      SimpleFeatureTypes.encodeType(ds.getSchema("update-noop"), includeUserData = true) mustEqual
+          SimpleFeatureTypes.encodeType(noop, includeUserData = true)
+      ds.updateSchema("update-noop", updated(noop, "title:String,age:Int,dtg:Date,*geom:Point:srid=4326"))
+      ds.getSchema("update-noop").getUserData.get(StagingConfig.SortKey) mustEqual "strConcat(title,'a')"
+    }
+
+    "not allow incompatible schema updates" in {
+      val sft = createType("incompatible", userData = Map(StagingConfig.DurabilityKey -> "sync"))
+      def update(spec: String = spec, userData: Map[String, String] = Map.empty): Unit =
+        ds.updateSchema("incompatible", updated(sft, spec, userData))
+
+      // removing attributes
+      update("name:String,dtg:Date,*geom:Point:srid=4326") must throwAn[UnsupportedOperationException]
+      // re-ordering attributes
+      update("age:Int,name:String,dtg:Date,*geom:Point:srid=4326") must throwAn[UnsupportedOperationException]
+      // changing attribute types
+      update("name:String,age:Long,dtg:Date,*geom:Point:srid=4326") must throwAn[UnsupportedOperationException]
+      update("name:String,age:Int,dtg:Date,*geom:Geometry:srid=4326") must throwAn[UnsupportedOperationException]
+      // changing how attributes are serialized
+      update("name:String:json=true,age:Int,dtg:Date,*geom:Point:srid=4326") must throwAn[UnsupportedOperationException]
+      update("name:String,age:Int,dtg:Date,*geom:Point:srid=4326:precision=6") must throwAn[UnsupportedOperationException]
+      // renaming an attribute used for partitioning
+      update("name:String,age:Int,date:Date,*geom:Point:srid=4326") must throwAn[UnsupportedOperationException]
+      update("name:String,age:Int,date:Date,*geom:Point:srid=4326", Map("geomesa.index.dtg" -> "date")) must
+          throwAn[UnsupportedOperationException]
+      // changing the configuration
+      update(userData = Map(StagingConfig.SchemeKey -> "hourly")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.SchemeKey -> "daily,z2:bits=4")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.SortKey -> "name")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.SortKey -> "")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.DurabilityKey -> "async")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.CompressionKey -> "pglz")) must throwAn[UnsupportedOperationException]
+      update(userData = Map(StagingConfig.TablespaceKey -> "missing")) must throwAn[IllegalArgumentException]
+      // renaming the feature type
+      val renamed = SimpleFeatureTypes.createType("renamed", spec)
+      renamed.getUserData.putAll(sft.getUserData)
+      ds.updateSchema("incompatible", renamed) must throwAn[UnsupportedOperationException]
+      ds.getSchema("renamed") must beNull
+      // schema doesn't exist
+      ds.updateSchema("missing", sft) must throwAn[IllegalArgumentException]
+
+      SimpleFeatureTypes.encodeType(ds.getSchema("incompatible"), includeUserData = true) mustEqual
+          SimpleFeatureTypes.encodeType(sft, includeUserData = true)
+
+      // any configuration that isn't specified keeps its existing value
+      // note: the update doesn't have any user data, including the default date used by the partition scheme
+      val builder = new SimpleFeatureTypeBuilder()
+      builder.init(sft)
+      builder.add("extra", classOf[String])
+      ds.updateSchema("incompatible", builder.buildFeatureType())
+      val extended = ds.getSchema("incompatible")
+      extended.getAttributeCount mustEqual 5
+      extended.getUserData.get(StagingConfig.SchemeKey) mustEqual "days:attribute=dtg"
+      foreach(Seq(StagingConfig.SortKey, StagingConfig.DurabilityKey, StagingConfig.CompressionKey)) { key =>
+        extended.getUserData.get(key) mustEqual sft.getUserData.get(key)
+      }
+      write(extended, features(extended, 0 until 10))
+      ds.getPartitions("incompatible") must haveLength(2)
+    }
+
+    "support tablespaces" in {
+      val mkdir = container.execInContainer("sh", "-c", "mkdir -p /tmp/staging_ts && chown postgres:postgres /tmp/staging_ts")
+      mkdir.getExitCode mustEqual 0
+      withConnection { cx =>
+        WithClose(cx.createStatement())(_.execute("CREATE TABLESPACE staging_ts LOCATION '/tmp/staging_ts'"))
+      }
+      // note: null indicates the default tablespace
+      def tablespace(table: String): String =
+        queryString(s"SELECT t.spcname FROM pg_class c JOIN pg_tablespace t ON t.oid = c.reltablespace WHERE c.relname = '$table'")
+      def active(typeName: String, day: String): String =
+        ds.getPartitions(typeName).find(p => !p.isSealed && partitionValues(p.partition) == day).map(_.table).orNull
+
+      // the tablespace must exist
+      createType("tablespace", userData = Map(StagingConfig.TablespaceKey -> "missing")) must throwAn[IllegalArgumentException]
+      // the global tablespace is reserved for system catalogs
+      createType("tablespace", userData = Map(StagingConfig.TablespaceKey -> "pg_global")) must throwAn[IllegalArgumentException]
+      ds.getSchema("tablespace") must beNull
+
+      val sft = createType("tablespace", userData = Map(StagingConfig.TablespaceKey -> "staging_ts"))
+      sft.getUserData.get(StagingConfig.TablespaceKey) mustEqual "staging_ts"
+      write(sft, features(sft, 0 until 10))
+      val day1 = partition("tablespace", "2026-01-01")
+      val tables = Seq("2026-01-01", "2026-01-02").map(active("tablespace", _))
+      foreach(tables)(tablespace(_) mustEqual "staging_ts")
+
+      // changing the tablespace only affects new tables
+      ds.updateSchema("tablespace", updated(sft, spec, Map(StagingConfig.TablespaceKey -> "")))
+      ds.seal("tablespace", day1) must beSome(tables.head)
+      write(sft, features(sft, 10 until 20))
+      active("tablespace", "2026-01-01") must not(beOneOf(tables.head, null))
+      tablespace(active("tablespace", "2026-01-01")) must beNull
+      active("tablespace", "2026-01-02") mustEqual tables.last
+      tablespace(tables.last) mustEqual "staging_ts"
+      read("tablespace", day1) must haveLength(5)
+      ds.drop("tablespace", day1, tables.head) must beTrue
+
+      ds.updateSchema("tablespace", updated(sft, spec, Map(StagingConfig.TablespaceKey -> "staging_ts")))
+      ds.getSchema("tablespace").getUserData.get(StagingConfig.TablespaceKey) mustEqual "staging_ts"
+      ds.seal("tablespace", day1) must beSome
+      write(sft, features(sft, 20 until 30))
+      tablespace(active("tablespace", "2026-01-01")) mustEqual "staging_ts"
+    }
+
     "not process parameters for other data stores" in {
       val factory = new StagingDataStoreFactory()
       factory.canProcess(params.asJava) must beTrue
@@ -617,7 +805,6 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       ds.getFeatureReader(new Query("unsupported"), Transaction.AUTO_COMMIT) must throwAn[UnsupportedOperationException]
       ds.getFeatureSource("unsupported").getFeatures must throwAn[UnsupportedOperationException]
       ds.getFeatureWriter("unsupported", Transaction.AUTO_COMMIT) must throwAn[UnsupportedOperationException]
-      ds.updateSchema("unsupported", ds.getSchema("unsupported")) must throwAn[UnsupportedOperationException]
       ds.getFeatureSource("missing") must throwAn[IllegalArgumentException]
     }
 
