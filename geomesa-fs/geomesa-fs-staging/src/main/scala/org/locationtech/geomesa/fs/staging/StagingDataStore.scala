@@ -67,6 +67,8 @@ class StagingDataStore(
 
   // cached configs, along with the spec that they were loaded from
   private val configs = new ConcurrentHashMap[String, (String, StagingConfig)]()
+  // per-type locks for modifying the cached configs
+  private val configLocks = new ConcurrentHashMap[String, AnyRef]()
 
   // partition management
 
@@ -284,7 +286,7 @@ class StagingDataStore(
         }
       }
     }
-    configs.remove(typeName)
+    invalidate(typeName)
   }
 
   override def getTypeNames: Array[String] = {
@@ -342,7 +344,7 @@ class StagingDataStore(
         }
       }
     } finally {
-      configs.remove(typeName)
+      invalidate(typeName)
     }
   }
 
@@ -395,7 +397,7 @@ class StagingDataStore(
         }
       }
     } finally {
-      configs.remove(typeName)
+      invalidate(typeName)
     }
   }
 
@@ -454,17 +456,27 @@ class StagingDataStore(
 
   // loads the current config for a feature type from the database, and caches it
   private def loadConfig(cx: Connection, typeName: String): Option[StagingConfig] = {
-    // note: the spec is loaded inside the cache update, so that the load is atomic with respect to the cache being
+    // note: the spec is loaded while holding the lock, so that the load is atomic with respect to the cache being
     // invalidated - otherwise, a spec that was loaded before a schema update could be cached after the update
-    val result = configs.compute(typeName, (_, cached) => {
+    configLock(typeName).synchronized {
       loadSpec(cx, typeName) match {
-        case None => null
-        case Some(spec) if cached != null && cached._1 == spec => cached
-        case Some(spec) => spec -> StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+        case None => configs.remove(typeName); None
+        case Some(spec) =>
+          val cached = configs.get(typeName)
+          if (cached != null && cached._1 == spec) { Some(cached._2) } else {
+            val config = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+            configs.put(typeName, spec -> config)
+            Some(config)
+          }
       }
-    })
-    Option(result).map(_._2)
+    }
   }
+
+  // removes any cached config for a feature type
+  private def invalidate(typeName: String): Unit = configLock(typeName).synchronized(configs.remove(typeName))
+
+  // note: we use a lock per type, so that a slow database call only blocks operations on the same type
+  private def configLock(typeName: String): AnyRef = configLocks.computeIfAbsent(typeName, _ => new Object())
 
   private def loadSpec(cx: Connection, typeName: String): Option[String] = {
     WithClose(cx.prepareStatement(sql.spec)) { statement =>

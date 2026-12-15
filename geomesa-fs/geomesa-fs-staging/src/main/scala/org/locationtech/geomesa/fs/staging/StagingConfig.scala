@@ -22,8 +22,7 @@ import org.locationtech.geomesa.fs.staging.StagingConfig.SortConfig
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionScheme.TemporalScheme
 import org.locationtech.geomesa.fs.storage.core.schemes.{PartitionScheme, PartitionSchemeFactory}
 import org.locationtech.geomesa.fs.storage.core.{Partition, StorageKeys}
-import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypeComparator.TypeComparison
-import org.locationtech.geomesa.utils.geotools.{SimpleFeatureTypeComparator, SimpleFeatureTypes}
+import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.locationtech.jts.geom.Point
 
 import java.time.{Instant, ZoneOffset, ZonedDateTime}
@@ -117,7 +116,8 @@ object StagingConfig {
   val TablespaceKey = "geomesa.staging.tablespace"
 
   // keys that keep their existing value in a schema update, if they aren't specified
-  private val ConfigKeys = Seq(SchemeKey, SortKey, DurabilityKey, CompressionKey, TablespaceKey)
+  // note: the partition schemes are handled separately, as they are kept in their resolved form
+  private val ConfigKeys = Seq(SortKey, DurabilityKey, CompressionKey, TablespaceKey)
 
   private val ff = CommonFactoryFinder.getFilterFactory
 
@@ -294,38 +294,30 @@ object StagingConfig {
       throw new UnsupportedOperationException(
         s"Renaming a feature type is not supported: '${previous.getTypeName}' changed to '${update.getTypeName}'")
     }
-    SimpleFeatureTypeComparator.compare(previous, update) match {
-      case TypeComparison.AttributeRemoved =>
-        throw new UnsupportedOperationException(
-          "Removing attributes is not supported - attributes may only be renamed, or added to the end of the feature type")
-
-      case TypeComparison.AttributeTypeChanged(changes) =>
-        val msg = changes.map { case (name, (from, to)) => s"$name from ${from.getName} to ${to.getName}" }
-        throw new UnsupportedOperationException(s"Changing the type of an attribute is not supported: ${msg.mkString(", ")}")
-
-      case TypeComparison.Compatible(_, _, true) =>
-        // note: a more general type may not work with the existing sort or partition schemes
-        val msg = Seq.range(0, previous.getAttributeCount).flatMap { i =>
-          val (from, to) = (previous.getDescriptor(i).getType.getBinding, update.getDescriptor(i).getType.getBinding)
-          if (from == to) { None } else { Some(s"${previous.getDescriptor(i).getLocalName} from ${from.getName} to ${to.getName}") }
-        }
-        throw new UnsupportedOperationException(s"Changing the type of an attribute is not supported: ${msg.mkString(", ")}")
-
-      case _: TypeComparison.Compatible => // ok
+    if (update.getAttributeCount < previous.getAttributeCount) {
+      throw new UnsupportedOperationException(
+        "Removing attributes is not supported - attributes may only be renamed, or added to the end of the feature type")
+    }
+    // the existing attributes, with the corresponding attributes in the update
+    val descriptors = Seq.tabulate(previous.getAttributeCount)(i => previous.getDescriptor(i) -> update.getDescriptor(i))
+    // note: this includes changing to a more general type, as that may not work with the existing sort or partition schemes
+    val types = descriptors.collect {
+      case (from, to) if from.getType.getBinding != to.getType.getBinding =>
+        s"${from.getLocalName} from ${from.getType.getBinding.getName} to ${to.getType.getBinding.getName}"
+    }
+    if (types.nonEmpty) {
+      throw new UnsupportedOperationException(s"Changing the type of an attribute is not supported: ${types.mkString(", ")}")
     }
     // verify that features that have already been written can be read with the new type
-    val incompatible = Seq.range(0, previous.getAttributeCount).filter { i =>
-      KryoFeatureSerialization.writer(previous.getDescriptor(i)) != KryoFeatureSerialization.writer(update.getDescriptor(i))
+    val serialization = descriptors.collect {
+      case (from, to) if KryoFeatureSerialization.writer(from) != KryoFeatureSerialization.writer(to) => from.getLocalName
     }
-    if (incompatible.nonEmpty) {
+    if (serialization.nonEmpty) {
       throw new UnsupportedOperationException(
-        "Changing the serialization of an attribute is not supported: " +
-            incompatible.map(previous.getDescriptor(_).getLocalName).mkString(", "))
+        s"Changing the serialization of an attribute is not supported: ${serialization.mkString(", ")}")
     }
-
-    val renames = Seq.range(0, previous.getAttributeCount).flatMap { i =>
-      val (from, to) = (previous.getDescriptor(i).getLocalName, update.getDescriptor(i).getLocalName)
-      if (from == to) { None } else { Some(from -> to) }
+    val renames = descriptors.collect {
+      case (from, to) if from.getLocalName != to.getLocalName => from.getLocalName -> to.getLocalName
     }.toMap
     // note: we check this up front, as the partition schemes can't be loaded if their attributes don't exist
     val partitioning = existing.schemes.map(_.attribute).distinct.filter(renames.contains)
@@ -346,9 +338,11 @@ object StagingConfig {
     // note: the existing schemes may have been configured without an attribute, in which case they use the default
     // date or geometry of the feature type. since those may not be the same in the update, we use the fully
     // resolved schemes, which always include the attribute
-    if (!update.getUserData.containsKey(SchemeKey)) {
+    if (!copy.getUserData.containsKey(SchemeKey)) {
       copy.getUserData.put(SchemeKey, existing.schemes.map(_.name).mkString(","))
     }
+    // note: as with the sort, an unchanged default date refers to the attribute name before it was renamed
+    previous.getDtgField.filter(copy.getDtgField.contains).flatMap(renames.get).foreach(copy.setDtgField)
     // note: an unchanged sort refers to the attribute names before they were renamed. we only replace it if
     // it's affected by the renames, so that we don't modify the sort as it was originally configured
     if (copy.getUserData.get(SortKey) == previous.getUserData.get(SortKey) &&
