@@ -720,6 +720,18 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
           SimpleFeatureTypes.encodeType(noop, includeUserData = true)
       ds.updateSchema("update-noop", updated(noop, "title:String,age:Int,dtg:Date,*geom:Point:srid=4326"))
       ds.getSchema("update-noop").getUserData.get(StagingConfig.SortKey) mustEqual "strConcat(title,'a')"
+
+      // renaming the default date, which isn't used for partitioning
+      val dates = SimpleFeatureTypes.createType("update-dtg", "name:String,dtg:Date,created:Date,*geom:Point:srid=4326")
+      dates.getUserData.put(StagingConfig.SchemeKey, "daily:attribute=created")
+      ds.createSchema(dates)
+      ds.getSchema("update-dtg").getUserData.get("geomesa.index.dtg") mustEqual "dtg"
+      ds.updateSchema("update-dtg", updated(ds.getSchema("update-dtg"), "name:String,date:Date,created:Date,*geom:Point:srid=4326"))
+      val renamed = ds.getSchema("update-dtg")
+      renamed.getUserData.get("geomesa.index.dtg") mustEqual "date"
+      // the default sort uses the default date
+      renamed.getUserData.get(StagingConfig.SortKey).toString must contain("date")
+      renamed.getUserData.get(StagingConfig.SortKey).toString must not(contain("dtg"))
     }
 
     "not allow incompatible schema updates" in {

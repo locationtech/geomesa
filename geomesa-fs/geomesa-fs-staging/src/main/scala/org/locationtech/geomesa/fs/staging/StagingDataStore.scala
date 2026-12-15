@@ -35,7 +35,6 @@ import java.sql.{Connection, SQLException}
 import java.time.Instant
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import javax.sql.DataSource
 import scala.util.control.NonFatal
 
@@ -68,8 +67,8 @@ class StagingDataStore(
 
   // cached configs, along with the spec that they were loaded from
   private val configs = new ConcurrentHashMap[String, (String, StagingConfig)]()
-  // incremented whenever a cached config is invalidated, so that we don't cache anything loaded before then
-  private val invalidations = new AtomicLong(0)
+  // per-type locks for modifying the cached configs
+  private val configLocks = new ConcurrentHashMap[String, AnyRef]()
 
   // partition management
 
@@ -155,26 +154,29 @@ class StagingDataStore(
     var autoCommit: Option[Boolean] = None
     var copy: PGCopyInputStream = null
     try {
-      val generation = invalidations.get()
       // note: we can't use a cached config, as the schema may have been updated by another process, and we can't
       // read features that were written with attributes that we don't know about. since nothing can be written
-      // to the table once it's sealed, the current schema will have all the attributes of any features in it
-      val (spec, table) = try {
-        WithClose(cx.prepareStatement(sql.sealedTableAndSpec)) { statement =>
-          statement.setString(1, partition.toString)
-          statement.setString(2, typeName)
-          WithClose(statement.executeQuery()) { rs =>
-            if (rs.next()) { (rs.getString(1), rs.getString(2)) } else { throw missing(typeName) }
+      // to the table once it's sealed, the current schema will have all the attributes of any features in it.
+      // the spec is loaded along with the sealed table, while holding the config lock - see `loadConfig`
+      val (config, table) = configLock(typeName).synchronized {
+        val result = try {
+          WithClose(cx.prepareStatement(sql.sealedTableAndSpec)) { statement =>
+            statement.setString(1, partition.toString)
+            statement.setString(2, typeName)
+            WithClose(statement.executeQuery())(rs => if (rs.next()) { Some(rs.getString(1) -> rs.getString(2)) } else { None })
           }
+        } catch {
+          // the shared tables haven't been created
+          case e: SQLException if e.getSQLState == StagingSql.UndefinedTable => None
         }
-      } catch {
-        // the shared tables haven't been created
-        case e: SQLException if e.getSQLState == StagingSql.UndefinedTable => throw missing(typeName)
+        result match {
+          case None => configs.remove(typeName); throw missing(typeName)
+          case Some((spec, table)) => (cacheConfig(typeName, spec), table)
+        }
       }
       if (table == null) {
         throw new IllegalArgumentException(s"Partition $partition of '$typeName' has not been sealed")
       }
-      val config = cacheConfig(typeName, spec, generation)
       autoCommit = Some(cx.getAutoCommit)
       cx.setAutoCommit(false)
       exportWorkMem.foreach { mem =>
@@ -470,42 +472,32 @@ class StagingDataStore(
 
   // loads the current config for a feature type from the database, and caches it
   private def loadConfig(cx: Connection, typeName: String): Option[StagingConfig] = {
-    val generation = invalidations.get()
-    val spec = loadSpec(cx, typeName)
-    if (spec.isEmpty) {
-      configs.remove(typeName)
+    // note: the spec is loaded while holding the lock, so that the load is atomic with respect to the cache being
+    // invalidated - otherwise, a spec that was loaded before a schema update could be cached after the update
+    configLock(typeName).synchronized {
+      loadSpec(cx, typeName) match {
+        case None => configs.remove(typeName); None
+        case Some(spec) => Some(cacheConfig(typeName, spec))
+      }
     }
-    spec.map(cacheConfig(typeName, _, generation))
   }
 
-  /**
-   * Gets the config for a spec that was loaded from the database, and caches it.
-   *
-   * The config is not cached if the cache has been invalidated since the spec was loaded, as otherwise a spec
-   * that was loaded before a schema update could be cached after the update. Note that the spec is loaded
-   * outside of the cache update, so that we don't hold a lock on the cache during a database call.
-   *
-   * @param typeName feature type name
-   * @param spec spec loaded from the database
-   * @param generation value of `invalidations` from before the spec was loaded
-   * @return
-   */
-  private def cacheConfig(typeName: String, spec: String, generation: Long): StagingConfig = {
+  // gets the config for a spec that was just loaded from the database, and caches it
+  // note: the spec must be loaded and cached while holding the config lock for the type, see `loadConfig`
+  private def cacheConfig(typeName: String, spec: String): StagingConfig = {
     val cached = configs.get(typeName)
     if (cached != null && cached._1 == spec) { cached._2 } else {
-      val loaded = spec -> StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
-      // note: the check is made inside the cache update, so that it's atomic with respect to `invalidate`
-      configs.compute(typeName, (_, current) => if (invalidations.get() == generation) { loaded } else { current })
-      loaded._2
+      val config = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+      configs.put(typeName, spec -> config)
+      config
     }
   }
 
-  // invalidates the cached config for a feature type
-  private def invalidate(typeName: String): Unit = {
-    // note: the order is important, see `cacheConfig`
-    invalidations.incrementAndGet()
-    configs.remove(typeName)
-  }
+  // removes any cached config for a feature type
+  private def invalidate(typeName: String): Unit = configLock(typeName).synchronized(configs.remove(typeName))
+
+  // note: we use a lock per type, so that a slow database call only blocks operations on the same type
+  private def configLock(typeName: String): AnyRef = configLocks.computeIfAbsent(typeName, _ => new Object())
 
   private def loadSpec(cx: Connection, typeName: String): Option[String] = {
     WithClose(cx.prepareStatement(sql.spec)) { statement =>
