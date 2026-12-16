@@ -69,6 +69,8 @@ class StagingSql(val schema: String) {
        |  tablespace text,
        |  created timestamp with time zone NOT NULL DEFAULT now()
        |);""".stripMargin,
+    // added in version 2 - a null value is the original storage, 'external'
+    s"ALTER TABLE $schemasTable ADD COLUMN IF NOT EXISTS storage text;",
     s"""CREATE TABLE IF NOT EXISTS $tablesTable (
        |  type_name text NOT NULL,
        |  partition text NOT NULL,
@@ -139,6 +141,7 @@ class StagingSql(val schema: String) {
        |      v_logged boolean;
        |      v_compression text;
        |      v_tablespace text;
+       |      v_storage text;
        |      v_partition text := $normalize(p_partition);
        |    BEGIN
        |      PERFORM pg_advisory_xact_lock_shared($lockId(p_type, NULL));
@@ -151,8 +154,8 @@ class StagingSql(val schema: String) {
        |        SELECT t.table_name INTO result FROM $tablesTable t
        |          WHERE t.type_name = p_type AND t.partition = v_partition AND t.state = '$Active';
        |        IF result IS NULL THEN
-       |          SELECT s.sort_type, s.logged, s.compression, s.tablespace
-       |            INTO v_sort_type, v_logged, v_compression, v_tablespace
+       |          SELECT s.sort_type, s.logged, s.compression, s.tablespace, s.storage
+       |            INTO v_sort_type, v_logged, v_compression, v_tablespace, v_storage
        |            FROM $schemasTable s WHERE s.type_name = p_type;
        |          IF NOT FOUND THEN
        |            RAISE EXCEPTION 'Feature type % does not exist', p_type USING ERRCODE = 'undefined_object';
@@ -166,7 +169,18 @@ class StagingSql(val schema: String) {
        |              || ' WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)%s',
        |            CASE WHEN v_logged THEN '' ELSE 'UNLOGGED' END, ${literal(schema)}, result, v_sort_type,
        |            CASE WHEN v_tablespace IS NULL THEN '' ELSE format(' TABLESPACE %I', v_tablespace) END);
-       |          IF v_compression = 'none' THEN
+       |          IF v_storage = '$Inline' THEN
+       |            -- storage 'main' keeps a value in the row until the row doesn't fit in a page, and the largest
+       |            -- tuple target stops a row from being split up before then
+       |            EXECUTE format('ALTER TABLE %I.%I SET (toast_tuple_target = 8160)', ${literal(schema)}, result);
+       |            IF v_compression = 'none' THEN
+       |              -- note: an uncompressed value is only possible out of line, so a value that doesn't fit in
+       |              -- a row is compressed with the default method before it is moved out
+       |              EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE MAIN', ${literal(schema)}, result);
+       |            ELSE
+       |              EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE MAIN, ALTER COLUMN data SET COMPRESSION %s', ${literal(schema)}, result, v_compression);
+       |            END IF;
+       |          ELSIF v_compression = 'none' THEN
        |            -- storage 'external' skips compression of large values
        |            EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE EXTERNAL', ${literal(schema)}, result);
        |          ELSE
@@ -352,9 +366,10 @@ class StagingSql(val schema: String) {
   val specForUpdate: String = s"SELECT spec FROM $schemasTable WHERE type_name = ? FOR UPDATE;"
 
   /**
-   * Statement to update a feature type. Parameters are the spec, the tablespace and the feature type name
+   * Statement to update a feature type. Parameters are the spec, the tablespace, the storage and the feature
+   * type name
    */
-  val updateSpec: String = s"UPDATE $schemasTable SET spec = ?, tablespace = ? WHERE type_name = ?;"
+  val updateSpec: String = s"UPDATE $schemasTable SET spec = ?, tablespace = ?, storage = ? WHERE type_name = ?;"
 
   /**
    * Statement to verify that a compression type is supported by the database, by creating a temporary table
@@ -400,7 +415,9 @@ object StagingSql {
 
   // version of the shared tables, views and functions - this must be incremented whenever the statements
   // returned by `StagingSql.create` are changed, or the changes will not be applied to existing databases
-  val Version = 1
+  val Version = 2
+
+  val Inline = "inline"
 
   val Active = "active"
   val Sealed = "sealed"

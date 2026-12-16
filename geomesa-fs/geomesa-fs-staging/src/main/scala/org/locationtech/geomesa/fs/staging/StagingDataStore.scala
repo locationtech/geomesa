@@ -231,8 +231,8 @@ class StagingDataStore(
     StagingSql.transaction(dataSource) { cx =>
       ensureInfrastructure(cx)
       val insert =
-        s"""INSERT INTO ${sql.schemasTable} (type_name, spec, sort_type, logged, compression, tablespace)
-           |  VALUES (?, ?, ?, ?, ?, ?)
+        s"""INSERT INTO ${sql.schemasTable} (type_name, spec, sort_type, logged, compression, tablespace, storage)
+           |  VALUES (?, ?, ?, ?, ?, ?, ?)
            |  ON CONFLICT (type_name) DO NOTHING;""".stripMargin
       val created = WithClose(cx.prepareStatement(insert)) { statement =>
         statement.setString(1, typeName)
@@ -241,6 +241,7 @@ class StagingDataStore(
         statement.setBoolean(4, logged)
         statement.setString(5, config.compression.toString)
         statement.setString(6, config.tablespace.orNull)
+        statement.setString(7, config.storage.toString)
         statement.executeUpdate() > 0
       }
       if (created) {
@@ -346,7 +347,7 @@ class StagingDataStore(
    *
    *  - attributes may be appended to the end of the feature type
    *  - attributes may be renamed, other than the attributes that are used for partitioning
-   *  - the tablespace may be changed, which only affects new tables
+   *  - the tablespace and the storage may be changed, which only affects new tables
    *  - user data that isn't used by the staging store may be changed
    *
    * Any staging configuration that isn't specified in the updated feature type will keep its existing value.
@@ -381,7 +382,8 @@ class StagingDataStore(
           WithClose(cx.prepareStatement(sql.updateSpec)) { statement =>
             statement.setString(1, updated)
             statement.setString(2, config.tablespace.orNull)
-            statement.setString(3, typeName)
+            statement.setString(3, config.storage.toString)
+            statement.setString(4, typeName)
             statement.executeUpdate()
           }
         }

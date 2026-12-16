@@ -847,6 +847,66 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       tablespace(active("tablespace", "2026-01-01")) mustEqual "staging_ts"
     }
 
+    "support storing features inline" in {
+      // note: storage is 'e' for external and 'm' for main, and the toast options are null by default
+      def storage(table: String): String =
+        queryString(s"SELECT a.attstorage::text FROM pg_attribute a WHERE a.attrelid = '$table'::regclass AND a.attname = 'data'")
+      def options(table: String): String =
+        queryString(s"SELECT array_to_string(c.reloptions, ',') FROM pg_class c WHERE c.oid = '$table'::regclass")
+      def toastSize(table: String): String =
+        queryString(s"SELECT pg_relation_size(c.reltoastrelid)::text FROM pg_class c WHERE c.oid = '$table'::regclass")
+      def active(typeName: String, day: String): String =
+        ds.getPartitions(typeName).find(p => !p.isSealed && partitionValues(p.partition) == day).map(_.table).orNull
+
+      createType("storage", userData = Map(StagingConfig.StorageKey -> "nowhere")) must throwAn[IllegalArgumentException]
+      ds.getSchema("storage") must beNull
+
+      // features of about 3kB, which are moved out of a row by default
+      val large = "name:String,payload:String,dtg:Date,*geom:Point:srid=4326"
+      def big(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+        val payload = new scala.util.Random(i).alphanumeric.take(3000).mkString
+        ScalaSimpleFeature.create(sft, s"big$i", s"name$i", payload, "2026-01-01T00:00:00.000Z", "POINT (0 0)")
+      }
+
+      // the default is external
+      val sft = createType("storage", large)
+      sft.getUserData.get(StagingConfig.StorageKey) mustEqual "external"
+      write(sft, big(sft, 0 until 20))
+      val day = partition("storage", "2026-01-01")
+      val external = active("storage", "2026-01-01")
+      storage(external) mustEqual "e"
+      toastSize(external).toLong must beGreaterThan(0L)
+
+      // changing the storage only affects new tables
+      ds.updateSchema("storage", updated(sft, large, Map(StagingConfig.StorageKey -> "inline")))
+      ds.getSchema("storage").getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      ds.seal("storage", day) must beSome(external)
+      write(sft, big(sft, 20 until 40))
+      val inline = active("storage", "2026-01-01")
+      inline must not(beOneOf(external, null))
+      storage(external) mustEqual "e"
+      storage(inline) mustEqual "m"
+      options(inline) must contain("toast_tuple_target=8160")
+      toastSize(inline) mustEqual "0"
+      // both are read back the same
+      read("storage", day).map(_.getID) must containTheSameElementsAs((0 until 20).map(i => s"big$i"))
+      ds.drop("storage", day, external) must beTrue
+      ds.seal("storage", day) must beSome(inline)
+      val reread = read("storage", day)
+      reread.map(_.getID) must containTheSameElementsAs((20 until 40).map(i => s"big$i"))
+      foreach(reread)(f => f.getAttribute("payload").asInstanceOf[String] must haveLength(3000))
+
+      // a schema created with inline storage, compressed
+      val compressed =
+        createType("storagepglz", large, Map(StagingConfig.StorageKey -> "INLINE", StagingConfig.CompressionKey -> "pglz"))
+      compressed.getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      write(compressed, big(compressed, 0 until 20))
+      storage(active("storagepglz", "2026-01-01")) mustEqual "m"
+      val compressedDay = partition("storagepglz", "2026-01-01")
+      ds.seal("storagepglz", compressedDay) must beSome
+      read("storagepglz", compressedDay) must haveLength(20)
+    }
+
     "not process parameters for other data stores" in {
       val factory = new StagingDataStoreFactory()
       factory.canProcess(params.asJava) must beTrue
