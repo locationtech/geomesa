@@ -18,7 +18,6 @@ import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.locationtech.geomesa.security.SecurityUtils;
 
@@ -52,8 +51,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The one exception — countsMatchIteration — verifies that getCount() and manual
  * iteration produce the same result for a partially-cleared (full-auth) set,
  * which is the primary correctness invariant for the filtering stack.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
 class VisibilityCheck {
 
     private static final String TABLE = "observations";

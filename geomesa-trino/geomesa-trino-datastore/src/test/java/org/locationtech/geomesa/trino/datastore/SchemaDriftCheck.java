@@ -18,7 +18,6 @@ import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -38,8 +37,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>DDL goes through the stock {@code iceberg} catalog (the spatial connector
  * is read-only); reads go through {@code spatial_iceberg}.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
 class SchemaDriftCheck {
 
     private static final String TABLE = "schema_drift_it";

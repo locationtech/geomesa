@@ -130,7 +130,6 @@
         <specs2.version>4.23.0</specs2.version>
         <junit.version>4.13.2</junit.version>
         <junit.jupiter.version>5.12.2</junit.jupiter.version> <!-- geomesa-trino test discovery requires 5.12+ -->
-        <junit.platform.version>1.12.2</junit.platform.version> <!-- needs to correspond to junit.jupiter.version -->
         <testcontainers.version>2.0.5</testcontainers.version>
         <testcontainers.accumulo.version>1.6.0</testcontainers.accumulo.version>
         <testcontainers.hbase.version>1.2.0</testcontainers.hbase.version>

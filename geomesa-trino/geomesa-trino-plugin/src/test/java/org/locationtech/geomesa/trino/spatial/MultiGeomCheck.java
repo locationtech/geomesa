@@ -10,7 +10,6 @@ package org.locationtech.geomesa.trino.spatial;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.*;
@@ -23,9 +22,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * center (Z2-partitioned) and ellipse (XZ2-partitioned) geometry columns.
  * Skips (JUnit assumption) when Trino is unreachable or the table is absent.
  *
- * Not run as part of the maven build; see the junit-platform-console dependency in the module pom (matching Z2PruningCheck).
+ * Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
 class MultiGeomCheck {
 
     private static final String JDBC_URL =

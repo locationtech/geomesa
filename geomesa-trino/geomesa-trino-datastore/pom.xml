@@ -100,6 +100,12 @@
             <artifactId>junit-jupiter</artifactId>
         </dependency>
         <dependency>
+            <!-- used to run the *Check classes, see the trino-checks profile in the parent pom -->
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-console</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
         </dependency>
@@ -166,7 +172,6 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <configuration>
-                        <excludedGroups>integration</excludedGroups>
                         <systemPropertyVariables>
                             <!-- TODO would be nice to not have two props, plus when changing scala versions we'll have to update this -->
                             <trino.plugin.path.2.12>${org.locationtech.geomesa:geomesa-trino-plugin_2.12:zip}</trino.plugin.path.2.12>

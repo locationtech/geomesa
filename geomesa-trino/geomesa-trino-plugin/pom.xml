@@ -261,6 +261,12 @@
             <artifactId>junit-jupiter</artifactId>
         </dependency>
         <dependency>
+            <!-- used to run the *Check classes, see the trino-checks profile in the parent pom -->
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-console</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
         </dependency>
@@ -318,7 +324,6 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <configuration>
-                        <excludedGroups>integration</excludedGroups>
                         <jdkToolchain>
                             <version>${jdk.version}</version>
                         </jdkToolchain>

@@ -36,8 +36,14 @@
             </modules>
         </profile>
         <profile>
-            <!-- configures exec:java to run the *Check test classes, see below -->
+            <!-- configures exec:exec to run the *Check test classes, see below -->
             <id>trino-checks</id>
+            <properties>
+                <!-- junit console launcher args - by default, runs all the checks in the module -->
+                <trino.check.args>--scan-classpath ${project.build.testOutputDirectory} --include-classname .*Check</trino.check.args>
+                <!-- additional jvm args for the checks, e.g. system properties -->
+                <trino.check.jvmargs/>
+            </properties>
             <build>
                 <pluginManagement>
                     <plugins>
@@ -45,46 +51,28 @@
                             <!--
                               the *Check test classes in the datastore and plugin modules are not run by the maven build (surefire or
                               failsafe) - they require an external trino instance at localhost:8080 with the plugin loaded and demo
-                              tables ingested. run them through an IDE, or with the junit console launcher configured here:
+                              tables ingested. run them through an IDE, or with the junit console launcher (a test dependency of
+                              those modules) configured here:
 
-                                mvn test-compile exec:java -Ptrino-checks -pl geomesa-trino/geomesa-trino-datastore \
-                                  -Dexec.args="execute -c org.locationtech.geomesa.trino.datastore.TrinoDataStoreCheck"
+                                mvn test-compile exec:exec -Ptrino-checks -pl geomesa-trino/geomesa-trino-datastore
+
+                              to run a single class, and/or pass system properties to the checks:
+
+                                mvn test-compile exec:exec -Ptrino-checks -pl geomesa-trino/geomesa-trino-datastore \
+                                  -Dtrino.check.args="-c org.locationtech.geomesa.trino.datastore.TrinoDataStoreCheck" \
+                                  -Dtrino.check.jvmargs="-Dgeomesa.it.auths.partial=basic"
+
+                              the checks run in a forked jvm with the same jvm args as the surefire tests, using the jdk that
+                              is running maven (which the enforcer plugin restricts to ${jdk.version})
                             -->
                             <groupId>org.codehaus.mojo</groupId>
                             <artifactId>exec-maven-plugin</artifactId>
                             <configuration>
-                                <mainClass>org.junit.platform.console.ConsoleLauncher</mainClass>
+                                <executable>${java.home}/bin/java</executable>
                                 <classpathScope>test</classpathScope>
-                                <includePluginDependencies>true</includePluginDependencies>
+                                <!-- note: setting this here means that -Dexec.args is ignored -->
+                                <commandlineArgs>${maven.test.jvmargs} ${trino.check.jvmargs} -cp %classpath org.junit.platform.console.ConsoleLauncher execute ${trino.check.args}</commandlineArgs>
                             </configuration>
-                            <dependencies>
-                                <!-- the platform artifacts are all listed so that they resolve to the same version -->
-                                <dependency>
-                                    <groupId>org.junit.platform</groupId>
-                                    <artifactId>junit-platform-console</artifactId>
-                                    <version>${junit.platform.version}</version>
-                                </dependency>
-                                <dependency>
-                                    <groupId>org.junit.platform</groupId>
-                                    <artifactId>junit-platform-launcher</artifactId>
-                                    <version>${junit.platform.version}</version>
-                                </dependency>
-                                <dependency>
-                                    <groupId>org.junit.platform</groupId>
-                                    <artifactId>junit-platform-reporting</artifactId>
-                                    <version>${junit.platform.version}</version>
-                                </dependency>
-                                <dependency>
-                                    <groupId>org.junit.platform</groupId>
-                                    <artifactId>junit-platform-engine</artifactId>
-                                    <version>${junit.platform.version}</version>
-                                </dependency>
-                                <dependency>
-                                    <groupId>org.junit.platform</groupId>
-                                    <artifactId>junit-platform-commons</artifactId>
-                                    <version>${junit.platform.version}</version>
-                                </dependency>
-                            </dependencies>
                         </plugin>
                     </plugins>
                 </pluginManagement>
