@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Read-only semantic parity test; supply -Dgeomesa.it.trino.url=jdbc:trino://host:port?user=user. */
 @Tag("integration")
-class VariantPrefilterIT {
+class VariantPrefilterCheck {
     @Test
     void prefilterAndResidualPreserveGeoToolsEqualityAcrossJsonTypes() throws Exception {
         String url = System.getProperty("geomesa.it.trino.url");

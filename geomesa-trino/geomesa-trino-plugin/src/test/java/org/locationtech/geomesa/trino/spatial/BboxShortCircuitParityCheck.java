@@ -46,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * local file auth-mapping (user {@code geomesa} → full ladder; {@code public} → partial tier).
  */
 @Tag("integration")
-class BboxShortCircuitParityIT {
+class BboxShortCircuitParityCheck {
 
     private static final String SPATIAL = "jdbc:trino://localhost:8080/spatial_iceberg";
     private static final String PLAIN   = "jdbc:trino://localhost:8080/iceberg";

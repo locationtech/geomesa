@@ -37,7 +37,7 @@ import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Tag("integration")
-class TrinoDataStoreIT {
+class TrinoDataStoreCheck {
 
     private static DataStore ds;
     private static final FilterFactory FF = CommonFactoryFinder.getFilterFactory();

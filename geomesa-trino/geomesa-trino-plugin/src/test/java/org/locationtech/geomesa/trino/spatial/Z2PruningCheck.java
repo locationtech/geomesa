@@ -19,8 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Integration test: requires a running Trino at localhost:8080 with the plugin
- * loaded and a spatial_iceberg catalog configured. Skipped by default; run with
- * -DskipITs=false.
+ * loaded and a spatial_iceberg catalog configured. Not run as part of the maven
+ * build; see the junit-platform-console dependency in the module pom.
  *
  * Pre-conditions — the following demo tables must be ingested:
  *   - spatial.regions (XZ2), required by the regions* tests
@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   tests it can and skips the rest.
  */
 @Tag("integration")
-class Z2PruningIT {
+class Z2PruningCheck {
 
     private static final String TRINO_JDBC_URL =
         "jdbc:trino://localhost:8080/spatial_iceberg?user=admin";

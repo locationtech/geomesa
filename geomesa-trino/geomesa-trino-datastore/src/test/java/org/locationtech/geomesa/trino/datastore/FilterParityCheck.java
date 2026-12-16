@@ -84,7 +84,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * </ul>
  */
 @Tag("integration")
-class FilterParityIT {
+class FilterParityCheck {
 
     /** Window sizing: grow/shrink the discovery bbox until the feature count
      *  lands in this range — big enough to exercise every predicate, small

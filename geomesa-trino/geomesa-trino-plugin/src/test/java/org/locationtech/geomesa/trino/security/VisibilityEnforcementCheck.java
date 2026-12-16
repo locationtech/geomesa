@@ -37,10 +37,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Local Trino has no authentication, so the JDBC {@code user} property sets the
  * session identity. Assertions are monotonic inequalities (robust to row-count
- * variation), mirroring the datastore VisibilityIT.
+ * variation), mirroring the datastore VisibilityCheck.
  */
 @Tag("integration")
-class VisibilityEnforcementIT {
+class VisibilityEnforcementCheck {
 
     private static final String SPATIAL = "jdbc:trino://localhost:8080/spatial_iceberg";
     private static final String PLAIN   = "jdbc:trino://localhost:8080/iceberg";

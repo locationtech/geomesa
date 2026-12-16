@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * is read-only); reads go through {@code spatial_iceberg}.
  */
 @Tag("integration")
-class SchemaDriftIT {
+class SchemaDriftCheck {
 
     private static final String TABLE = "schema_drift_it";
     private static final String DDL_URL = "jdbc:trino://localhost:8080/iceberg/spatial";
@@ -68,7 +68,7 @@ class SchemaDriftIT {
 
         // The marked row's visibility and the store's auths are configurable so the
         // test runs against any deployment's token scheme (same properties as
-        // VisibilityIT). The Trino-layer access control also filters this catalog
+        // VisibilityCheck). The Trino-layer access control also filters this catalog
         // using the deployment's auth mapping for the connecting service user, so
         // the partial token must be one that mapping covers.
         String partial = System.getProperty("geomesa.it.auths.partial", "basic");

@@ -18,15 +18,15 @@ import java.sql.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Multi-geometry-column IT. Requires a running Trino at localhost:8080 with the
+ * Multi-geometry-column check. Requires a running Trino at localhost:8080 with the
  * plugin loaded and the demo table spatial.observations_2geom ingested, with
  * center (Z2-partitioned) and ellipse (XZ2-partitioned) geometry columns.
  * Skips (JUnit assumption) when Trino is unreachable or the table is absent.
  *
- * Skipped by default; run with -DskipITs=false (matching Z2PruningIT).
+ * Not run as part of the maven build; see the junit-platform-console dependency in the module pom (matching Z2PruningCheck).
  */
 @Tag("integration")
-class MultiGeomIT {
+class MultiGeomCheck {
 
     private static final String JDBC_URL =
         "jdbc:trino://localhost:8080/spatial_iceberg?user=admin";
@@ -123,7 +123,7 @@ class MultiGeomIT {
 
     @Test
     void countMatchesUnprunedBaseline() throws SQLException {
-        // Same correctness cross-check as Z2PruningIT.regionsCountMatchesUnprunedBaseline,
+        // Same correctness cross-check as Z2PruningCheck.regionsCountMatchesUnprunedBaseline,
         // but with predicates on TWO geom columns. The spatial_iceberg side prunes via
         // both partitions; the iceberg (baseline) side scans every row. Counts must match.
         String centerPolygon  = "POLYGON((-100 30,-70 30,-70 50,-100 50,-100 30))";

@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * proves the SFT drove it). Skips when the tables are absent.
  */
 @Tag("integration")
-class GeometrySubtypeIT {
+class GeometrySubtypeCheck {
 
     private static DataStore ds;
     private static Set<String> tables = Set.of();

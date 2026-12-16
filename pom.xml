@@ -205,7 +205,6 @@
         <!-- maven properties -->
         <maven.deploy.at.end>true</maven.deploy.at.end>
         <maven.scoverage.phase>package</maven.scoverage.phase>
-        <maven.scoverage.skipITs>false</maven.scoverage.skipITs>
         <maven.shade.skip>false</maven.shade.skip>
         <maven.assembly.skip>false</maven.assembly.skip>
         <maven.empty.javadoc.phase>none</maven.empty.javadoc.phase>
@@ -3075,7 +3074,7 @@
                     <version>${scoverage.maven.plugin.version}</version>
                     <configuration>
                         <aggregate>true</aggregate>
-                        <additionalForkedProjectProperties>skipTests=false;skipITs=${maven.scoverage.skipITs};maven.test.failure.ignore=true;jacoco.skip=false</additionalForkedProjectProperties>
+                        <additionalForkedProjectProperties>skipTests=false;skipITs=false;maven.test.failure.ignore=true;jacoco.skip=false</additionalForkedProjectProperties>
                     </configuration>
                 </plugin>
                 <plugin>

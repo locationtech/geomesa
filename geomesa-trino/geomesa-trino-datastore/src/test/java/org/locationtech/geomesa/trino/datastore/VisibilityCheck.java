@@ -54,7 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * which is the primary correctness invariant for the filtering stack.
  */
 @Tag("integration")
-class VisibilityIT {
+class VisibilityCheck {
 
     private static final String TABLE = "observations";
 
