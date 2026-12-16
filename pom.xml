@@ -2243,6 +2243,11 @@
                         <groupId>org.mortbay.jetty</groupId>
                         <artifactId>jsp-api-2.1</artifactId>
                     </exclusion>
+                    <!-- only used for the hbase web ui jsps -->
+                    <exclusion>
+                        <groupId>org.apache.tomcat</groupId>
+                        <artifactId>tomcat-jasper</artifactId>
+                    </exclusion>
                 </exclusions>
             </dependency>
             <dependency>
