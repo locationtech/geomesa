@@ -268,11 +268,18 @@ class StagingDataStore(
           }
           // note: the tablespace may have been changed since the schema was created, so this isn't an error,
           // but the requested tablespace is not validated or used
-          val tablespace = StagingConfig(current).tablespace
-          if (tablespace != config.tablespace) {
+          val actual = StagingConfig(current)
+          if (actual.tablespace != config.tablespace) {
             logger.warn(
-              s"Schema '$typeName' already exists with ${describe(tablespace)} - ignoring the requested " +
+              s"Schema '$typeName' already exists with ${describe(actual.tablespace)} - ignoring the requested " +
                   s"${describe(config.tablespace)}. Use `updateSchema` to change the tablespace")
+          }
+          // note: as with the tablespace, the storage may have been changed since the schema was created - we
+          // only check it if it was asked for, as otherwise the requested storage is just the default
+          if (sft.getUserData.containsKey(StagingConfig.StorageKey) && actual.storage != config.storage) {
+            logger.warn(
+              s"Schema '$typeName' already exists with storage '${actual.storage}' - ignoring the requested " +
+                  s"storage '${config.storage}'. Use `updateSchema` to change the storage")
           }
         }
       }
@@ -367,12 +374,18 @@ class StagingDataStore(
         if (!exists(cx)) {
           throw missing(typeName)
         }
+        // the update writes to columns that may not exist yet, if the tables were created by an older version
+        ensureInfrastructure(cx)
         // note: this locks the schema, so that concurrent updates are validated against each other
-        val spec = WithClose(cx.prepareStatement(sql.specForUpdate)) { statement =>
+        val (spec, storage) = WithClose(cx.prepareStatement(sql.specForUpdate)) { statement =>
           statement.setString(1, typeName)
-          WithClose(statement.executeQuery())(rs => if (rs.next()) { rs.getString(1) } else { throw missing(typeName) })
+          WithClose(statement.executeQuery()) { rs =>
+            if (rs.next()) { rs.getString(1) -> rs.getString(2) } else { throw missing(typeName) }
+          }
         }
-        val existing = StagingConfig(SimpleFeatureTypes.createType(typeName, spec))
+        // note: we compare the update to the spec as it was persisted, so that a storage that is missing from
+        // the spec is written back to it
+        val existing = StagingConfig(SimpleFeatureTypes.createType(typeName, withStorage(typeName, spec, storage)))
         val config = StagingConfig.update(existing, sft)
         val updated = SimpleFeatureTypes.encodeType(config.sft, includeUserData = true)
         if (updated != spec) {
@@ -478,7 +491,31 @@ class StagingDataStore(
   private def loadSpec(cx: Connection, typeName: String): Option[String] = {
     WithClose(cx.prepareStatement(sql.spec)) { statement =>
       statement.setString(1, typeName)
-      WithClose(statement.executeQuery())(rs => if (rs.next()) { Option(rs.getString(1)) } else { None })
+      WithClose(statement.executeQuery()) { rs =>
+        if (rs.next()) { Option(rs.getString(1)).map(withStorage(typeName, _, rs.getString(2))) } else { None }
+      }
+    }
+  }
+
+  /**
+   * Gets the spec for a feature type with the storage that is used for its tables.
+   *
+   * The storage is persisted both in the spec, and in a column that is used to create tables. They are written
+   * together, but the spec can also be replaced by a version of the code that doesn't know about the storage,
+   * which leaves the column as it was. The column is what is used, so it takes precedence.
+   *
+   * @param typeName feature type name
+   * @param spec persisted spec
+   * @param storage persisted storage, may be null if the schema was created before the storage was configurable
+   * @return
+   */
+  private def withStorage(typeName: String, spec: String, storage: String): String = {
+    if (storage == null) { spec } else {
+      val sft = SimpleFeatureTypes.createType(typeName, spec)
+      if (sft.getUserData.get(StagingConfig.StorageKey) == storage) { spec } else {
+        sft.getUserData.put(StagingConfig.StorageKey, storage)
+        SimpleFeatureTypes.encodeType(sft, includeUserData = true)
+      }
     }
   }
 

@@ -67,10 +67,40 @@ class StagingSql(val schema: String) {
        |  logged boolean NOT NULL,
        |  compression text NOT NULL,
        |  tablespace text,
-       |  created timestamp with time zone NOT NULL DEFAULT now()
+       |  created timestamp with time zone NOT NULL DEFAULT now(),
+       |  storage text
        |);""".stripMargin,
-    // added in version 2 - a null value is the original storage, 'external'
-    s"ALTER TABLE $schemasTable ADD COLUMN IF NOT EXISTS storage text;",
+    // the storage was added in version 2 - a null value is the original storage, 'external'.
+    // adding a column takes an exclusive lock on the table, which has to wait for any transaction that has
+    // read it (e.g. a write that created a table), and blocks everything else that reads it in the meantime.
+    // so that we don't stall a database that is in use, we only add the column if it's missing, and we give up
+    // waiting for the lock after a short time, which lets the other readers through before we try again
+    s"""DO $$BODY$$
+       |  DECLARE
+       |    v_timeout text := current_setting('lock_timeout');
+       |  BEGIN
+       |    IF NOT EXISTS (
+       |        SELECT FROM pg_attribute a
+       |          WHERE a.attrelid = to_regclass(${literal(schemasTable)}) AND a.attname = 'storage'
+       |            AND NOT a.attisdropped) THEN
+       |      FOR i IN 1..$LockAttempts LOOP
+       |        BEGIN
+       |          -- note: this is reverted if the block fails
+       |          PERFORM set_config('lock_timeout', '${LockTimeoutMillis}ms', true);
+       |          ALTER TABLE $schemasTable ADD COLUMN storage text;
+       |          EXIT;
+       |        EXCEPTION WHEN lock_not_available THEN
+       |          IF i = $LockAttempts THEN
+       |            RAISE EXCEPTION 'Could not lock the staging schemas to upgrade them, as they are in use - try again later'
+       |              USING ERRCODE = 'lock_not_available';
+       |          END IF;
+       |          PERFORM pg_sleep(${LockTimeoutMillis / 1000.0});
+       |        END;
+       |      END LOOP;
+       |      PERFORM set_config('lock_timeout', v_timeout, true);
+       |    END IF;
+       |  END;
+       |$$BODY$$;""".stripMargin,
     s"""CREATE TABLE IF NOT EXISTS $tablesTable (
        |  type_name text NOT NULL,
        |  partition text NOT NULL,
@@ -169,17 +199,17 @@ class StagingSql(val schema: String) {
        |              || ' WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)%s',
        |            CASE WHEN v_logged THEN '' ELSE 'UNLOGGED' END, ${literal(schema)}, result, v_sort_type,
        |            CASE WHEN v_tablespace IS NULL THEN '' ELSE format(' TABLESPACE %I', v_tablespace) END);
-       |          IF v_storage = '$Inline' THEN
-       |            -- storage 'main' keeps a value in the row until the row doesn't fit in a page, and the largest
-       |            -- tuple target stops a row from being split up before then
-       |            EXECUTE format('ALTER TABLE %I.%I SET (toast_tuple_target = 8160)', ${literal(schema)}, result);
-       |            IF v_compression = 'none' THEN
-       |              -- note: an uncompressed value is only possible out of line, so a value that doesn't fit in
-       |              -- a row is compressed with the default method before it is moved out
-       |              EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE MAIN', ${literal(schema)}, result);
-       |            ELSE
-       |              EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE MAIN, ALTER COLUMN data SET COMPRESSION %s', ${literal(schema)}, result, v_compression);
-       |            END IF;
+       |          IF v_storage = '$Inline' AND v_compression = 'none' THEN
+       |            -- storage 'external' is never compressed, and a value is kept in the row until the row is
+       |            -- larger than the tuple target. the largest target is a row that fills a page, which is the
+       |            -- block size less the page header and line pointer
+       |            EXECUTE format('ALTER TABLE %I.%I SET (toast_tuple_target = %s)', ${literal(schema)}, result,
+       |              current_setting('block_size')::int - 32);
+       |            EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE EXTERNAL', ${literal(schema)}, result);
+       |          ELSIF v_storage = '$Inline' THEN
+       |            -- storage 'main' keeps a value in the row until the row doesn't fit in a page, and compresses
+       |            -- it once the row is larger than the tuple target - so we leave the default target (about 2kB)
+       |            EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE MAIN, ALTER COLUMN data SET COMPRESSION %s', ${literal(schema)}, result, v_compression);
        |          ELSIF v_compression = 'none' THEN
        |            -- storage 'external' skips compression of large values
        |            EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN data SET STORAGE EXTERNAL', ${literal(schema)}, result);
@@ -355,15 +385,20 @@ class StagingSql(val schema: String) {
       |  WHERE t.spcname = ? AND d.datname = current_database();""".stripMargin
 
   /**
-   * Query to get the spec for a feature type. The parameter is the feature type name
+   * Query to get the spec for a feature type, and the storage used for its tables, which may be null. The
+   * parameter is the feature type name.
+   *
+   * Note: the storage is read through the row, as the column doesn't exist in a database that hasn't been
+   * upgraded to version 2 - in which case it is null
    */
-  val spec: String = s"SELECT spec FROM $schemasTable WHERE type_name = ?;"
+  val spec: String = s"SELECT t.spec, to_jsonb(t)->>'storage' FROM $schemasTable t WHERE t.type_name = ?;"
 
   /**
-   * Query to get the spec for a feature type, locking it against concurrent updates for the duration of the
-   * current transaction. The parameter is the feature type name
+   * Query to get the spec for a feature type, and the storage used for its tables, which may be null, locking
+   * them against concurrent updates for the duration of the current transaction. The parameter is the feature
+   * type name. Requires version 2 of the shared tables
    */
-  val specForUpdate: String = s"SELECT spec FROM $schemasTable WHERE type_name = ? FOR UPDATE;"
+  val specForUpdate: String = s"SELECT spec, storage FROM $schemasTable WHERE type_name = ? FOR UPDATE;"
 
   /**
    * Statement to update a feature type. Parameters are the spec, the tablespace, the storage and the feature
@@ -418,6 +453,10 @@ object StagingSql {
   val Version = 2
 
   val Inline = "inline"
+
+  // how long to wait for a lock that blocks other operations, and how many times to try, when upgrading
+  val LockTimeoutMillis = 1000
+  val LockAttempts = 30
 
   val Active = "active"
   val Sealed = "sealed"
