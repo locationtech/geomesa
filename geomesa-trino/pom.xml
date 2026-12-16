@@ -35,5 +35,60 @@
                 <module>geomesa-trino-plugin</module>
             </modules>
         </profile>
+        <profile>
+            <!-- configures exec:java to run the *Check test classes, see below -->
+            <id>trino-checks</id>
+            <build>
+                <pluginManagement>
+                    <plugins>
+                        <plugin>
+                            <!--
+                              the *Check test classes in the datastore and plugin modules are not run by the maven build (surefire or
+                              failsafe) - they require an external trino instance at localhost:8080 with the plugin loaded and demo
+                              tables ingested. run them through an IDE, or with the junit console launcher configured here:
+
+                                mvn test-compile exec:java -Ptrino-checks -pl geomesa-trino/geomesa-trino-datastore \
+                                  -Dexec.args="execute -c org.locationtech.geomesa.trino.datastore.TrinoDataStoreCheck"
+                            -->
+                            <groupId>org.codehaus.mojo</groupId>
+                            <artifactId>exec-maven-plugin</artifactId>
+                            <configuration>
+                                <mainClass>org.junit.platform.console.ConsoleLauncher</mainClass>
+                                <classpathScope>test</classpathScope>
+                                <includePluginDependencies>true</includePluginDependencies>
+                            </configuration>
+                            <dependencies>
+                                <!-- the platform artifacts are all listed so that they resolve to the same version -->
+                                <dependency>
+                                    <groupId>org.junit.platform</groupId>
+                                    <artifactId>junit-platform-console</artifactId>
+                                    <version>${junit.platform.version}</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>org.junit.platform</groupId>
+                                    <artifactId>junit-platform-launcher</artifactId>
+                                    <version>${junit.platform.version}</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>org.junit.platform</groupId>
+                                    <artifactId>junit-platform-reporting</artifactId>
+                                    <version>${junit.platform.version}</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>org.junit.platform</groupId>
+                                    <artifactId>junit-platform-engine</artifactId>
+                                    <version>${junit.platform.version}</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>org.junit.platform</groupId>
+                                    <artifactId>junit-platform-commons</artifactId>
+                                    <version>${junit.platform.version}</version>
+                                </dependency>
+                            </dependencies>
+                        </plugin>
+                    </plugins>
+                </pluginManagement>
+            </build>
+        </profile>
     </profiles>
 </project>

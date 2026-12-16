@@ -261,19 +261,6 @@
             <artifactId>junit-jupiter</artifactId>
         </dependency>
         <dependency>
-            <!--
-              the *Check test classes are not run by the maven build (surefire or failsafe) - they require an external trino
-              instance at localhost:8080 with the plugin loaded and demo tables ingested. run them through an IDE, or with:
-
-                mvn test-compile exec:java -pl geomesa-trino/geomesa-trino-plugin -Dexec.classpathScope=test \
-                  -Dexec.mainClass=org.junit.platform.console.ConsoleLauncher \
-                  -Dexec.args="execute -c org.locationtech.geomesa.trino.spatial.Z2PruningCheck"
-            -->
-            <groupId>org.junit.platform</groupId>
-            <artifactId>junit-platform-console</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
             <groupId>org.assertj</groupId>
             <artifactId>assertj-core</artifactId>
         </dependency>
