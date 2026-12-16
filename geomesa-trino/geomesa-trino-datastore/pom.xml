@@ -16,6 +16,8 @@
 
     <properties>
         <skipITs>true</skipITs>
+        <!-- keep integration tests disabled in the scoverage forked build -->
+        <maven.scoverage.skipITs>true</maven.scoverage.skipITs>
     </properties>
 
     <dependencyManagement>

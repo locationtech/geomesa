@@ -98,7 +98,7 @@ jobs:
         run: ./build/scripts/change-scala-version.sh ${{ matrix.scala-version }}
       - name: Build with Maven
         if: steps.check.outputs.skip != 'true'
-        run: mvn clean deploy -Peclipse -DskipTests -Dmaven.deploy.at.end=false $MAVEN_CLI_OPTS
+        run: mvn clean deploy -Peclipse -DskipTests -DskipITs -Dmaven.deploy.at.end=false $MAVEN_CLI_OPTS
       - name: Remove settings.xml
         if: success() || failure()
         run: rm -f ~/.m2/settings.xml
