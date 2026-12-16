@@ -83,8 +83,8 @@ Schema Configuration
 --------------------
 
 Schemas are configured through user data in the ``SimpleFeatureType``, which must be set before calling
-``createSchema``. Other than the tablespace, the configuration can not be changed once the schema has been
-created - see :ref:`fsds_staging_update_schema`.
+``createSchema``. Other than the tablespace and the storage, the configuration can not be changed once the schema
+has been created - see :ref:`fsds_staging_update_schema`.
 
 ``geomesa.fs.scheme``
 ^^^^^^^^^^^^^^^^^^^^^
@@ -160,6 +160,44 @@ The tablespace can be changed after the schema has been created, by calling ``up
 to go back to the default tablespace. Changes are only applied to new tables - existing tables will stay in their
 current tablespace until they are exported and dropped.
 
+``geomesa.staging.storage``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Where a staged feature is stored in its table. A feature is serialized into a single value, and by default
+PostgreSQL moves a value larger than about 2kB out of the table's rows. The size that counts is the size of the
+feature after it has been compressed, if ``geomesa.staging.compression`` is set.
+
+============ =======================================================================================================
+Value        Description
+============ =======================================================================================================
+``external`` The default. Features that are over about 2kB, after any compression, are stored out of line. Sorting
+             a partition for export moves only the sort key of each of those features, so it needs little memory,
+             but the sorted features are then fetched one at a time. A partition that does not fit in the
+             database's memory is read with a random read per feature
+``inline``   Features are kept in the table's rows where they fit, generally up to about 8kB after any
+             compression, so a partition is read sequentially. Sorting moves whole features: set
+             ``staging.export.work.mem`` high enough to hold a partition, or the sort will spill to disk. Features
+             that do not fit in a row are stored out of line
+============ =======================================================================================================
+
+.. code-block:: java
+
+    sft.getUserData().put("geomesa.staging.storage", "inline");
+
+Use ``inline`` when the stored features are a few kB each and a partition is larger than the memory available to
+the database. If features are compressed to less than about 2kB, they are already kept in the table's rows, and
+``inline`` will not make a difference. The storage does not change whether features are compressed: in both
+cases, features over about 2kB are compressed with the configured compression, if any.
+
+.. note::
+
+    The values describe where a feature is placed, and are not PostgreSQL column storage modes. In particular,
+    ``external`` is not the same as ``STORAGE EXTERNAL``.
+
+Like the tablespace, the storage can be changed after the schema has been created, by calling ``updateSchema``.
+Changes are only applied to new tables. Calling ``createSchema`` for a schema that already exists does not change
+its storage.
+
 .. _fsds_staging_update_schema:
 
 Updating Schemas
@@ -173,7 +211,7 @@ staged:
   be exported with null values for the new attributes.
 * Attributes can be renamed, except for attributes that are used by a partition scheme. If a renamed attribute is
   used in the sort expression, the expression will be updated automatically.
-* The tablespace can be changed, which will only affect new tables.
+* The tablespace and the storage can be changed, which will only affect new tables.
 
 Removing attributes, re-ordering attributes, changing the type of an attribute, renaming the feature type, and
 changing the partition schemes, sort, durability or compression are not supported. Any staging configuration that
