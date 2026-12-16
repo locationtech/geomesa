@@ -16,6 +16,8 @@
     <packaging>trino-plugin</packaging>
 
     <properties>
+        <!-- integration tests require an external trino instance at localhost:8080 with the plugin loaded and demo
+             tables ingested, so they are skipped by default - run with -DskipITs=false to enable them -->
         <skipITs>true</skipITs>
         <!-- keep integration tests disabled in the scoverage forked build -->
         <maven.scoverage.skipITs>true</maven.scoverage.skipITs>
