@@ -1636,14 +1636,17 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         store.getSchema(typeName) must beNull
         complete(store, typeName) must beSome
 
-        // a new schema with the same name doesn't use any leftover stats or marker
+        // a new schema with the same name doesn't use any leftover stats or marker. it has a different indexed
+        // attribute, so its stats can't be written with the cached stats serializer of the previous schema
         leftovers(count)
         statKeys(store, typeName) mustEqual Seq(CountKey)
-        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec.replace("name:", "label:")))
         statKeys(store, typeName) must beEmpty
         complete(store, typeName) must beSome
-        writeFeatures(store, store.getSchema(typeName), 0 until 2)
+        val recreated = store.getSchema(typeName)
+        writeFeatures(store, recreated, 0 until 2)
         storedCount(store, typeName) must beSome(2L)
+        store.stats.getMinMax[String](recreated, "label", exact = false).map(_.bounds) must beSome(("name0", "name1"))
 
         store.removeSchema(typeName)
         complete(store, typeName) must beNone

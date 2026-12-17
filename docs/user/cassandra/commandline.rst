@@ -64,8 +64,12 @@ track the features it writes or deletes. It checks the statistics again when it 
 changes after that. Changes in between are not reflected until the next ``stats-analyze``.
 
 To change a schema, stop the feature writers (see :ref:`cli_update_schema`), update the schema, and re-open them.
-A writer that was opened before a schema update stops updating the statistics, unless the update only appended
-attributes, and logs a warning. Renaming a schema or its attributes moves the statistics, which are still updated on
+Other long-running processes that write to the schema, such as GeoServer, should re-open their data store as well,
+also after a schema is removed and created again with the same name: each data store instance caches the schema used
+to read and write the statistics, and fails to update statistics of attributes that it doesn't know about. A writer
+that was opened before a schema update stops updating the statistics, and logs a warning, if the update renamed the
+schema or its attributes, switched it to ``analyze``, or disabled statistics. Updates that keep the existing
+attributes, e.g. appending attributes or adding an index, don't affect open writers. Renaming a schema or its attributes moves the statistics, which are still updated on
 ingest afterwards, unless the rename fails part way or the new name already had statistics - in which case updates on
 ingest stop until ``stats-analyze`` is run. Statistics added to existing attributes by a schema update (e.g. through a
 new attribute index, or ``keep-stats``) only include the features written afterwards, until the next

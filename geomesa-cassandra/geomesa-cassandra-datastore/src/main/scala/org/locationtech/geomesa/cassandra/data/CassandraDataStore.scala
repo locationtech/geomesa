@@ -74,6 +74,8 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
   }
 
   override protected def onSchemaCreated(sft: SimpleFeatureType): Unit = {
+    // a previous schema with the same name may have left a cached stats serializer, e.g. with other attributes
+    resetStatsSerializer(sft.getTypeName)
     super.onSchemaCreated(sft)
     // remove any stats left from a previous schema with the same name, e.g. if removing it failed part way. this is
     // done for every new schema, as the stats are read even if they are disabled. if it fails, the schema is not
@@ -121,11 +123,8 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override protected def onSchemaUpdated(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
     val names = Seq(previous.getTypeName, sft.getTypeName).distinct
-    // the stats serializer is cached per type name, so re-load it for the updated schema, e.g. with new attributes
-    stats.metadata.serializer match {
-      case s: StatsMetadataSerializer => names.foreach(s.invalidate)
-      case _ => // no-op
-    }
+    // re-load the stats serializer for the updated schema, e.g. with new attributes
+    resetStatsSerializer(names: _*)
     try { super.onSchemaUpdated(sft, previous) } catch {
       case NonFatal(e) =>
         // the schema has been updated, but its stats may not have been moved to the new names yet, e.g. if
@@ -171,6 +170,19 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
             "removed if a schema with the same name is created again:", e)
     }
     super.onSchemaDeleted(sft)
+  }
+
+  /**
+   * Removes the cached stats serializers for the given type names, so that they're re-loaded from the current
+   * schema. The serializers are cached per type name, and only see the attributes of the schema they were loaded for
+   *
+   * @param typeNames simple feature type names
+   */
+  private def resetStatsSerializer(typeNames: String*): Unit = {
+    stats.metadata.serializer match {
+      case s: StatsMetadataSerializer => typeNames.foreach(s.invalidate)
+      case _ => // no-op
+    }
   }
 
   /**

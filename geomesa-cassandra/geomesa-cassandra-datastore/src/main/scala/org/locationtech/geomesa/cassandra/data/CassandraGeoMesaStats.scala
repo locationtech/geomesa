@@ -45,8 +45,9 @@ import scala.util.{Failure, Success, Try}
  * concurrently, with a limit on the number of requests in flight.
  *
  * A writer that is opened before the stats are complete doesn't track any features, until it is flushed after the
- * stats are complete. A writer that is opened before its schema is updated stops updating the stats, unless the
- * update only appends attributes.
+ * stats are complete. A writer that is opened before its schema is updated stops updating the stats if the update
+ * renames the schema or its attributes, or stops the ingest updates, but not if it keeps the existing attributes
+ * (e.g. appends attributes or adds an index).
  *
  * @param ds data store
  * @param metadata stats metadata
