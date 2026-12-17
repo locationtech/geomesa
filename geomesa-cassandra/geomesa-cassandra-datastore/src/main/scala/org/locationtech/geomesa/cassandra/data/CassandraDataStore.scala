@@ -74,6 +74,11 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override protected def onSchemaCreated(sft: SimpleFeatureType): Unit = {
     super.onSchemaCreated(sft)
+    // remove any stats left from a previous schema with the same name, e.g. if removing it failed part way. this is
+    // done for every new schema, as the stats are read even if they are disabled. if it fails, the schema is not
+    // created, so its stats can't be marked as complete
+    stats.clearComplete(sft.getTypeName)
+    stats.writer.clear(sft)
     // the stats of a new schema are complete (i.e. empty), so they can be updated on ingest
     if (CassandraGeoMesaStats.ingestUpdates(sft)) {
       // create the stats table up front, instead of with the first ingest update of each writer

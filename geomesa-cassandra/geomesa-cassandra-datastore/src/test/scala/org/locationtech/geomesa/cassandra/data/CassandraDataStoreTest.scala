@@ -1604,6 +1604,60 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
     }
 
+    "remove stats left by a previous schema with the same name" in {
+      import CassandraGeoMesaStats.{StatsCompleteKey, StatsUpdateKey}
+
+      val catalog = "test_stats_reuse"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsreuse"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      def leftovers(count: java.nio.ByteBuffer): Unit = {
+        ds.session.execute(SimpleStatement.newInstance(
+          s"INSERT INTO ${store.stats.metadata.catalog} (sft, key, value) VALUES (?, ?, ?)", typeName, CountKey, count))
+        ds.session.execute(SimpleStatement.newInstance(
+          s"INSERT INTO ${store.stats.state.catalog} (sft, key, value) VALUES (?, ?, ?)", typeName, StatsCompleteKey,
+          "2026-12-01T00:00:00.000Z"))
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        writeFeatures(store, store.getSchema(typeName), 0 until 4)
+        val count = ds.session.execute(SimpleStatement.newInstance(
+          s"SELECT value FROM ${store.stats.metadata.catalog} WHERE sft = ? AND key = ?", typeName, CountKey))
+            .one().getByteBuffer(0)
+
+        // removing a schema continues if its marker can't be removed
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"DELETE FROM ${store.stats.state.catalog} ")) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.removeSchema(typeName)
+        intercepting.reset()
+        store.getSchema(typeName) must beNull
+        complete(store, typeName) must beSome
+
+        // a new schema with the same name doesn't use any leftover stats or marker
+        leftovers(count)
+        statKeys(store, typeName) mustEqual Seq(CountKey)
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        statKeys(store, typeName) must beEmpty
+        complete(store, typeName) must beSome
+        writeFeatures(store, store.getSchema(typeName), 0 until 2)
+        storedCount(store, typeName) must beSome(2L)
+
+        store.removeSchema(typeName)
+        complete(store, typeName) must beNone
+        leftovers(count)
+        store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$StatsUpdateKey=analyze"))
+        complete(store, typeName) must beNone
+        store.stats.getCount(store.getSchema(typeName)) must beNone
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
     "drop the stats table on delete" in {
       val catalog = "test_stats_delete"
       val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
