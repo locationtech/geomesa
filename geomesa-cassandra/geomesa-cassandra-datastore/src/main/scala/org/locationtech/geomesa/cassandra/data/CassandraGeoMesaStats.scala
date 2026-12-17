@@ -50,36 +50,49 @@ class CassandraGeoMesaStats(ds: CassandraDataStore, val metadata: CassandraGeoMe
 
   override val writer: GeoMesaStatWriter = new CassandraStatWriter()
 
+  /**
+   * Authoritative writes, i.e. from analyzing or renaming a schema. Existing values are overwritten, regardless of
+   * the merge flag, and errors are propagated to the caller, so that e.g. a rename doesn't remove the source
+   * values of a failed write
+   *
+   * @param typeName simple feature type name
+   * @param stats stats to write
+   */
   override protected def write(typeName: String, stats: Seq[WritableStat]): Unit = {
     locks.computeIfAbsent(typeName, _ => new Object()).synchronized {
       // note: keys are written one at a time - a single batch could exceed cassandra's batch size limit
-      if (stats.forall(!_.merge)) {
-        // overwrite from analyze - errors are propagated to the caller
-        try { metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap) } catch {
-          case NonFatal(e) => invalidate(typeName, stats); throw e
+      try { metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap) } catch {
+        case NonFatal(e) => invalidate(typeName, stats); throw e
+      }
+    }
+  }
+
+  /**
+   * Ingest updates, which are merged with the stored values. Errors are logged and the update is dropped, instead
+   * of being retried by the updater, which could count the keys that were already written twice. `stats-analyze`
+   * corrects the values
+   *
+   * @param sft simple feature type of the stat updater
+   * @param stats stats to merge
+   */
+  override protected def update(sft: SimpleFeatureType, stats: Seq[WritableStat]): Unit = {
+    val typeName = sft.getTypeName
+    locks.computeIfAbsent(typeName, _ => new Object()).synchronized {
+      try {
+        // read every value before writing any of them
+        val values = stats.map { s =>
+          // read without the cache, so that we see the latest value, including writes from other data stores
+          // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
+          // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
+          // stat in place, which is either a new object, or the updater's tracked stat (which is reset after
+          // flushing)
+          s.key -> nonNegative(metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat))
         }
-      } else {
-        // updates from ingest - errors are logged and the update is dropped, instead of being retried by the
-        // updater, which could count the keys that were already written twice. stats-analyze corrects the values
-        try {
-          val values = stats.map { s =>
-            if (s.merge) {
-              // read without the cache, so that we see the latest value, including writes from other data stores
-              // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
-              // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
-              // stat in place, which is either a new object, or the updater's tracked stat (which is reset after
-              // flushing)
-              s.key -> nonNegative(metadata.read(typeName, s.key, cache = false).map(_ + s.stat).getOrElse(s.stat))
-            } else {
-              s.key -> s.stat
-            }
-          }
-          metadata.insert(typeName, values.toMap)
-        } catch {
-          case NonFatal(e) =>
-            invalidate(typeName, stats)
-            logger.error(s"Error updating stats for schema '$typeName':", e)
-        }
+        metadata.insert(typeName, values.toMap)
+      } catch {
+        case NonFatal(e) =>
+          invalidate(typeName, stats)
+          logger.error(s"Error updating stats for schema '$typeName':", e)
       }
     }
   }

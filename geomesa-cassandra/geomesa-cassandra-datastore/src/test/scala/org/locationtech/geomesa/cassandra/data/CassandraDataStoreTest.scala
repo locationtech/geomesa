@@ -1151,6 +1151,41 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
     }
 
+    "keep the source stats when a rename fails to write them" in {
+      val catalog = "test_stats_rename_fail"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsmove"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+        store.stats.writer.analyze(sft)
+        val analyzed = statKeys(store, typeName)
+        analyzed.size must beGreaterThan(2)
+
+        // fail the second stats write to the new name, before it's sent
+        val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+              InterceptingSession.values(s).headOption.contains(s"${typeName}2") && writes.incrementAndGet() == 2) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2")) must
+            throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+
+        // the key that was moved before the failure was removed from the source, but the failed key and the
+        // keys that weren't moved yet are still there
+        val moved = statKeys(store, s"${typeName}2")
+        moved must haveLength(1)
+        statKeys(store, typeName) must containTheSameElementsAs(analyzed.filterNot(moved.contains))
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
     "drop the stats table on delete" in {
       val catalog = "test_stats_delete"
       val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
@@ -1170,6 +1205,49 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         store.dispose()
       }
     }
+  }
+
+  /**
+   * Creates a data store with a new catalog, sharing the session of the main data store through a session that
+   * can intercept statements
+   *
+   * @param catalog catalog table
+   * @return
+   */
+  def interceptedStore(catalog: String): (CassandraDataStore, InterceptingSession) = {
+    val session = new InterceptingSession(ds.session)
+    // note: don't share the audit writer, which is closed on dispose
+    (new CassandraDataStore(session.session, ds.config.copy(catalog = catalog, audit = None)), session)
+  }
+
+  /**
+   * Writes features with ids from the given range
+   *
+   * @param store data store
+   * @param sft simple feature type
+   * @param ids feature ids
+   */
+  def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, ids: Range): Unit = {
+    val features = ids.map { i =>
+      val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
+        s"POINT(4${i % 10} 5${i % 10})")
+      sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+      sf: SimpleFeature
+    }
+    store.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        .addFeatures(new ListFeatureCollection(sft, features.asJava))
+  }
+
+  /**
+   * Reads the stored stat keys of a schema directly, without any caching
+   *
+   * @param store data store
+   * @param typeName type name
+   * @return
+   */
+  def statKeys(store: CassandraDataStore, typeName: String): Seq[String] = {
+    val cql = s"SELECT key FROM ${store.stats.metadata.catalog} WHERE sft = ?"
+    ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
   }
 
   def testQuery(ds: CassandraDataStore,

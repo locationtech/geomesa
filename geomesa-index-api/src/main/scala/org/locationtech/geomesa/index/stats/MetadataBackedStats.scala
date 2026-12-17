@@ -162,6 +162,16 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def write(typeName: String, stats: Seq[WritableStat]): Unit
 
   /**
+   * Write stats tracked by a stat updater, i.e. changes from ingest that should be merged with the stored stats.
+   * Implementations may override this to handle ingest updates differently from authoritative writes, e.g. from
+   * analyzing or renaming a schema
+   *
+   * @param sft simple feature type of the stat updater
+   * @param stats stats to merge
+   */
+  protected def update(sft: SimpleFeatureType, stats: Seq[WritableStat]): Unit = write(sft.getTypeName, stats)
+
+  /**
     * Remove stats
     *
     * @param typeName simple feature type name
@@ -557,13 +567,13 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
     override def close(): Unit = {
       if (!stat.isEmpty) {
-        write(sft.getTypeName, getStatsForWrite(stat, sft, merge = true))
+        update(sft, getStatsForWrite(stat, sft, merge = true))
       }
     }
 
     override def flush(): Unit = {
       if (!stat.isEmpty) {
-        write(sft.getTypeName, getStatsForWrite(stat, sft, merge = true))
+        update(sft, getStatsForWrite(stat, sft, merge = true))
       }
       // reload the tracker - for long-held updaters, this will refresh the histogram ranges
       stat = Stat(sft, buildStatsFor(sft, localBounds))

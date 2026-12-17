@@ -17,6 +17,7 @@ import org.junit.runner.RunWith
 import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.index.{InMemoryMetadata, TestGeoMesaDataStore}
 import org.locationtech.geomesa.index.TestGeoMesaDataStore.TestStats
+import org.locationtech.geomesa.index.stats.MetadataBackedStats.WritableStat
 import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.specs2.mutable.Specification
@@ -85,6 +86,31 @@ class MetadataBackedStatsTest extends Specification {
       ds.getFeatureSource(sft.getTypeName).addFeatures(new ListFeatureCollection(sft, pt0, pt1))
 
       ds.stats.writer.updater(sft) must not(throwAn[Exception])
+    }
+
+    "merge ingest updates through the write method by default" in {
+      import scala.collection.JavaConverters._
+
+      val writes = new java.util.concurrent.CopyOnWriteArrayList[WritableStat]()
+      val ds = new TestGeoMesaDataStore(false) {
+        override val stats: GeoMesaStats = new TestStats(this, new InMemoryMetadata[Stat]()) {
+          override protected def write(typeName: String, stats: Seq[WritableStat]): Unit = {
+            stats.foreach(writes.add)
+            super.write(typeName, stats)
+          }
+        }
+      }
+      val features = Seq.tabulate(2) { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"track-$i", s"2018-01-0${i + 1}T00:00:00.000Z", s"POINT (4$i 5$i)")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      }
+      ds.createSchema(sft)
+      ds.getFeatureSource(sft.getTypeName).addFeatures(new ListFeatureCollection(sft, features: _*))
+      ds.getFeatureSource(sft.getTypeName).addFeatures(new ListFeatureCollection(sft, features.take(1): _*))
+      ds.stats.getCount(ds.getSchema(sft.getTypeName)) must beSome(3L)
+      writes.asScala must not(beEmpty)
+      forall(writes.asScala)(_.merge must beTrue)
     }
 
     "not modify existing stats if analyze fails" in {
