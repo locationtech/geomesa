@@ -550,18 +550,24 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
             metadata.remove(previous.getTypeName, key)
           }
         } else {
+          val overwrites = Seq.newBuilder[WritableStat]
           old.foreach { case (key, stat) =>
             rename(stat).foreach { r =>
               val renamed = getStatsForWrite(r, sft, merge = true)
               if (renamed.exists(_.key == key)) {
                 // the key didn't change, e.g. a frequency by time period where only the date attribute was renamed,
                 // so overwrite it instead of removing it
-                write(sft.getTypeName, renamed.map(_.copy(merge = false)))
+                overwrites ++= renamed.map(_.copy(merge = false))
               } else {
                 write(sft.getTypeName, renamed)
                 metadata.remove(previous.getTypeName, key)
               }
             }
+          }
+          // write the overwrites in a single batch, as each overwrite may require a compaction
+          val batch = overwrites.result()
+          if (batch.nonEmpty) {
+            write(sft.getTypeName, batch)
           }
         }
       }
