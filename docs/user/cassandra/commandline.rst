@@ -52,11 +52,24 @@ The setting can be changed with ``updateSchema``. For example:
 
 If the setting isn't included in a schema update, the existing value is kept. Values are case-insensitive.
 
-Updates on ingest are only applied once a schema has complete statistics. New schemas start with complete
-(i.e. empty) statistics. Schemas created or analyzed with an earlier version of GeoMesa, switched from ``analyze`` to
-``ingest``, or with statistics newly enabled, have no cached statistics, or are missing recent changes, until
-``stats-analyze`` is run once, after which updates on ingest apply. Feature writers check this when they are created,
-so a long-lived writer (e.g. an ingest that is already running) doesn't pick up a change until it is re-opened.
+Updates on ingest are only applied once a schema has complete statistics, which is recorded in a second table,
+``<catalog>_stats_state``. New schemas start with complete (i.e. empty) statistics. Schemas created or analyzed with an
+earlier version of GeoMesa, switched from ``analyze`` to ``ingest``, or with statistics newly enabled, have no cached
+statistics, or are missing recent changes, until ``stats-analyze`` is run once with the ``ingest`` setting, after which
+updates on ingest apply. An analysis of a schema with the ``analyze`` setting doesn't enable updates on ingest, even if
+the setting is changed while the analysis is running.
+
+A feature writer that is opened before the statistics are complete (e.g. an ingest that is already running) doesn't
+track the features it writes. It checks the statistics again when it is flushed, and only counts the features it
+writes after that. Features written in between are not counted until the next ``stats-analyze``.
+
+To change a schema, stop the feature writers (see :ref:`cli_update_schema`), update the schema, and re-open them.
+A writer that was opened before a schema update stops updating the statistics, unless the update only appended
+attributes, and logs a warning. Renaming a schema or its attributes moves the statistics, which are still updated on
+ingest afterwards, unless the rename fails part way or the new name already had statistics - in which case updates on
+ingest stop until ``stats-analyze`` is run. Statistics added to existing attributes by a schema update (e.g. through a
+new attribute index, or ``keep-stats``) only include the features written afterwards, until the next
+``stats-analyze``. For exact values after a schema update, run ``stats-analyze`` while the schema isn't being written to.
 
 Statistics updated on ingest are approximate, as with the other data stores:
 
@@ -71,6 +84,12 @@ Statistics updated on ingest are approximate, as with the other data stores:
 * Running ``stats-analyze`` while features are being written may miss or double count the features written during
   the analysis. For exact values, run it while the schema isn't being written to.
 * Errors updating the statistics are logged, and don't fail the feature write. The failed update is dropped.
+* If ``stats-analyze`` fails after it started writing the statistics, updates on ingest stop until it is run again
+  successfully.
+* Each flush or close of a feature writer reads the stored statistics and writes them back, one at a time, at
+  ``LOCAL_QUORUM``. Writing features in many small transactions (e.g. single-feature WFS-T inserts) adds this overhead
+  to each of them, and while a write waits for a slow replica, other writes of the same schema through the same data
+  store instance wait as well. Use the ``analyze`` setting for schemas where this matters.
 
 Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates, or
 periodically for schemas with feature expiry. Until a schema has been analyzed or updated, no cached statistics are
