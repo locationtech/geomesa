@@ -172,6 +172,15 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def update(sft: SimpleFeatureType, stats: Seq[WritableStat]): Unit = write(sft.getTypeName, stats)
 
   /**
+   * Gets the keys of the stats that are stored for a schema. Implementations may override this to avoid reading
+   * the stored values, which may not be readable with the current schema, e.g. after a failed attribute rename
+   *
+   * @param typeName simple feature type name
+   * @return
+   */
+  protected def storedKeys(typeName: String): Seq[String] = metadata.scan(typeName, "", cache = false).map(_._1)
+
+  /**
     * Remove stats
     *
     * @param typeName simple feature type name
@@ -430,7 +439,7 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
       // get the existing keys before calculating the stats, so that keys written concurrently
       // (e.g. by ingest) aren't removed below
-      val existing = metadata.scan(sft.getTypeName, "", cache = false).map(_._1)
+      val existing = storedKeys(sft.getTypeName)
 
       // note: don't use `getStat`, which returns None on errors - that would look the same as having no data,
       // and below we would remove all the existing stats
@@ -543,8 +552,15 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
         } else {
           old.foreach { case (key, stat) =>
             rename(stat).foreach { r =>
-              write(sft.getTypeName, getStatsForWrite(r, sft, merge = true))
-              metadata.remove(previous.getTypeName, key)
+              val renamed = getStatsForWrite(r, sft, merge = true)
+              if (renamed.exists(_.key == key)) {
+                // the key didn't change, e.g. a frequency by time period where only the date attribute was renamed,
+                // so overwrite it instead of removing it
+                write(sft.getTypeName, renamed.map(_.copy(merge = false)))
+              } else {
+                write(sft.getTypeName, renamed)
+                metadata.remove(previous.getTypeName, key)
+              }
             }
           }
         }
@@ -648,6 +664,14 @@ object MetadataBackedStats {
       }
       serializer
     }
+
+    /**
+     * Removes the cached serializer for a feature type, so that it's re-loaded from the current schema, e.g. after
+     * attributes were added
+     *
+     * @param typeName simple feature type name
+     */
+    def invalidate(typeName: String): Unit = cache.remove(typeName)
 
     override def serialize(typeName: String, value: Stat): Array[Byte] =
       serializer(typeName).serialize(value)

@@ -113,6 +113,34 @@ class MetadataBackedStatsTest extends Specification {
       forall(writes.asScala)(_.merge must beTrue)
     }
 
+    "keep frequencies by time period when renaming only the date attribute" in {
+      val stored = new InMemoryMetadata[Stat]()
+      val ds = new TestGeoMesaDataStore(false) {
+        override val stats: GeoMesaStats = new TestStats(this, stored)
+      }
+      val features = Seq.tabulate(14) { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"track-${i % 2}", f"2018-01-${i + 1}%02dT00:00:00.000Z", s"POINT (4${i % 10} 5${i % 10})")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      }
+      ds.createSchema(sft)
+      ds.getFeatureSource(sft.getTypeName).addFeatures(new ListFeatureCollection(sft, features: _*))
+      val schema = ds.getSchema(sft.getTypeName)
+      def keys(): Seq[String] = stored.scan(sft.getTypeName, MetadataBackedStats.FrequencyKeyPrefix, cache = false).map(_._1)
+      val frequencies = keys()
+      frequencies.length must beGreaterThan(1)
+
+      val update = SimpleFeatureTypes.createType(sft.getTypeName,
+        "trackId:String:index=true,eventTime:Date,*geom:Point:srid=4326")
+      update.getUserData.putAll(schema.getUserData)
+      update.getUserData.put(SimpleFeatureTypes.Configs.DefaultDtgField, "eventTime")
+      ds.updateSchema(sft.getTypeName, update)
+      val renamed = ds.getSchema(sft.getTypeName)
+      keys() must containTheSameElementsAs(frequencies)
+      val filter = ECQL.toFilter("eventTime DURING 2018-01-01T00:00:00Z/2018-01-15T00:00:00Z")
+      ds.stats.getFrequency[String](renamed, "trackId", 0, filter, exact = false).map(_.count("track-0")) must beSome(7L)
+    }
+
     "not modify existing stats if analyze fails" in {
       val features = Seq.tabulate(3) { i =>
         val sf = ScalaSimpleFeature.create(sft, s"$i", s"track-$i", s"2018-01-0${i + 1}T00:00:00.000Z", s"POINT (4$i 5$i)")

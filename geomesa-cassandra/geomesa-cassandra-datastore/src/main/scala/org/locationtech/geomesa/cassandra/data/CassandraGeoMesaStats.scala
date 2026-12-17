@@ -97,6 +97,11 @@ class CassandraGeoMesaStats(
     }
   }
 
+  // lists the keys without reading the values, which may not be readable with the current schema, e.g. after a failed
+  // attribute rename, so that analyzing the schema can remove them
+  override protected def storedKeys(typeName: String): Seq[String] =
+    metadata.keysFromTable(typeName).getOrElse(Seq.empty)
+
   override protected def removeStats(typeName: String, keys: Seq[String]): Unit = {
     withLock(typeName) {
       writeCount(typeName).incrementAndGet()
@@ -143,9 +148,13 @@ class CassandraGeoMesaStats(
   }
 
   /**
-   * Merges stats into the stored values. All the values are read before any of them are written. If any read
-   * fails, nothing is written. If any write fails, the remaining keys are not written. Failed updates are not
-   * retried, as the outcome of a timed-out write is unknown
+   * Merges stats into the stored values. All the values are read and serialized before any of them are written. If
+   * any read fails, nothing is written. If any write fails, the remaining keys are not written. Failed updates are
+   * not retried, as the outcome of a timed-out write is unknown.
+   *
+   * A missing stats table fails the update, instead of being treated as empty: complete stats are always stored in
+   * an existing table (it's created with the schema, or by the analysis), so a missing table means that the stats
+   * were lost, and writing the update would replace them with a partial value
    *
    * @param typeName simple feature type name
    * @param stats stats to merge
@@ -171,7 +180,9 @@ class CassandraGeoMesaStats(
       val stored = read.get.map(metadata.serializer.deserialize(typeName, _))
       s.key -> nonNegative(stored.map(_ + s.stat).getOrElse(s.stat))
     }
-    val writes = try { bounded(values) { case (k, v) => metadata.writeToTableAsync(typeName, k, v) } } finally {
+    // serialize every value before writing any of them
+    val serialized = values.map { case (k, v) => k -> metadata.serializer.serialize(typeName, v) }
+    val writes = try { bounded(serialized) { case (k, v) => metadata.writeBytesToTableAsync(typeName, k, v) } } finally {
       values.foreach { case (k, _) => metadata.invalidateCache(typeName, k) }
     }
     val failures = writes.collect { case Failure(e) if e ne NotSent.exception => e }
@@ -352,8 +363,8 @@ class CassandraGeoMesaStats(
         // updates its stats on ingest marks the stats as complete, so that an analysis that overlaps a switch from
         // 'analyze' to 'ingest' can't enable ingest updates of stats that are missing the writes since the switch
         val complete = ingestUpdates(sft)
-        // the stats table may have been created by another data store since we last checked for it, which would
-        // hide the existing keys, so that stale keys wouldn't be removed
+        // the stats table may have been created or dropped by another data store since we last checked for it, so
+        // check again, so that the analysis creates the table if needed
         metadata.resetCache()
         val count = writeCount(typeName).get
         val stats = try { super.analyze(sft) } catch {
@@ -406,7 +417,10 @@ class CassandraGeoMesaStats(
         metadata.resetCache()
         val complete = isComplete(previous.getTypeName)
         names.foreach(clearComplete)
-        val clean = sft.getTypeName == previous.getTypeName || hasNoStats(sft.getTypeName)
+        // complete stats are always stored in an existing table - if it's missing, the stats were lost, so the
+        // marker can't be restored
+        val verified = keys(previous.getTypeName).isDefined
+        val clean = sft.getTypeName == previous.getTypeName || keys(sft.getTypeName).exists(_.isEmpty)
         try { super.rename(sft, previous) } catch {
           case NonFatal(e) =>
             // the stats may have been partially moved - keep the original error
@@ -414,7 +428,10 @@ class CassandraGeoMesaStats(
             throw e
         }
         if (complete && ingestUpdates(previous) && ingestUpdates(sft)) {
-          if (!clean) {
+          if (!verified) {
+            logger.warn(s"Could not read the stats of schema '${previous.getTypeName}' before renaming it, or the " +
+                s"stats table doesn't exist - stats will not be updated on ingest until the schema is analyzed")
+          } else if (!clean) {
             logger.warn(s"Found existing stats for schema '${sft.getTypeName}' before renaming " +
                 s"'${previous.getTypeName}', or couldn't check for them - stats will not be updated on ingest until " +
                 "the schema is analyzed")
@@ -429,10 +446,10 @@ class CassandraGeoMesaStats(
       })
     }
 
-    // checks that there aren't any existing stats for a type name - any error is considered as existing stats
-    private def hasNoStats(typeName: String): Boolean = {
-      try { metadata.scan(typeName, "", cache = false).isEmpty } catch {
-        case NonFatal(e) => logger.warn(s"Error checking for existing stats of schema '$typeName':", e); false
+    // lists the stored keys for a type name, or None if the table doesn't exist or the keys can't be read
+    private def keys(typeName: String): Option[Seq[String]] = {
+      try { metadata.keysFromTable(typeName) } catch {
+        case NonFatal(e) => logger.warn(s"Error reading the stats of schema '$typeName':", e); None
       }
     }
   }

@@ -146,8 +146,23 @@ class CassandraBackedMetadata[T](
   }
 
   /**
-   * Reads a serialized value from the table asynchronously - see `readFromTable`. The value isn't deserialized, so
-   * that deserialization doesn't run on a driver thread
+   * Lists the keys of a feature type directly from the table, without reading the values. Like `readFromTable`,
+   * this always queries the table, even if it didn't exist the last time this instance checked
+   *
+   * @param typeName simple feature type name
+   * @return the keys, or None if the table doesn't exist
+   */
+  def keysFromTable(typeName: String): Option[Seq[String]] = {
+    val select = QueryBuilder.selectFrom(catalog).column("key")
+      .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
+      .build()
+    ifTableExists(Some(session.execute(read(select)).all().asScala.map(_.getString("key")).toList), None)
+  }
+
+  /**
+   * Reads a serialized value from the table asynchronously. Unlike `readFromTable`, a missing table fails the read,
+   * instead of being treated as empty. The value isn't deserialized, so that deserialization doesn't run on a
+   * driver thread
    *
    * @param typeName simple feature type name
    * @param key key
@@ -158,29 +173,21 @@ class CassandraBackedMetadata[T](
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
       .build()
-    session.executeAsync(read(query))
-      .thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
-      .exceptionally { e =>
-        unwrap(e) match {
-          case _: InvalidQueryException if !checkIfTableExists => None
-          case cause => throw new java.util.concurrent.CompletionException(cause)
-        }
-      }
+    session.executeAsync(read(query)).thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
   }
 
   /**
-   * Writes a value to the table asynchronously. The cached value isn't updated, so the caller should invalidate
-   * it once the write is complete
+   * Writes a serialized value to the table asynchronously. The table is not created if it doesn't exist, and the
+   * cached value isn't updated, so the caller should invalidate it once the write is complete
    *
    * @param typeName simple feature type name
    * @param key key
-   * @param value value
+   * @param value serialized value
    * @return
    */
-  def writeToTableAsync(typeName: String, key: String, value: T): CompletionStage[Void] = {
-    ensureTableExists()
+  def writeBytesToTableAsync(typeName: String, key: String, value: Array[Byte]): CompletionStage[Void] = {
     val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
-      typeName, key, toColumn(serializer.serialize(typeName, value)))
+      typeName, key, toColumn(value))
     session.executeAsync(writeStatement(insert)).thenApply[Void](_ => null)
   }
 
@@ -235,13 +242,6 @@ class CassandraBackedMetadata[T](
 
   // applies the configured consistency level to a read statement
   private def read(statement: SimpleStatement): SimpleStatement = consistency.fold(statement)(statement.setConsistencyLevel)
-
-  // unwraps the exceptions from a completion stage
-  private def unwrap(e: Throwable): Throwable = e match {
-    case c: java.util.concurrent.CompletionException if c.getCause != null => unwrap(c.getCause)
-    case c: java.util.concurrent.ExecutionException if c.getCause != null => unwrap(c.getCause)
-    case _ => e
-  }
 
   /**
    * Executes an operation against the table, treating a missing table as empty. Errors are propagated if the

@@ -83,7 +83,9 @@ Statistics updated on ingest are approximate, as with the other data stores:
   same time, an update may occasionally be lost.
 * Running ``stats-analyze`` while features are being written may miss or double count the features written during
   the analysis. For exact values, run it while the schema isn't being written to.
-* Errors updating the statistics are logged, and don't fail the feature write. The failed update is dropped.
+* Errors updating the statistics are logged, and don't fail the feature write. The update is not retried, and some
+  of its values may already have been written. If the statistics table is lost, updates fail until ``stats-analyze``
+  is run.
 * If ``stats-analyze`` fails after it started writing the statistics, updates on ingest stop until it is run again
   successfully.
 * Each flush or close of a feature writer reads the stored statistics and then writes them back, at ``LOCAL_QUORUM``,

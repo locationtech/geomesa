@@ -20,6 +20,7 @@ import org.locationtech.geomesa.index.index.id.IdIndex
 import org.locationtech.geomesa.index.index.z2.{XZ2Index, Z2Index}
 import org.locationtech.geomesa.index.index.z3.{XZ3Index, Z3Index}
 import org.locationtech.geomesa.index.metadata.{GeoMesaMetadata, MetadataStringSerializer}
+import org.locationtech.geomesa.index.stats.MetadataBackedStats.StatsMetadataSerializer
 import org.locationtech.geomesa.index.utils.DistributedLocking.LocalLocking
 import org.locationtech.geomesa.index.utils.Explainer
 import org.locationtech.geomesa.utils.concurrent.CachedThreadPool
@@ -120,6 +121,11 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override protected def onSchemaUpdated(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
     val names = Seq(previous.getTypeName, sft.getTypeName).distinct
+    // the stats serializer is cached per type name, so re-load it for the updated schema, e.g. with new attributes
+    stats.metadata.serializer match {
+      case s: StatsMetadataSerializer => names.foreach(s.invalidate)
+      case _ => // no-op
+    }
     try { super.onSchemaUpdated(sft, previous) } catch {
       case NonFatal(e) =>
         // the schema has been updated, but its stats may not have been moved to the new names yet, e.g. if

@@ -94,8 +94,8 @@ class InterceptingSession(delegate: CqlSession) {
             }).start()
             delayed
         }
+        // return the dependent stage, so that the request is no longer counted once the caller sees it complete
         result.whenComplete((_, _) => inFlight.decrementAndGet())
-        result
       } else {
         invoke(method, args)
       }
