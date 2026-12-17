@@ -29,6 +29,8 @@ import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.AttributeOptio
 import org.locationtech.geomesa.utils.geotools.converters.FastConverter
 import org.locationtech.geomesa.utils.index.IndexCoverage
 
+import scala.util.control.NonFatal
+
 class CassandraDataStore(val session: CqlSession, override val config: CassandraDataStoreConfig)
     extends GeoMesaDataStore[CassandraDataStore](config) with LocalLocking {
 
@@ -49,8 +51,10 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
   override def delete(): Unit = {
     val tables = getTypeNames.flatMap(getAllIndexTableNames).distinct :+ config.catalog
     tables.toList.map(t => CachedThreadPool.submit(() => session.execute(schemaStatement(s"drop table $t")))).foreach(_.get)
-    // the stats table is only created once stats are written
-    session.execute(schemaStatement(s"drop table if exists ${stats.metadata.catalog}"))
+    // the stats tables are only created once stats are written
+    Seq(stats.metadata.catalog, stats.state.catalog).foreach { table =>
+      session.execute(schemaStatement(s"drop table if exists $table"))
+    }
   }
 
   override protected def preSchemaCreate(sft: SimpleFeatureType): Unit = {
@@ -71,8 +75,10 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
   override protected def onSchemaCreated(sft: SimpleFeatureType): Unit = {
     super.onSchemaCreated(sft)
     // the stats of a new schema are complete (i.e. empty), so they can be updated on ingest
-    if (sft.statsEnabled && CassandraGeoMesaStats.updateOnIngest(sft)) {
-      stats.markComplete(sft)
+    if (CassandraGeoMesaStats.ingestUpdates(sft)) {
+      // create the stats table up front, instead of with the first ingest update of each writer
+      stats.metadata.ensureTableExists()
+      stats.markComplete(sft.getTypeName)
     }
   }
 
@@ -100,15 +106,34 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
     }
     // if the stats weren't being updated on ingest before, they are missing any changes since then, so wait for
     // them to be re-analyzed before updating them. this is done before the schema is updated, so that a failure
-    // can't leave the schema updating stats that aren't complete
-    def ingestUpdates(s: SimpleFeatureType): Boolean = s.statsEnabled && CassandraGeoMesaStats.updateOnIngest(s)
-    if (!ingestUpdates(previous) && ingestUpdates(sft)) {
-      stats.clearComplete(previous)
+    // can't leave the schema updating stats that aren't complete. an analysis that started before the update
+    // doesn't mark the stats as complete, as it wasn't analyzing a schema with ingest updates
+    if (!CassandraGeoMesaStats.ingestUpdates(previous) && CassandraGeoMesaStats.ingestUpdates(sft)) {
+      Seq(previous.getTypeName, sft.getTypeName).distinct.foreach(stats.clearComplete)
     }
   }
 
   override protected def onSchemaUpdated(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
-    super.onSchemaUpdated(sft, previous)
+    val names = Seq(previous.getTypeName, sft.getTypeName).distinct
+    try { super.onSchemaUpdated(sft, previous) } catch {
+      case NonFatal(e) =>
+        // the schema has been updated, but its stats may not have been moved to the new names yet, e.g. if
+        // updating the indices failed, so stop updating them on ingest until the schema is analyzed again
+        if (renamed(sft, previous)) {
+          stats.clearCompleteAfter(e, names: _*)
+        }
+        throw e
+    }
+    // if the stats are no longer updated on ingest, remove the obsolete marker. if this fails, the marker is
+    // ignored until it is removed when switching back to ingest updates
+    if (!CassandraGeoMesaStats.ingestUpdates(sft) &&
+        (CassandraGeoMesaStats.ingestUpdates(previous) || names.lengthCompare(1) > 0)) {
+      names.foreach { name =>
+        try { stats.clearComplete(name) } catch {
+          case NonFatal(e) => logger.warn(s"Error removing the complete stats marker for schema '$name':", e)
+        }
+      }
+    }
     // update the time-to-live of existing tables - note that this only affects rows written afterwards
     // this is done whenever an expiration is configured, so that tables created before expiration was supported
     // can be updated
@@ -124,6 +149,31 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
         }
       }
     }
+  }
+
+  override protected def onSchemaDeleted(sft: SimpleFeatureType): Unit = {
+    // remove the marker first, even if stats are disabled, so that a failure further on doesn't leave a schema
+    // that updates stats which may have been partially removed
+    try { stats.clearComplete(sft.getTypeName) } catch {
+      case NonFatal(e) =>
+        logger.error(s"Error removing the complete stats marker for schema '${sft.getTypeName}' - it will be " +
+            "removed if a schema with the same name is created again:", e)
+    }
+    super.onSchemaDeleted(sft)
+  }
+
+  /**
+   * Checks whether a schema update renames the schema or any of its attributes
+   *
+   * @param sft updated simple feature type
+   * @param previous previous simple feature type
+   * @return
+   */
+  private def renamed(sft: SimpleFeatureType, previous: SimpleFeatureType): Boolean = {
+    sft.getTypeName != previous.getTypeName ||
+        previous.getAttributeDescriptors.asScala.zipWithIndex.exists { case (d, i) =>
+          d.getLocalName != sft.getDescriptor(i).getLocalName
+        }
   }
 
   override protected def transitionIndices(sft: SimpleFeatureType): Unit = {

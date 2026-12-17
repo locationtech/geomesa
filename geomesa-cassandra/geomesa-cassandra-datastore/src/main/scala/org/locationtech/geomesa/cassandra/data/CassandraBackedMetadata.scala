@@ -10,6 +10,7 @@
 package org.locationtech.geomesa.cassandra.data
 
 import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
+import com.datastax.oss.driver.api.core.servererrors.InvalidQueryException
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
 import com.datastax.oss.driver.api.querybuilder.QueryBuilder
 import org.locationtech.geomesa.cassandra.schemaStatement
@@ -107,6 +108,41 @@ class CassandraBackedMetadata[T](
    */
   protected def writeStatement(statement: SimpleStatement): SimpleStatement = statement
 
+  /**
+   * Reads a value from the table, without the cache. Unlike `read(cache = false)`, this always queries the table,
+   * even if it didn't exist the last time this instance checked. The check is only repeated periodically, so it
+   * may miss a table that was created by another data store instance since then. A missing table is treated
+   * as empty
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @return value, if it exists
+   */
+  def readFromTable(typeName: String, key: String): Option[T] =
+    ifTableExists(scanValue(typeName, key), None).map(serializer.deserialize(typeName, _))
+
+  /**
+   * Deletes keys from the table. Unlike `remove`, this always deletes from the table, even if it didn't exist the
+   * last time this instance checked - see `readFromTable`
+   *
+   * @param typeName simple feature type name
+   * @param keys keys
+   */
+  def removeFromTable(typeName: String, keys: Seq[String]): Unit =
+    try { ifTableExists(delete(typeName, keys), ()) } finally { keys.foreach(invalidateCache(typeName, _)) }
+
+  /**
+   * Deletes all the keys of a feature type from the table, as a single partition delete. Unlike `delete`, this
+   * always deletes from the table, even if it didn't exist the last time this instance checked - see
+   * `readFromTable`. Clears the cached values of all feature types
+   *
+   * @param typeName simple feature type name
+   */
+  def deleteFromTable(typeName: String): Unit = {
+    val query = QueryBuilder.deleteFrom(catalog).whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName)).build()
+    try { ifTableExists(session.execute(writeStatement(query)), ()) } finally { resetCache() }
+  }
+
   override protected def write(typeName: String, rows: Seq[(String, Array[Byte])]): Unit = {
     rows.foreach { case (key, value) =>
       val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
@@ -158,4 +194,21 @@ class CassandraBackedMetadata[T](
 
   // applies the configured consistency level to a read statement
   private def read(statement: SimpleStatement): SimpleStatement = consistency.fold(statement)(statement.setConsistencyLevel)
+
+  /**
+   * Executes an operation against the table, treating a missing table as empty. Errors are propagated if the
+   * table exists
+   *
+   * @param op operation
+   * @param missing result if the table doesn't exist
+   * @tparam R result type
+   * @return
+   */
+  private def ifTableExists[R](op: => R, missing: => R): R = {
+    try { op } catch {
+      case e: InvalidQueryException if !checkIfTableExists =>
+        logger.debug(s"Table $catalog does not exist: ${e.getMessage}")
+        missing
+    }
+  }
 }
