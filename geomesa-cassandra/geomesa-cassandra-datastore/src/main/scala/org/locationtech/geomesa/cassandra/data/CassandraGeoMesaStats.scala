@@ -10,13 +10,13 @@ package org.locationtech.geomesa.cassandra.data
 
 import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
-import org.geotools.api.feature.simple.SimpleFeatureType
+import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.locationtech.geomesa.index.api.IndexAdapter
 import org.locationtech.geomesa.index.metadata.{MetadataSerializer, MetadataStringSerializer}
 import org.locationtech.geomesa.index.stats.GeoMesaStats.{GeoMesaStatWriter, StatUpdater}
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.{StatsMetadataSerializer, WritableStat}
 import org.locationtech.geomesa.index.stats.{MetadataBackedStats, NoopStatUpdater, Stat}
-import org.locationtech.geomesa.utils.geotools.GeoToolsDateFormat
+import org.locationtech.geomesa.utils.geotools.{GeoToolsDateFormat, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.CloseWithLogging
 
 import java.nio.ByteBuffer
@@ -24,6 +24,7 @@ import java.time.{Instant, ZoneOffset}
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -40,6 +41,10 @@ import scala.util.control.NonFatal
  * Updates are merged with the stored values by reading and re-writing them. Merges are serialized within a data store
  * instance, but concurrent merges from different data store instances (e.g. separate processes) may lose an update.
  * Re-running `stats-analyze` corrects the stats.
+ *
+ * A writer that is opened before the stats are complete doesn't track any features, until it is flushed after the
+ * stats are complete. A writer that is opened before its schema is updated stops updating the stats, unless the
+ * update only appends attributes.
  *
  * @param ds data store
  * @param metadata stats metadata
@@ -59,6 +64,13 @@ class CassandraGeoMesaStats(
 
   // counts the authoritative writes per schema, so that a failed analysis can tell if it modified the stored stats
   private val writes = new ConcurrentHashMap[String, AtomicLong]()
+
+  // read/write locks per schema. writers check if the stats are complete under the read lock, and renames hold the
+  // write lock, so that a writer that is opened during a rename sees its outcome
+  private val renameLocks = new ConcurrentHashMap[String, ReentrantReadWriteLock]()
+
+  // writer schemas that are no longer compatible with the stored schema, which have already been logged
+  private val stale = ConcurrentHashMap.newKeySet[String]()
 
   override val writer: GeoMesaStatWriter = new CassandraStatWriter()
 
@@ -99,9 +111,14 @@ class CassandraGeoMesaStats(
     val typeName = sft.getTypeName
     withLock(typeName) {
       try {
-        // check the marker for each update, so that open writers stop updating stats that are no longer complete,
-        // e.g. after a failed rename
-        if (!isComplete(typeName)) {
+        // check the schema and the marker for each update, so that open writers stop updating stats after the
+        // schema was updated, or if the stats are no longer complete, e.g. after a failed rename
+        if (!compatible(sft)) {
+          if (stale.add(s"$typeName:${SimpleFeatureTypes.encodeType(sft)}")) {
+            logger.warn(s"Dropping stats updates for schema '$typeName' from a writer that was opened before the " +
+                "schema was updated - re-open the writer to update the stats")
+          }
+        } else if (!isComplete(typeName)) {
           logger.debug(s"Dropping stats update for schema '$typeName' until it has been analyzed")
         } else {
           // read every value before writing any of them
@@ -182,7 +199,50 @@ class CassandraGeoMesaStats(
   private def invalidate(typeName: String, stats: Seq[WritableStat]): Unit =
     stats.foreach(s => metadata.invalidateCache(typeName, s.key))
 
+  /**
+   * Checks if stats tracked with a writer's schema can be merged with the stored stats. The schema must still exist
+   * with the same name and update stats on ingest, and its attributes must not have been renamed or changed, but
+   * new attributes may have been appended. Note that the stored schema may have been updated by another data store
+   * instance without this instance knowing about it yet.
+   *
+   * @param sft simple feature type of the writer
+   * @return
+   */
+  private def compatible(sft: SimpleFeatureType): Boolean = {
+    val current = ds.getSchema(sft.getTypeName)
+    current != null && ingestUpdates(current) && current.getAttributeCount >= sft.getAttributeCount &&
+        Iterator.range(0, sft.getAttributeCount).forall { i =>
+          val d = sft.getDescriptor(i)
+          val c = current.getDescriptor(i)
+          d.getLocalName == c.getLocalName && d.getType.getBinding == c.getType.getBinding
+        }
+  }
+
   private def writeCount(typeName: String): AtomicLong = writes.computeIfAbsent(typeName, _ => new AtomicLong())
+
+  private def renameLock(typeName: String): ReentrantReadWriteLock =
+    renameLocks.computeIfAbsent(typeName, _ => new ReentrantReadWriteLock())
+
+  private def withRenameReadLock[T](typeName: String)(fn: => T): T = {
+    val lock = renameLock(typeName).readLock()
+    lock.lock()
+    try { fn } finally {
+      lock.unlock()
+    }
+  }
+
+  // acquires the locks in a consistent order, to avoid deadlocks
+  private def withRenameWriteLocks[T](typeNames: Seq[String])(fn: => T): T = {
+    typeNames.distinct.sorted.foldRight(() => fn) { case (typeName, inner) =>
+      () => {
+        val lock = renameLock(typeName).writeLock()
+        lock.lock()
+        try { inner() } finally {
+          lock.unlock()
+        }
+      }
+    }.apply()
+  }
 
   private def withLock[T](typeName: String)(fn: => T): T =
     locks.computeIfAbsent(typeName, _ => new Object()).synchronized(fn)
@@ -226,14 +286,7 @@ class CassandraGeoMesaStats(
 
     override def updater(sft: SimpleFeatureType): StatUpdater = {
       try {
-        if (!ingestUpdates(sft)) {
-          NoopStatUpdater
-        } else if (isComplete(sft.getTypeName)) {
-          new CassandraStatUpdater(sft)
-        } else {
-          logger.debug(s"Not updating stats for schema '${sft.getTypeName}' until it has been analyzed")
-          NoopStatUpdater
-        }
+        if (ingestUpdates(sft)) { new CassandraStatUpdater(sft) } else { NoopStatUpdater }
       } catch {
         // stats are best-effort - don't fail the feature write
         case NonFatal(e) =>
@@ -252,15 +305,15 @@ class CassandraGeoMesaStats(
      * moved, but only if the new name didn't have any stats already. Otherwise, the schema needs to be analyzed
      * before its stats are updated on ingest again.
      *
-     * Ingest updates in this data store instance wait for the move. Writers in other processes should be stopped
-     * while a schema is updated, and re-opened afterwards.
+     * Ingest updates and new writers in this data store instance wait for the move. Writers in other processes
+     * should be stopped while a schema is updated, and re-opened afterwards.
      *
      * @param sft simple feature type
      * @param previous previous simple feature type
      */
     override def rename(sft: SimpleFeatureType, previous: SimpleFeatureType): Unit = {
       val names = Seq(previous.getTypeName, sft.getTypeName).distinct
-      withLocks(names) {
+      withRenameWriteLocks(names)(withLocks(names) {
         // the stats table may have been created by another data store since we last checked for it, which would
         // hide the stats to move
         metadata.resetCache()
@@ -285,7 +338,7 @@ class CassandraGeoMesaStats(
             }
           }
         }
-      }
+      })
     }
 
     // checks that there aren't any existing stats for a type name - any error is considered as existing stats
@@ -294,22 +347,58 @@ class CassandraGeoMesaStats(
   }
 
   /**
-   * Stat updater that logs errors instead of failing the feature write. The stats can be corrected by re-running
-   * `stats-analyze`
+   * Stat updater that only tracks features once the stats of the schema are complete. Until then, it's dormant:
+   * it ignores features, and checks the stats again when it's flushed. Features written before that are not
+   * included in the stats. Errors are logged instead of failing the feature write. The stats can be corrected by
+   * re-running `stats-analyze`
    *
    * @param sft simple feature type
    */
-  class CassandraStatUpdater(sft: SimpleFeatureType) extends MetadataStatUpdater(sft) {
+  class CassandraStatUpdater(sft: SimpleFeatureType) extends StatUpdater {
+
+    // note: creating the delegate reads the stored bounds, so a dormant updater doesn't create it
+    private var delegate: Option[StatUpdater] = activate()
+
+    override def add(sf: SimpleFeature): Unit = delegate.foreach(_.add(sf))
+
+    override def remove(sf: SimpleFeature): Unit = delegate.foreach(_.remove(sf))
 
     override def flush(): Unit = {
-      try { super.flush() } catch {
-        case NonFatal(e) => logger.error(s"Error updating stats for schema '${sft.getTypeName}':", e)
+      delegate match {
+        case None => delegate = activate()
+        case Some(d) =>
+          try { d.flush() } catch {
+            case NonFatal(e) => logger.error(s"Error updating stats for schema '${sft.getTypeName}':", e)
+          }
       }
     }
 
     override def close(): Unit = {
-      try { super.close() } catch {
-        case NonFatal(e) => logger.error(s"Error updating stats for schema '${sft.getTypeName}':", e)
+      delegate.foreach { d =>
+        try { d.close() } catch {
+          case NonFatal(e) => logger.error(s"Error updating stats for schema '${sft.getTypeName}':", e)
+        }
+      }
+    }
+
+    private def activate(): Option[StatUpdater] = {
+      try {
+        withRenameReadLock(sft.getTypeName) {
+          if (!compatible(sft)) {
+            logger.debug(s"Not updating stats for schema '${sft.getTypeName}', as the schema has been updated")
+            None
+          } else if (!isComplete(sft.getTypeName)) {
+            logger.debug(s"Not updating stats for schema '${sft.getTypeName}' until it has been analyzed")
+            None
+          } else {
+            Some(new MetadataStatUpdater(sft))
+          }
+        }
+      } catch {
+        case NonFatal(e) =>
+          logger.warn(s"Error checking the stats of schema '${sft.getTypeName}' - stats will not be updated until " +
+              "the writer is flushed:", e)
+          None
       }
     }
   }

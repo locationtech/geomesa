@@ -33,7 +33,7 @@ import org.locationtech.geomesa.utils.concurrent.CachedThreadPool
 import org.locationtech.geomesa.utils.conf.FeatureExpiration.FeatureTimeExpiration
 import org.locationtech.geomesa.utils.geotools.converters.FastConverter
 import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpecParser
-import org.locationtech.geomesa.utils.geotools.{SchemaBuilder, SimpleFeatureTypes}
+import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SchemaBuilder, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.CloseWithLogging
 import org.slf4j.LoggerFactory
 import org.specs2.matcher.MatchResult
@@ -1658,6 +1658,185 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
     }
 
+    "only track features in writers once the stats are complete" in {
+      val catalog = "test_stats_dormant"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatsdormant"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        val sft = store.getSchema(typeName)
+        store.stats.clearComplete(typeName)
+        // written before the analysis
+        writeFeatures(store, sft, 0 until 2)
+        storedCount(store, typeName) must beNone
+
+        // a writer in another data store doesn't read any stats while it's dormant
+        val (other, intercepting) = interceptedStore(catalog)
+        try {
+          val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+          intercepting.intercept { s =>
+            val q = InterceptingSession.query(s)
+            if (q.startsWith("SELECT") && q.contains(s"FROM ${other.stats.metadata.catalog} ")) {
+              reads.incrementAndGet()
+            }
+          }
+          val writer = other.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+          try {
+            store.stats.writer.analyze(sft)
+            storedCount(store, typeName) must beSome(2L)
+            // written after the analysis, but before the writer checks the stats again
+            writeFeatures(writer, sft, 2 until 5)
+            reads.get mustEqual 0
+            writer.asInstanceOf[java.io.Flushable].flush()
+            // written after the writer checked the stats again
+            writeFeatures(writer, sft, 5 until 9)
+          } finally {
+            writer.close()
+          }
+          reads.get must beGreaterThan(0)
+        } finally {
+          other.dispose()
+        }
+        // the stats include the features written before the analysis, and after the writer checked the stats again
+        storedCount(store, typeName) must beSome(6L)
+        CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList must haveLength(9)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "stop updating stats from writers opened before a schema update" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+      import SimpleFeatureTypes.Configs.StatsEnabled
+
+      val catalog = "test_stats_stale"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatsstale"
+      def update(mode: Option[String], stats: Boolean = true): Unit = {
+        val update = SimpleFeatureTypes.copy(store.getSchema(typeName))
+        mode.foreach(update.getUserData.put(StatsUpdateKey, _))
+        update.getUserData.put(StatsEnabled, String.valueOf(stats))
+        store.updateSchema(typeName, update)
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+
+        // appending an attribute doesn't affect open writers
+        var writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        val appended = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.add(SimpleFeatureSpecParser.parseAttribute("extra:String").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update
+        }
+        store.updateSchema(typeName, appended)
+        writeFeatures(writer, sft, 4 until 6)
+        writer.close()
+        storedCount(store, typeName) must beSome(6L)
+
+        // switching to 'analyze' stops the updates of open writers
+        writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        update(Some("analyze"))
+        writeFeatures(writer, sft, 6 until 8)
+        writer.close()
+        storedCount(store, typeName) must beSome(6L)
+
+        update(Some("ingest"))
+        store.stats.writer.analyze(store.getSchema(typeName))
+        storedCount(store, typeName) must beSome(8L)
+
+        // disabling stats stops the updates of open writers
+        writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        update(None, stats = false)
+        writeFeatures(writer, sft, 8 until 10)
+        writer.close()
+        storedCount(store, typeName) must beNone
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "wait for renames before updating stats in the same data store" in {
+      val catalog = "test_stats_contention"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatscontention"
+      def stats(s: com.datastax.oss.driver.api.core.cql.Statement[_], name: String): Boolean =
+        InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+            InterceptingSession.values(s).headOption.contains(name)
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+
+        // opening a writer doesn't wait for a merge in progress
+        val mergeBlocked = new java.util.concurrent.CountDownLatch(1)
+        val releaseMerge = new java.util.concurrent.CountDownLatch(1)
+        val once = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.intercept { s =>
+          if (stats(s, typeName) && once.compareAndSet(true, false)) {
+            mergeBlocked.countDown()
+            releaseMerge.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val merging = CachedThreadPool.submit(() => writeFeatures(store, sft, 4 until 6))
+        mergeBlocked.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+        val opened = CachedThreadPool.submit(() => store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT).close())
+        opened.get(60, java.util.concurrent.TimeUnit.SECONDS) must not(throwAn[Exception])
+        releaseMerge.countDown()
+        merging.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        storedCount(store, typeName) must beSome(6L)
+
+        // a writer opened before the rename, with the old schema
+        val old = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        writeFeatures(old, sft, 6 until 8)
+
+        val moveBlocked = new java.util.concurrent.CountDownLatch(1)
+        val releaseMove = new java.util.concurrent.CountDownLatch(1)
+        val once2 = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.intercept { s =>
+          if (stats(s, s"${typeName}2") && once2.compareAndSet(true, false)) {
+            moveBlocked.countDown()
+            releaseMove.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val renaming =
+          CachedThreadPool.submit(() => store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2")))
+        moveBlocked.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+
+        // a new writer waits for the stats to be moved
+        val opener = new Thread(() => {
+          val writer = store.getFeatureWriterAppend(s"${typeName}2", Transaction.AUTO_COMMIT)
+          try { writeFeatures(writer, store.getSchema(s"${typeName}2"), 8 until 11) } finally { writer.close() }
+        })
+        opener.start()
+        blockedIn(opener, "java.util.concurrent.locks.ReentrantReadWriteLock") must beTrue
+        // the writer with the old schema waits for the move as well
+        val closer = new Thread(() => old.close())
+        closer.start()
+        blockedIn(closer, classOf[CassandraGeoMesaStats].getName) must beTrue
+
+        releaseMove.countDown()
+        renaming.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        opener.join(60000)
+        closer.join(60000)
+        intercepting.reset()
+        // the new writer updated the moved stats, but the update of the old writer was dropped
+        storedCount(store, s"${typeName}2") must beSome(9L)
+        complete(store, s"${typeName}2") must beSome
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
     "drop the stats table on delete" in {
       val catalog = "test_stats_delete"
       val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
@@ -1702,14 +1881,53 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
    * @param ids feature ids
    */
   def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, ids: Range): Unit = {
-    val features = ids.map { i =>
-      val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
-        s"POINT(4${i % 10} 5${i % 10})")
-      sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
-      sf: SimpleFeature
-    }
     store.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
-        .addFeatures(new ListFeatureCollection(sft, features.asJava))
+        .addFeatures(new ListFeatureCollection(sft, testFeatures(sft, ids).asJava))
+  }
+
+  /**
+   * Writes features with ids from the given range to an open feature writer
+   *
+   * @param writer feature writer
+   * @param sft simple feature type
+   * @param ids feature ids
+   */
+  def writeFeatures(writer: FeatureWriter[SimpleFeatureType, SimpleFeature], sft: SimpleFeatureType, ids: Range): Unit =
+    testFeatures(sft, ids).foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+
+  /**
+   * Creates features with ids from the given range, for the first three attributes of the schema
+   * (name, dtg, geom)
+   *
+   * @param sft simple feature type
+   * @param ids feature ids
+   * @return
+   */
+  def testFeatures(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+    val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
+      s"POINT(4${i % 10} 5${i % 10})")
+    sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+    sf
+  }
+
+  /**
+   * Waits until a thread is blocked in a method of the given class
+   *
+   * @param thread thread
+   * @param frame class name of the blocking method, or a prefix of it
+   * @return true if the thread is blocked
+   */
+  def blockedIn(thread: Thread, frame: String): Boolean = {
+    val end = System.currentTimeMillis() + 60000
+    def blocked: Boolean = {
+      val state = thread.getState
+      (state == Thread.State.WAITING || state == Thread.State.BLOCKED || state == Thread.State.TIMED_WAITING) &&
+          thread.getStackTrace.exists(_.getClassName.startsWith(frame))
+    }
+    while (!blocked && thread.isAlive && System.currentTimeMillis() < end) {
+      Thread.sleep(10)
+    }
+    blocked
   }
 
   /**
