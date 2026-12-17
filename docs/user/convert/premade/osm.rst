@@ -35,7 +35,7 @@ commands:
 
 ::
 
-    mvn clean install -DskipTests
+    mvn clean install -Dmaven.test.skip
     mvn dependency:copy-dependencies -DincludeScope=compile -DoutputDirectory=$GEOMESA_HOME/lib
     cp target/geomesa-convert-osm_{{scala_binary_version}}-{{release}}.jar $GEOMESA_HOME/lib
 

@@ -13,7 +13,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.trino.jdbc.TrinoResultSet;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.locationtech.geomesa.trino.datastore.testcontainers.GeoMesaTrinoContainer;
 import org.locationtech.geomesa.trino.datastore.testcontainers.IcebergRestContainer;
@@ -79,8 +78,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       file → 1 file → 100 rows.</li>
  * </ul>
  *
- * <p>Tagged {@code integration} and named {@code *IT} so the fast surefire lane skips it (see this
- * module's {@code excludedGroups=integration}) and Failsafe runs it under {@code -DskipITs=false}.
+ * <p>Runs under surefire as part of the regular build, against Trino, Iceberg REST and SeaweedFS
+ * testcontainers.
  */
 class VisibilityPruningEndToEndTest {
 

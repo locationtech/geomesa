@@ -14,7 +14,6 @@ import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
@@ -35,9 +34,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * that writes the SFT property (the {@code spatial.regions} table is XZ2-partitioned, so the
  * naming heuristic alone would bind it to generic {@code Geometry} — binding {@code Polygon}
  * proves the SFT drove it). Skips when the tables are absent.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
-class GeometrySubtypeIT {
+class GeometrySubtypeCheck {
 
     private static DataStore ds;
     private static Set<String> tables = Set.of();

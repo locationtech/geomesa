@@ -23,7 +23,6 @@ import org.geotools.filter.text.ecql.ECQL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.locationtech.jts.geom.Geometry;
 
@@ -36,8 +35,18 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@Tag("integration")
-class TrinoDataStoreIT {
+/**
+ * End-to-end check of the GeoTools datastore against a live Trino: schema discovery, and
+ * per-filter feature counts compared with the equivalent direct JDBC {@code COUNT(*)}.
+ *
+ * <p>Requires a running Trino at localhost:8080 with the plugin loaded, a
+ * {@code spatial_iceberg} catalog and the demo {@code spatial.observations} table.
+ * Skips (JUnit assumption) when Trino is unreachable or the table is absent.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
+ */
+class TrinoDataStoreCheck {
 
     private static DataStore ds;
     private static final FilterFactory FF = CommonFactoryFinder.getFilterFactory();
