@@ -74,6 +74,9 @@ class CassandraGeoMesaStats(
   // writer schemas that are no longer compatible with the stored schema, which have already been logged
   private val stale = ConcurrentHashMap.newKeySet[String]()
 
+  // schemas where updates from open writers were dropped as the stats weren't complete, which have been logged
+  private val incomplete = ConcurrentHashMap.newKeySet[String]()
+
   override val writer: GeoMesaStatWriter = new CassandraStatWriter()
 
   /**
@@ -121,8 +124,14 @@ class CassandraGeoMesaStats(
                 "schema was updated - re-open the writer to update the stats")
           }
         } else if (!isComplete(typeName)) {
-          logger.debug(s"Dropping stats update for schema '$typeName' until it has been analyzed")
+          if (incomplete.add(typeName)) {
+            logger.warn(s"Dropping stats updates for schema '$typeName', as its stats are not complete - " +
+                "run stats-analyze to update them on ingest again")
+          } else {
+            logger.debug(s"Dropping stats update for schema '$typeName' until it has been analyzed")
+          }
         } else {
+          incomplete.remove(typeName)
           merge(typeName, stats)
         }
       } catch {
@@ -150,6 +159,10 @@ class CassandraGeoMesaStats(
       readFailures.tail.foreach(e.addSuppressed)
       throw e
     }
+    if (reads.exists(_.isFailure)) {
+      // some reads weren't sent, without a failure, i.e. we were interrupted
+      throw new IllegalStateException(s"Interrupted reading the stats of schema '$typeName'")
+    }
     val values = stats.zip(reads).map { case (s, read) =>
       // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
       // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
@@ -162,13 +175,14 @@ class CassandraGeoMesaStats(
       values.foreach { case (k, _) => metadata.invalidateCache(typeName, k) }
     }
     val failures = writes.collect { case Failure(e) if e ne NotSent.exception => e }
-    if (failures.nonEmpty) {
+    val notSent = writes.count { case Failure(e) => e eq NotSent.exception; case _ => false }
+    if (failures.nonEmpty || notSent > 0) {
+      // note: values are only not sent after a failure, or if we were interrupted
       val unknown = failures.count(isTimeout)
-      val notSent = writes.count { case Failure(e) => e eq NotSent.exception; case _ => false }
       logger.error(s"Error updating stats for schema '$typeName' - of ${writes.length} values, " +
           s"${writes.count(_.isSuccess)} were written, ${failures.length - unknown} failed, $unknown timed out and " +
           s"may have been written, and $notSent were not sent. Re-run stats-analyze to correct the stats:",
-        failures.head)
+        failures.headOption.getOrElse(new IllegalStateException("Interrupted writing the stats")))
     }
   }
 
@@ -402,7 +416,8 @@ class CassandraGeoMesaStats(
         if (complete && ingestUpdates(previous) && ingestUpdates(sft)) {
           if (!clean) {
             logger.warn(s"Found existing stats for schema '${sft.getTypeName}' before renaming " +
-                s"'${previous.getTypeName}' - stats will not be updated on ingest until the schema is analyzed")
+                s"'${previous.getTypeName}', or couldn't check for them - stats will not be updated on ingest until " +
+                "the schema is analyzed")
           } else {
             try { markComplete(sft.getTypeName) } catch {
               case NonFatal(e) =>
@@ -415,8 +430,11 @@ class CassandraGeoMesaStats(
     }
 
     // checks that there aren't any existing stats for a type name - any error is considered as existing stats
-    private def hasNoStats(typeName: String): Boolean =
-      Try(metadata.scan(typeName, "", cache = false).isEmpty).getOrElse(false)
+    private def hasNoStats(typeName: String): Boolean = {
+      try { metadata.scan(typeName, "", cache = false).isEmpty } catch {
+        case NonFatal(e) => logger.warn(s"Error checking for existing stats of schema '$typeName':", e); false
+      }
+    }
   }
 
   /**

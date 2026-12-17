@@ -60,8 +60,8 @@ updates on ingest apply. An analysis of a schema with the ``analyze`` setting do
 the setting is changed while the analysis is running.
 
 A feature writer that is opened before the statistics are complete (e.g. an ingest that is already running) doesn't
-track the features it writes. It checks the statistics again when it is flushed, and only counts the features it
-writes after that. Features written in between are not counted until the next ``stats-analyze``.
+track the features it writes or deletes. It checks the statistics again when it is flushed, and only counts the
+changes after that. Changes in between are not reflected until the next ``stats-analyze``.
 
 To change a schema, stop the feature writers (see :ref:`cli_update_schema`), update the schema, and re-open them.
 A writer that was opened before a schema update stops updating the statistics, unless the update only appended

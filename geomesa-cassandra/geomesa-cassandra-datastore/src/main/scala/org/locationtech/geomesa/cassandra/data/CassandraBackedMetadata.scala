@@ -135,13 +135,14 @@ class CassandraBackedMetadata[T](
   /**
    * Deletes all the keys of a feature type from the table, as a single partition delete. Unlike `delete`, this
    * always deletes from the table, even if it didn't exist the last time this instance checked - see
-   * `readFromTable`. Clears the cached values of all feature types
+   * `readFromTable`
    *
    * @param typeName simple feature type name
    */
   def deleteFromTable(typeName: String): Unit = {
     val query = QueryBuilder.deleteFrom(catalog).whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName)).build()
-    try { ifTableExists(session.execute(writeStatement(query)), ()) } finally { resetCache() }
+    // note: delete(typeName) clears the cached values of the type, after checking that no rows are left
+    try { ifTableExists(session.execute(writeStatement(query)), ()) } finally { delete(typeName) }
   }
 
   /**
