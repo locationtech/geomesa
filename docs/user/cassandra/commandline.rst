@@ -86,10 +86,10 @@ Statistics updated on ingest are approximate, as with the other data stores:
 * Errors updating the statistics are logged, and don't fail the feature write. The failed update is dropped.
 * If ``stats-analyze`` fails after it started writing the statistics, updates on ingest stop until it is run again
   successfully.
-* Each flush or close of a feature writer reads the stored statistics and writes them back, one at a time, at
-  ``LOCAL_QUORUM``. Writing features in many small transactions (e.g. single-feature WFS-T inserts) adds this overhead
-  to each of them, and while a write waits for a slow replica, other writes of the same schema through the same data
-  store instance wait as well. Use the ``analyze`` setting for schemas where this matters.
+* Each flush or close of a feature writer reads the stored statistics and then writes them back, at ``LOCAL_QUORUM``,
+  with up to 32 requests in flight. Writing features in many small transactions (e.g. single-feature WFS-T inserts)
+  adds this overhead to each of them, and while an update waits for a slow replica, other updates of the same schema
+  through the same data store instance wait as well. Use the ``analyze`` setting for schemas where this matters.
 
 Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates, or
 periodically for schemas with feature expiry. Until a schema has been analyzed or updated, no cached statistics are

@@ -9,7 +9,8 @@
 package org.locationtech.geomesa.cassandra.data
 
 import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
-import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
+import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException
+import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession, DriverTimeoutException}
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.locationtech.geomesa.index.api.IndexAdapter
 import org.locationtech.geomesa.index.metadata.{MetadataSerializer, MetadataStringSerializer}
@@ -22,11 +23,11 @@ import org.locationtech.geomesa.utils.io.CloseWithLogging
 import java.nio.ByteBuffer
 import java.time.{Instant, ZoneOffset}
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.{CompletableFuture, CompletionException, CompletionStage, ConcurrentHashMap, ExecutionException, Semaphore}
 import java.util.concurrent.locks.ReentrantReadWriteLock
-import scala.util.Try
 import scala.util.control.NonFatal
+import scala.util.{Failure, Success, Try}
 
 /**
  * Cassandra stats implementation. Stats are stored in a separate table. They are calculated by `stats-analyze`
@@ -40,7 +41,8 @@ import scala.util.control.NonFatal
  *
  * Updates are merged with the stored values by reading and re-writing them. Merges are serialized within a data store
  * instance, but concurrent merges from different data store instances (e.g. separate processes) may lose an update.
- * Re-running `stats-analyze` corrects the stats.
+ * Re-running `stats-analyze` corrects the stats. Within a merge, the values are read concurrently, and then written
+ * concurrently, with a limit on the number of requests in flight.
  *
  * A writer that is opened before the stats are complete doesn't track any features, until it is flushed after the
  * stats are complete. A writer that is opened before its schema is updated stops updating the stats, unless the
@@ -121,22 +123,93 @@ class CassandraGeoMesaStats(
         } else if (!isComplete(typeName)) {
           logger.debug(s"Dropping stats update for schema '$typeName' until it has been analyzed")
         } else {
-          // read every value before writing any of them
-          val values = stats.map { s =>
-            // read directly from the table, so that we see the latest value, including writes from other data
-            // stores, even if the table was created after this data store last checked for it.
-            // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
-            // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
-            // stat in place, which is either a new object, or the updater's tracked stat (which is reset after
-            // flushing)
-            s.key -> nonNegative(metadata.readFromTable(typeName, s.key).map(_ + s.stat).getOrElse(s.stat))
-          }
-          metadata.insert(typeName, values.toMap)
+          merge(typeName, stats)
         }
       } catch {
         case NonFatal(e) =>
           invalidate(typeName, stats)
           logger.error(s"Error updating stats for schema '$typeName':", e)
+      }
+    }
+  }
+
+  /**
+   * Merges stats into the stored values. All the values are read before any of them are written. If any read
+   * fails, nothing is written. If any write fails, the remaining keys are not written. Failed updates are not
+   * retried, as the outcome of a timed-out write is unknown
+   *
+   * @param typeName simple feature type name
+   * @param stats stats to merge
+   */
+  private def merge(typeName: String, stats: Seq[WritableStat]): Unit = {
+    // read directly from the table, so that we see the latest value, including writes from other data
+    // stores, even if the table was created after this data store last checked for it
+    val reads = bounded(stats)(s => metadata.readBytesFromTableAsync(typeName, s.key))
+    val readFailures = reads.collect { case Failure(e) if e ne NotSent.exception => e }
+    readFailures.headOption.foreach { e =>
+      readFailures.tail.foreach(e.addSuppressed)
+      throw e
+    }
+    val values = stats.zip(reads).map { case (s, read) =>
+      // deletes are merged as negative counts, which shouldn't result in negative values even if the stored
+      // value is missing or incomplete (e.g. after a failed write). note: the clamp modifies the merged
+      // stat in place, which is either a new object, or the updater's tracked stat (which is reset after
+      // flushing)
+      val stored = read.get.map(metadata.serializer.deserialize(typeName, _))
+      s.key -> nonNegative(stored.map(_ + s.stat).getOrElse(s.stat))
+    }
+    val writes = try { bounded(values) { case (k, v) => metadata.writeToTableAsync(typeName, k, v) } } finally {
+      values.foreach { case (k, _) => metadata.invalidateCache(typeName, k) }
+    }
+    val failures = writes.collect { case Failure(e) if e ne NotSent.exception => e }
+    if (failures.nonEmpty) {
+      val unknown = failures.count(isTimeout)
+      val notSent = writes.count { case Failure(e) => e eq NotSent.exception; case _ => false }
+      logger.error(s"Error updating stats for schema '$typeName' - of ${writes.length} values, " +
+          s"${writes.count(_.isSuccess)} were written, ${failures.length - unknown} failed, $unknown timed out and " +
+          s"may have been written, and $notSent were not sent. Re-run stats-analyze to correct the stats:",
+        failures.head)
+    }
+  }
+
+  /**
+   * Runs asynchronous requests with a limit on the number in flight, and waits for all of them to complete. Once
+   * a request fails, the remaining requests are not sent
+   *
+   * @param inputs inputs
+   * @param request creates a request for an input
+   * @tparam T input type
+   * @tparam R result type
+   * @return the outcome of each request, in order
+   */
+  private def bounded[T, R](inputs: Seq[T])(request: T => CompletionStage[R]): Seq[Try[R]] = {
+    val permits = new Semaphore(MaxRequestsInFlight)
+    val failed = new AtomicBoolean(false)
+    def acquire(): Boolean = {
+      try { permits.acquire(); true } catch {
+        case _: InterruptedException => Thread.currentThread().interrupt(); failed.set(true); false
+      }
+    }
+    val futures = inputs.map { input =>
+      if (failed.get || !acquire()) {
+        NotSent.future.asInstanceOf[CompletableFuture[R]]
+      } else if (failed.get) {
+        permits.release()
+        NotSent.future.asInstanceOf[CompletableFuture[R]]
+      } else {
+        val future = try { request(input).toCompletableFuture } catch {
+          case NonFatal(e) => val f = new CompletableFuture[R](); f.completeExceptionally(e); f
+        }
+        future.whenComplete((_, e) => { if (e != null) { failed.set(true) }; permits.release() })
+        future
+      }
+    }
+    // wait for every request, including after a failure or an interrupt, so that none are still running once we
+    // release the merge lock
+    futures.map { f =>
+      try { Success(f.join()) } catch {
+        case e: CompletionException => Failure(unwrap(e))
+        case e: java.util.concurrent.CancellationException => Failure(e)
       }
     }
   }
@@ -407,6 +480,28 @@ class CassandraGeoMesaStats(
 object CassandraGeoMesaStats {
 
   import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
+
+  /**
+   * Max number of concurrent reads or writes when merging a stats update
+   */
+  private val MaxRequestsInFlight = 32
+
+  // placeholder for requests that weren't sent, after an earlier request failed
+  private object NotSent {
+    val exception = new IllegalStateException("Not sent, as an earlier request failed")
+    val future: CompletableFuture[Any] = { val f = new CompletableFuture[Any](); f.completeExceptionally(exception); f }
+  }
+
+  // unwraps the exceptions from a completion stage
+  private def unwrap(e: Throwable): Throwable = e match {
+    case c: CompletionException if c.getCause != null => unwrap(c.getCause)
+    case c: ExecutionException if c.getCause != null => unwrap(c.getCause)
+    case _ => e
+  }
+
+  // checks if a request timed out, in which case it may have been applied
+  private def isTimeout(e: Throwable): Boolean =
+    e.isInstanceOf[DriverTimeoutException] || e.isInstanceOf[WriteTimeoutException]
 
   /**
    * State table key recording that the stats for a schema are complete, i.e. calculated from the full data set

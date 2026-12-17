@@ -1837,6 +1837,88 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
     }
 
+    "merge stats with a bounded number of concurrent requests" in {
+      val catalog = "test_stats_bounded"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsbounded"
+      // features spread over a year, so that an update has more keys than the max number of requests in flight
+      def write(sft: SimpleFeatureType, ids: Range): Unit = {
+        val features = ids.map { i =>
+          val dtg = java.time.Instant.parse("2014-01-01T00:00:00Z").plus(java.time.Duration.ofDays((i % 52) * 7L))
+          val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", dtg.toString, s"POINT(4${i % 10} 5${i % 10})")
+          sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+          sf: SimpleFeature
+        }
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+            .addFeatures(new ListFeatureCollection(sft, features.asJava))
+      }
+      def stats(s: com.datastax.oss.driver.api.core.cql.Statement[_], op: String): Boolean = {
+        val q = InterceptingSession.query(s)
+        q.startsWith(op) && q.contains(s" ${store.stats.metadata.catalog} ") &&
+            (q.contains(s"'$typeName'") || InterceptingSession.values(s).headOption.contains(typeName))
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        intercepting.reset()
+        write(sft, 0 until 104)
+        storedCount(store, typeName) must beSome(104L)
+        statKeys(store, typeName).length must beGreaterThan(64)
+        intercepting.peakInFlight must beBetween(2, 32)
+
+        // a failed read doesn't write anything
+        val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+        val inserts = new java.util.concurrent.atomic.AtomicInteger(0)
+        intercepting.intercept { s =>
+          if (stats(s, "SELECT") && reads.incrementAndGet() == 40) {
+            throw new RuntimeException("test failure")
+          } else if (stats(s, "INSERT")) {
+            inserts.incrementAndGet()
+          }
+        }
+        write(sft, 104 until 208) must not(throwAn[Exception])
+        reads.get must beGreaterThanOrEqualTo(40)
+        inserts.get mustEqual 0
+        storedCount(store, typeName) must beSome(104L)
+
+        // a failed write stops the remaining writes, and the update isn't retried
+        inserts.set(0)
+        intercepting.intercept { s =>
+          if (stats(s, "INSERT") && inserts.incrementAndGet() == 5) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        write(sft, 208 until 312) must not(throwAn[Exception])
+        inserts.get mustEqual 5
+        intercepting.reset()
+        store.stats.writer.analyze(sft)
+        storedCount(store, typeName) must beSome(312L)
+
+        // the merge waits for every request in flight, even after a failure
+        inserts.set(0)
+        val latch = new java.util.concurrent.CountDownLatch(1)
+        val first = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.delayAsync(s => if (stats(s, "INSERT") && first.compareAndSet(true, false)) { Some(latch) } else { None })
+        intercepting.intercept { s =>
+          if (stats(s, "INSERT") && inserts.incrementAndGet() == 3) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        val returned = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val writer = new Thread(() => { write(sft, 312 until 416); returned.set(true) })
+        writer.start()
+        blockedIn(writer, "java.util.concurrent.CompletableFuture", "join") must beTrue
+        returned.get must beFalse
+        latch.countDown()
+        writer.join(60000)
+        returned.get must beTrue
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
     "drop the stats table on delete" in {
       val catalog = "test_stats_delete"
       val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
@@ -1917,12 +1999,12 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
    * @param frame class name of the blocking method, or a prefix of it
    * @return true if the thread is blocked
    */
-  def blockedIn(thread: Thread, frame: String): Boolean = {
+  def blockedIn(thread: Thread, frame: String, method: String = null): Boolean = {
     val end = System.currentTimeMillis() + 60000
     def blocked: Boolean = {
       val state = thread.getState
       (state == Thread.State.WAITING || state == Thread.State.BLOCKED || state == Thread.State.TIMED_WAITING) &&
-          thread.getStackTrace.exists(_.getClassName.startsWith(frame))
+          thread.getStackTrace.exists(f => f.getClassName.startsWith(frame) && (method == null || f.getMethodName == method))
     }
     while (!blocked && thread.isAlive && System.currentTimeMillis() < end) {
       Thread.sleep(10)

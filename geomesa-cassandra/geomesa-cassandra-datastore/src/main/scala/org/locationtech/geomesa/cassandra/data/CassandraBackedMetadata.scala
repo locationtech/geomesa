@@ -19,6 +19,7 @@ import org.locationtech.geomesa.index.metadata._
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletionStage
 import scala.collection.JavaConverters._
 
 /**
@@ -143,6 +144,45 @@ class CassandraBackedMetadata[T](
     try { ifTableExists(session.execute(writeStatement(query)), ()) } finally { resetCache() }
   }
 
+  /**
+   * Reads a serialized value from the table asynchronously - see `readFromTable`. The value isn't deserialized, so
+   * that deserialization doesn't run on a driver thread
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @return serialized value, if it exists
+   */
+  def readBytesFromTableAsync(typeName: String, key: String): CompletionStage[Option[Array[Byte]]] = {
+    val query = QueryBuilder.selectFrom(catalog).column("value")
+      .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
+      .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
+      .build()
+    session.executeAsync(read(query))
+      .thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
+      .exceptionally { e =>
+        unwrap(e) match {
+          case _: InvalidQueryException if !checkIfTableExists => None
+          case cause => throw new java.util.concurrent.CompletionException(cause)
+        }
+      }
+  }
+
+  /**
+   * Writes a value to the table asynchronously. The cached value isn't updated, so the caller should invalidate
+   * it once the write is complete
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @param value value
+   * @return
+   */
+  def writeToTableAsync(typeName: String, key: String, value: T): CompletionStage[Void] = {
+    ensureTableExists()
+    val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
+      typeName, key, toColumn(serializer.serialize(typeName, value)))
+    session.executeAsync(writeStatement(insert)).thenApply[Void](_ => null)
+  }
+
   override protected def write(typeName: String, rows: Seq[(String, Array[Byte])]): Unit = {
     rows.foreach { case (key, value) =>
       val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
@@ -194,6 +234,13 @@ class CassandraBackedMetadata[T](
 
   // applies the configured consistency level to a read statement
   private def read(statement: SimpleStatement): SimpleStatement = consistency.fold(statement)(statement.setConsistencyLevel)
+
+  // unwraps the exceptions from a completion stage
+  private def unwrap(e: Throwable): Throwable = e match {
+    case c: java.util.concurrent.CompletionException if c.getCause != null => unwrap(c.getCause)
+    case c: java.util.concurrent.ExecutionException if c.getCause != null => unwrap(c.getCause)
+    case _ => e
+  }
 
   /**
    * Executes an operation against the table, treating a missing table as empty. Errors are propagated if the

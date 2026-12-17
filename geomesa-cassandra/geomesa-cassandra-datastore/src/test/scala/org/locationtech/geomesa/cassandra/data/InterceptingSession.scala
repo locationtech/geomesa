@@ -12,6 +12,8 @@ import com.datastax.oss.driver.api.core.CqlSession
 import com.datastax.oss.driver.api.core.cql.{BoundStatement, SimpleStatement, Statement}
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CompletableFuture, CompletionStage, CountDownLatch, TimeUnit}
 
 /**
  * Wraps a session so that tests can inspect, delay or fail statements before they are sent
@@ -22,6 +24,12 @@ class InterceptingSession(delegate: CqlSession) {
 
   @volatile
   private var interceptor: Statement[_] => Unit = InterceptingSession.NoOp
+
+  @volatile
+  private var delay: Statement[_] => Option[CountDownLatch] = InterceptingSession.NoDelay
+
+  private val inFlight = new AtomicInteger(0)
+  private val peak = new AtomicInteger(0)
 
   val session: CqlSession =
     Proxy.newProxyInstance(classOf[CqlSession].getClassLoader, Array(classOf[CqlSession]), new Handler())
@@ -36,9 +44,28 @@ class InterceptingSession(delegate: CqlSession) {
   def intercept(f: Statement[_] => Unit): Unit = interceptor = f
 
   /**
-   * Removes any interceptor
+   * Sets a function that can delay asynchronous statements: if it returns a latch, the statement is sent once the
+   * latch is released, without blocking the caller
+   *
+   * @param f delay function
    */
-  def reset(): Unit = interceptor = InterceptingSession.NoOp
+  def delayAsync(f: Statement[_] => Option[CountDownLatch]): Unit = delay = f
+
+  /**
+   * Removes any interceptor or delay, and resets the peak number of asynchronous requests in flight
+   */
+  def reset(): Unit = {
+    interceptor = InterceptingSession.NoOp
+    delay = InterceptingSession.NoDelay
+    peak.set(0)
+  }
+
+  /**
+   * The peak number of asynchronous requests in flight since the last reset
+   *
+   * @return
+   */
+  def peakInFlight: Int = peak.get
 
   private class Handler extends InvocationHandler {
     override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
@@ -48,6 +75,33 @@ class InterceptingSession(delegate: CqlSession) {
           case _ => // no-op
         }
       }
+      if (method.getName == "executeAsync" && args != null && args.length == 1 && args.head.isInstanceOf[Statement[_]]) {
+        val statement = args.head.asInstanceOf[Statement[_]]
+        val current = inFlight.incrementAndGet()
+        peak.accumulateAndGet(current, (a, b) => Math.max(a, b))
+        val result = delay(statement) match {
+          case None =>
+            try { invoke(method, args).asInstanceOf[CompletionStage[AnyRef]] } catch {
+              case e: Throwable => inFlight.decrementAndGet(); throw e
+            }
+          case Some(latch) =>
+            val delayed = new CompletableFuture[AnyRef]()
+            new Thread(() => {
+              latch.await(60, TimeUnit.SECONDS)
+              invoke(method, args).asInstanceOf[CompletionStage[AnyRef]].whenComplete { (r, e) =>
+                if (e == null) { delayed.complete(r) } else { delayed.completeExceptionally(e) }
+              }
+            }).start()
+            delayed
+        }
+        result.whenComplete((_, _) => inFlight.decrementAndGet())
+        result
+      } else {
+        invoke(method, args)
+      }
+    }
+
+    private def invoke(method: Method, args: Array[AnyRef]): AnyRef = {
       try {
         if (args == null) { method.invoke(delegate) } else { method.invoke(delegate, args: _*) }
       } catch {
@@ -62,6 +116,8 @@ object InterceptingSession {
   import scala.collection.JavaConverters._
 
   private val NoOp: Statement[_] => Unit = _ => ()
+
+  private val NoDelay: Statement[_] => Option[CountDownLatch] = _ => None
 
   /**
    * Gets the CQL of a statement
