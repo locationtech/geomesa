@@ -10,6 +10,7 @@
 package org.locationtech.geomesa.cassandra.data
 
 import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
+import com.datastax.oss.driver.api.core.servererrors.InvalidQueryException
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession}
 import com.datastax.oss.driver.api.querybuilder.QueryBuilder
 import org.locationtech.geomesa.cassandra.schemaStatement
@@ -18,6 +19,7 @@ import org.locationtech.geomesa.index.metadata._
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletionStage
 import scala.collection.JavaConverters._
 
 /**
@@ -107,6 +109,88 @@ class CassandraBackedMetadata[T](
    */
   protected def writeStatement(statement: SimpleStatement): SimpleStatement = statement
 
+  /**
+   * Reads a value from the table, without the cache. Unlike `read(cache = false)`, this always queries the table,
+   * even if it didn't exist the last time this instance checked. The check is only repeated periodically, so it
+   * may miss a table that was created by another data store instance since then. A missing table is treated
+   * as empty
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @return value, if it exists
+   */
+  def readFromTable(typeName: String, key: String): Option[T] =
+    ifTableExists(scanValue(typeName, key), None).map(serializer.deserialize(typeName, _))
+
+  /**
+   * Deletes keys from the table. Unlike `remove`, this always deletes from the table, even if it didn't exist the
+   * last time this instance checked - see `readFromTable`
+   *
+   * @param typeName simple feature type name
+   * @param keys keys
+   */
+  def removeFromTable(typeName: String, keys: Seq[String]): Unit =
+    try { ifTableExists(delete(typeName, keys), ()) } finally { keys.foreach(invalidateCache(typeName, _)) }
+
+  /**
+   * Deletes all the keys of a feature type from the table, as a single partition delete. Unlike `delete`, this
+   * always deletes from the table, even if it didn't exist the last time this instance checked - see
+   * `readFromTable`
+   *
+   * @param typeName simple feature type name
+   */
+  def deleteFromTable(typeName: String): Unit = {
+    val query = QueryBuilder.deleteFrom(catalog).whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName)).build()
+    // note: delete(typeName) clears the cached values of the type, after checking that no rows are left
+    try { ifTableExists(session.execute(writeStatement(query)), ()) } finally { delete(typeName) }
+  }
+
+  /**
+   * Lists the keys of a feature type directly from the table, without reading the values. Like `readFromTable`,
+   * this always queries the table, even if it didn't exist the last time this instance checked
+   *
+   * @param typeName simple feature type name
+   * @return the keys, or None if the table doesn't exist
+   */
+  def keysFromTable(typeName: String): Option[Seq[String]] = {
+    val select = QueryBuilder.selectFrom(catalog).column("key")
+      .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
+      .build()
+    ifTableExists(Some(session.execute(read(select)).all().asScala.map(_.getString("key")).toList), None)
+  }
+
+  /**
+   * Reads a serialized value from the table asynchronously. Unlike `readFromTable`, a missing table fails the read,
+   * instead of being treated as empty. The value isn't deserialized, so that deserialization doesn't run on a
+   * driver thread
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @return serialized value, if it exists
+   */
+  def readBytesFromTableAsync(typeName: String, key: String): CompletionStage[Option[Array[Byte]]] = {
+    val query = QueryBuilder.selectFrom(catalog).column("value")
+      .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
+      .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
+      .build()
+    session.executeAsync(read(query)).thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
+  }
+
+  /**
+   * Writes a serialized value to the table asynchronously. The table is not created if it doesn't exist, and the
+   * cached value isn't updated, so the caller should invalidate it once the write is complete
+   *
+   * @param typeName simple feature type name
+   * @param key key
+   * @param value serialized value
+   * @return
+   */
+  def writeBytesToTableAsync(typeName: String, key: String, value: Array[Byte]): CompletionStage[Void] = {
+    val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
+      typeName, key, toColumn(value))
+    session.executeAsync(writeStatement(insert)).thenApply[Void](_ => null)
+  }
+
   override protected def write(typeName: String, rows: Seq[(String, Array[Byte])]): Unit = {
     rows.foreach { case (key, value) =>
       val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
@@ -158,4 +242,21 @@ class CassandraBackedMetadata[T](
 
   // applies the configured consistency level to a read statement
   private def read(statement: SimpleStatement): SimpleStatement = consistency.fold(statement)(statement.setConsistencyLevel)
+
+  /**
+   * Executes an operation against the table, treating a missing table as empty. Errors are propagated if the
+   * table exists
+   *
+   * @param op operation
+   * @param missing result if the table doesn't exist
+   * @tparam R result type
+   * @return
+   */
+  private def ifTableExists[R](op: => R, missing: => R): R = {
+    try { op } catch {
+      case e: InvalidQueryException if !checkIfTableExists =>
+        logger.debug(s"Table $catalog does not exist: ${e.getMessage}")
+        missing
+    }
+  }
 }

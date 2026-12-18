@@ -24,12 +24,16 @@ import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.filter.FilterHelper
 import org.locationtech.geomesa.index.conf.{QueryHints, QueryProperties}
 import org.locationtech.geomesa.index.geotools.GeoMesaDataStoreFactory.LooseBBoxParam
+import org.locationtech.geomesa.index.metadata.GeoMesaMetadata
+import org.locationtech.geomesa.index.stats.MetadataBackedStats.CountKey
+import org.locationtech.geomesa.index.stats.impl.CountStat
 import org.locationtech.geomesa.index.utils.{ExplainString, Explainer}
 import org.locationtech.geomesa.utils.collection.CloseableIterator
+import org.locationtech.geomesa.utils.concurrent.CachedThreadPool
 import org.locationtech.geomesa.utils.conf.FeatureExpiration.FeatureTimeExpiration
 import org.locationtech.geomesa.utils.geotools.converters.FastConverter
 import org.locationtech.geomesa.utils.geotools.sft.SimpleFeatureSpecParser
-import org.locationtech.geomesa.utils.geotools.{SchemaBuilder, SimpleFeatureTypes}
+import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SchemaBuilder, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.CloseWithLogging
 import org.slf4j.LoggerFactory
 import org.specs2.matcher.MatchResult
@@ -609,7 +613,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         CloseableIterator(ds.getFeatureReader(new Query(typeName, ECQL.toFilter(filter)), Transaction.AUTO_COMMIT)).toList
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(8 seconds)'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -692,12 +698,15 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         val cql = s"SELECT key FROM $statsTable WHERE sft = ?"
         ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
       }
-      def analyzed(typeName: String): Option[String] =
-        ds.metadata.read(typeName, CassandraGeoMesaStats.StatsAnalyzedKey, cache = false)
+      // the generic date of the last analysis, which is also written when the schema is created
+      def generated(typeName: String): java.util.Date =
+        date(ds.metadata.read(typeName, GeoMesaMetadata.StatsGenerationKey, cache = false).orNull)
       def date(value: String): java.util.Date = FastConverter.convert(value, classOf[java.util.Date])
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='365 days'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='365 days',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       var sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -707,10 +716,13 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.stats.getCount(sft) must beNone
       ds.stats.getCount(sft, ECQL.toFilter("bbox(geom,39,49,44,54) AND name = 'name1'")) must beNone
       ds.stats.getMinMax[String](sft, "name", exact = false) must beNone
-      analyzed(typeName) must beNone
+      complete(ds, typeName) must beNone
+      val created = generated(typeName)
 
       ds.stats.writer.analyze(sft) must not(beEmpty)
-      analyzed(typeName) must beSome
+      // the stats are a snapshot, which isn't marked as complete for ingest updates
+      complete(ds, typeName) must beNone
+      generated(typeName).after(created) must beTrue
 
       ds.stats.getCount(sft) must beSome(4L)
       ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
@@ -726,7 +738,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       val ttl = "SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
       ds.session.execute(SimpleStatement.newInstance(ttl, "geomesa_cassandra", statsTable)).one().getInt(0) mustEqual 0
 
-      // ingest doesn't update the stats - they are a snapshot until the next analyze
+      // with 'analyze', ingest doesn't update the stats - they are a snapshot until the next analyze
       write(sft, 4 until 6)
       ds.stats.getCount(sft) must beSome(4L)
 
@@ -750,7 +762,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       sft must not(beNull)
       ds.stats.getCount(sft) must beSome(5L)
       statRows(typeName) must beEmpty
-      analyzed("teststats2") must beSome
+      complete(ds, "teststats2") must beNone
 
       val builder = new SimpleFeatureTypeBuilder()
       builder.init(sft)
@@ -767,7 +779,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.removeSchema("teststats2")
       ds.getSchema("teststats2") must beNull
       statRows("teststats2") must beEmpty
-      analyzed("teststats2") must beNone
+      complete(ds, "teststats2") must beNone
 
       // schemas with stats disabled are not analyzed
       ds.createSchema(SimpleFeatureTypes.createType("teststatsdisabled", s"$spec;$StatsEnabled=false"))
@@ -775,9 +787,181 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       write(sft, 0 until 2)
       ds.stats.writer.analyze(sft) must beEmpty
       statRows("teststatsdisabled") must beEmpty
-      analyzed("teststatsdisabled") must beNone
+      complete(ds, "teststatsdisabled") must beNone
       ds.removeSchema("teststatsdisabled")
       ds.getSchema("teststatsdisabled") must beNull
+    }
+
+    "update cached stats on ingest" in {
+      import CassandraGeoMesaStats.{StatsCompleteKey, StatsUpdateKey}
+      import SimpleFeatureTypes.Configs.StatsEnabled
+      import org.locationtech.geomesa.index.stats.MetadataBackedStats.{CountKey, HistogramKeyPrefix, TopKKeyPrefix}
+      import org.locationtech.geomesa.index.stats.impl.Histogram
+
+      val typeName = "teststatsingest"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+
+      def features(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
+          s"POINT(4${i % 10} 5${i % 10})")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      }
+      def write(sft: SimpleFeatureType, ids: Range): Unit = {
+        val fs = ds.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        fs.addFeatures(new ListFeatureCollection(sft, features(sft, ids).asJava))
+      }
+      def remove(sft: SimpleFeatureType, filter: String): Unit =
+        ds.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore].removeFeatures(ECQL.toFilter(filter))
+      def complete(typeName: String): Option[String] = CassandraDataStoreTest.this.complete(ds, typeName)
+      def update(typeName: String, mode: Option[String], stats: Boolean = true): SimpleFeatureType = {
+        val update = SimpleFeatureTypes.copy(ds.getSchema(typeName))
+        mode match {
+          case Some(m) => update.getUserData.put(StatsUpdateKey, m)
+          case None    => update.getUserData.remove(StatsUpdateKey)
+        }
+        update.getUserData.put(StatsEnabled, String.valueOf(stats))
+        ds.updateSchema(typeName, update)
+        ds.getSchema(typeName)
+      }
+      def topK(sft: SimpleFeatureType): Map[String, Long] =
+        ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).toMap).getOrElse(Map.empty)
+
+      ds.getSchema(typeName) must beNull
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+      var sft = ds.getSchema(typeName)
+      sft must not(beNull)
+      try {
+        // new schemas update stats on ingest, and their (empty) stats are complete
+        sft.getUserData.get(StatsUpdateKey) mustEqual "ingest"
+        complete(typeName) must beSome
+        // an invalid update doesn't affect the stats
+        update(typeName, Some("foo")) must throwAn[IllegalArgumentException]
+        complete(typeName) must beSome
+
+        write(sft, 0 until 4)
+        ds.stats.getCount(sft) must beSome(4L)
+        ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+        topK(sft).keySet mustEqual Set("name0", "name1", "name2", "name3")
+        val bounds = ds.getFeatureSource(typeName).getBounds
+        (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((40d, 50d, 43d, 53d))
+
+        // deletes decrement the count and top-k, but bounds never shrink until re-analyzed
+        remove(sft, "IN('0')")
+        ds.stats.getCount(sft) must beSome(3L)
+        topK(sft) mustEqual Map("name1" -> 1L, "name2" -> 1L, "name3" -> 1L)
+        ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+
+        // many concurrent writers in one data store don't lose updates
+        val threads = 8
+        val writers = 25
+        val perWriter = 40
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+        try {
+          val futures = (0 until threads).map { t =>
+            pool.submit(new Runnable() {
+              override def run(): Unit = {
+                (0 until writers).foreach { w =>
+                  val start = 100 + (t * writers + w) * perWriter
+                  write(sft, start until start + perWriter)
+                }
+              }
+            })
+          }
+          futures.foreach(_.get())
+        } finally {
+          pool.shutdown()
+        }
+        val total = 3L + threads * writers * perWriter
+        ds.stats.getCount(sft) must beSome(total)
+        // each name is written threads * writers * perWriter / 10 times, plus names 1-3 from above
+        val perName = threads * writers * perWriter / 10L
+        topK(sft) mustEqual (0 until 10).map(i => s"name$i" -> (if (i >= 1 && i <= 3) { perName + 1 } else { perName })).toMap
+        ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name9"))
+
+        // analyze replaces the stats with exact values
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(total)
+
+        // with 'analyze', ingest doesn't update the stats
+        sft = update(typeName, Some("analyze"))
+        write(sft, 20000 until 20010)
+        ds.stats.getCount(sft) must beSome(total)
+        // an update without the setting keeps it, instead of reverting to the default
+        sft = update(typeName, None)
+        sft.getUserData.get(StatsUpdateKey) mustEqual "analyze"
+        // values are validated and normalized
+        update(typeName, Some("foo")) must throwAn[IllegalArgumentException]
+        sft = update(typeName, Some(" Analyze "))
+        sft.getUserData.get(StatsUpdateKey) mustEqual "analyze"
+
+        // switching back to 'ingest' waits for the next analyze, as the stats are missing the writes since then
+        sft = update(typeName, Some("ingest"))
+        complete(typeName) must beNone
+        write(sft, 20010 until 20020)
+        ds.stats.getCount(sft) must beSome(total)
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(total + 20)
+        write(sft, 20020 until 20030)
+        ds.stats.getCount(sft) must beSome(total + 30)
+
+        // schemas without complete stats aren't updated until analyzed again. keys in the catalog table that were
+        // written by earlier versions of this change ('stats-analyzed' and 'stats-complete') are ignored
+        ds.stats.clearComplete(typeName)
+        ds.metadata.insert(typeName, "stats-analyzed", "2026-12-01T00:00:00.000Z")
+        ds.metadata.insert(typeName, StatsCompleteKey, "2026-12-01T00:00:00.000Z")
+        write(sft, 20030 until 20040)
+        ds.stats.getCount(sft) must beSome(total + 30)
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(total + 40)
+
+        // stats don't go negative if deletes aren't matched by the stored values, e.g. after a failed write
+        ds.stats.metadata.remove(typeName, Seq(CountKey, s"$TopKKeyPrefix-name", s"$HistogramKeyPrefix-dtg"))
+        remove(sft, "IN('1')")
+        ds.stats.getCount(sft) must beSome(0L)
+        topK(sft) must beEmpty
+        ds.stats.metadata.read(typeName, s"$HistogramKeyPrefix-dtg", cache = false) must beLike {
+          case Some(h: Histogram[_]) => (0 until h.length).map(h.count).min mustEqual 0L
+        }
+
+        // renaming the schema keeps updating the stats
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(total + 39)
+        ds.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2"))
+        sft = ds.getSchema(s"${typeName}2")
+        complete(s"${typeName}2") must beSome
+        write(sft, 20040 until 20050)
+        ds.stats.getCount(sft) must beSome(total + 49)
+      } finally {
+        Seq(typeName, s"${typeName}2").filter(t => ds.getSchema(t) != null).foreach(ds.removeSchema)
+      }
+      ds.getSchema(s"${typeName}2") must beNull
+
+      // invalid values are rejected
+      ds.createSchema(SimpleFeatureTypes.createType("teststatsinvalid", s"$spec;$StatsUpdateKey=foo")) must
+          throwAn[IllegalArgumentException]
+      ds.getSchema("teststatsinvalid") must beNull
+
+      // schemas with stats disabled don't get the setting, and aren't updated
+      ds.createSchema(SimpleFeatureTypes.createType("teststatsoff", s"$spec;$StatsEnabled=false"))
+      try {
+        sft = ds.getSchema("teststatsoff")
+        sft.getUserData.containsKey(StatsUpdateKey) must beFalse
+        write(sft, 0 until 2)
+        ds.stats.getCount(sft) must beNone
+        // enabling stats waits for an analyze, as the existing data isn't included
+        sft = update("teststatsoff", None)
+        complete("teststatsoff") must beNone
+        write(sft, 2 until 4)
+        ds.stats.getCount(sft) must beNone
+        ds.stats.writer.analyze(sft)
+        ds.stats.getCount(sft) must beSome(4L)
+        write(sft, 4 until 6)
+        ds.stats.getCount(sft) must beSome(6L)
+      } finally {
+        ds.removeSchema("teststatsoff")
+      }
+      ds.getSchema("teststatsoff") must beNull
     }
 
     "update cached stats after removing features and re-analyzing" in {
@@ -793,7 +977,8 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       }
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
       val fs = ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
@@ -872,7 +1057,9 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         CloseableIterator(ds.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(8 seconds)'"))
+      // only update the stats through analyze
+      ds.createSchema(SimpleFeatureTypes.createType(typeName,
+        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -939,6 +1126,1012 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       statRows() must beEmpty
     }
 
+    "not fail feature writes if the stats can't be updated" in {
+      val catalog = "test_stats_errors"
+      val typeName = "teststatserrors"
+      val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
+          .asInstanceOf[CassandraDataStore]
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        def write(ids: Range): Unit = {
+          val features = ids.map { i =>
+            val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", "2014-01-01T00:00:00.000Z", s"POINT(4$i 5$i)")
+            sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+            sf: SimpleFeature
+          }
+          store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+              .addFeatures(new ListFeatureCollection(sft, features.asJava))
+        }
+        def ids(): Seq[String] =
+          CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
+
+        write(0 until 2)
+        store.stats.getCount(sft) must beSome(2L)
+
+        // make the stats writes fail
+        store.session.execute(SimpleStatement.newInstance(s"DROP TABLE ${store.stats.metadata.catalog}"))
+
+        // the features are still written, and the stats update is dropped
+        write(2 until 4) must not(throwAn[Exception])
+        ids() must containTheSameElementsAs(Seq("0", "1", "2", "3"))
+        // analyze checks for the table again, and re-creates the stats
+        store.stats.writer.analyze(sft)
+        storedCount(store, typeName) must beSome(4L)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "keep the source stats when a rename fails to write them" in {
+      val catalog = "test_stats_rename_fail"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsmove"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+        store.stats.writer.analyze(sft)
+        val analyzed = statKeys(store, typeName)
+        analyzed.size must beGreaterThan(2)
+
+        // fail the second stats write to the new name, before it's sent
+        val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+              InterceptingSession.values(s).headOption.contains(s"${typeName}2") && writes.incrementAndGet() == 2) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2")) must
+            throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+
+        // the key that was moved before the failure was removed from the source, but the failed key and the
+        // keys that weren't moved yet are still there
+        val moved = statKeys(store, s"${typeName}2")
+        moved must haveLength(1)
+        statKeys(store, typeName) must containTheSameElementsAs(analyzed.filterNot(moved.contains))
+
+        // the partially moved stats aren't updated on ingest, until analyzed again
+        complete(store, typeName) must beNone
+        complete(store, s"${typeName}2") must beNone
+        val renamed = store.getSchema(s"${typeName}2")
+        writeFeatures(store, renamed, 4 until 6)
+        storedCount(store, s"${typeName}2") must not(beSome(6L))
+        store.stats.writer.analyze(renamed)
+        complete(store, s"${typeName}2") must beSome
+        storedCount(store, s"${typeName}2") must beSome(6L)
+        writeFeatures(store, renamed, 6 until 7)
+        storedCount(store, s"${typeName}2") must beSome(7L)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "only mark stats as complete from an analysis with ingest updates" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+
+      val catalog = "test_stats_transition"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsswitch"
+      val spec = s"name:String:index=true,dtg:Date,*geom:Point:srid=4326;$StatsUpdateKey=analyze"
+      def update(sft: SimpleFeatureType, mode: String): Unit = {
+        val update = SimpleFeatureTypes.copy(sft)
+        update.getUserData.put(StatsUpdateKey, mode)
+        store.updateSchema(typeName, update)
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        val analyzeSft = store.getSchema(typeName)
+        writeFeatures(store, analyzeSft, 0 until 4)
+        store.stats.writer.analyze(analyzeSft)
+        storedCount(store, typeName) must beSome(4L)
+        complete(store, typeName) must beNone
+
+        // a failure after the stats are invalidated leaves the snapshot in place
+        intercepting.intercept { s =>
+          val q = InterceptingSession.query(s)
+          if (q.startsWith(s"CREATE TABLE IF NOT EXISTS ${catalog}_") && q.contains("_bak ")) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        update(analyzeSft, "ingest") must throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+        store.getSchema(typeName).getUserData.get(StatsUpdateKey) mustEqual "analyze"
+        store.stats.getCount(store.getSchema(typeName)) must beSome(4L)
+        complete(store, typeName) must beNone
+
+        // an analysis of the snapshot schema that is paused during the switch doesn't mark the stats as complete
+        val paused = new java.util.concurrent.CountDownLatch(1)
+        val resume = new java.util.concurrent.CountDownLatch(1)
+        val once = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+              once.compareAndSet(true, false)) {
+            paused.countDown()
+            resume.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val analysis = CachedThreadPool.submit(() => store.stats.writer.analyze(analyzeSft))
+        paused.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+        update(analyzeSft, "ingest")
+        val ingestSft = store.getSchema(typeName)
+        ingestSft.getUserData.get(StatsUpdateKey) mustEqual "ingest"
+        resume.countDown()
+        analysis.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        intercepting.reset()
+        complete(store, typeName) must beNone
+        writeFeatures(store, ingestSft, 4 until 6)
+        storedCount(store, typeName) must beSome(4L)
+
+        // an analysis of the snapshot schema that starts after the stats are invalidated, but before the new schema
+        // is written, doesn't mark the stats as complete either
+        update(ingestSft, "analyze")
+        val blocked = new java.util.concurrent.CountDownLatch(1)
+        val unblock = new java.util.concurrent.CountDownLatch(1)
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO $catalog ") &&
+              InterceptingSession.values(s).lift(1).contains(GeoMesaMetadata.AttributesKey)) {
+            blocked.countDown()
+            unblock.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val switching = CachedThreadPool.submit(() => update(analyzeSft, "ingest"))
+        blocked.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+        store.stats.writer.analyze(analyzeSft) must not(beEmpty)
+        unblock.countDown()
+        switching.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        intercepting.reset()
+        complete(store, typeName) must beNone
+        storedCount(store, typeName) must beSome(6L)
+
+        // an analysis of the new schema marks the stats as complete
+        store.stats.writer.analyze(store.getSchema(typeName))
+        complete(store, typeName) must beSome
+        writeFeatures(store, store.getSchema(typeName), 6 until 8)
+        storedCount(store, typeName) must beSome(8L)
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "read and write the stats marker at LOCAL_QUORUM" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+      import com.datastax.oss.driver.api.core.ConsistencyLevel
+
+      val catalog = "test_stats_consistency"
+      val session = new InterceptingSession(ds.session)
+      // read the catalog at ONE, which shouldn't affect the marker
+      val config = ds.config.copy(catalog = catalog, audit = None,
+        queries = ds.config.queries.copy(consistency = Some(DefaultConsistencyLevel.ONE)))
+      val store = new CassandraDataStore(session.session, config)
+      val statements = new java.util.concurrent.CopyOnWriteArrayList[(String, ConsistencyLevel)]()
+      session.intercept { s =>
+        val q = InterceptingSession.query(s)
+        if (q.contains(store.stats.state.catalog) && !q.startsWith("CREATE ") && !q.startsWith("DROP ")) {
+          statements.add(q -> s.getConsistencyLevel)
+        }
+      }
+      val typeName = "teststatsquorum"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String,dtg:Date,*geom:Point:srid=4326"))
+        var sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 2)
+        val update = SimpleFeatureTypes.copy(sft)
+        update.getUserData.put(StatsUpdateKey, "analyze")
+        store.updateSchema(typeName, update)
+        update.getUserData.put(StatsUpdateKey, "ingest")
+        store.updateSchema(typeName, update)
+        sft = store.getSchema(typeName)
+        store.stats.writer.analyze(sft)
+        store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2"))
+        store.removeSchema(s"${typeName}2")
+
+        val recorded = statements.asScala.toSeq
+        recorded.map(_._1.takeWhile(_ != ' ')).distinct must containTheSameElementsAs(Seq("SELECT", "INSERT", "DELETE"))
+        forall(recorded) { case (_, level) => level mustEqual DefaultConsistencyLevel.LOCAL_QUORUM }
+      } finally {
+        session.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "update stats from a data store opened before the stats tables existed" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+      import SimpleFeatureTypes.Configs.StatsEnabled
+
+      val catalog = "test_stats_cold"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val (store, _) = interceptedStore(catalog)
+      try {
+        // create the catalog table, but not the stats tables
+        store.createSchema(SimpleFeatureTypes.createType("teststatsoff", s"$spec;$StatsEnabled=false"))
+        tableExists(store.stats.metadata.catalog) must beFalse
+        tableExists(store.stats.state.catalog) must beFalse
+        // open a second data store, before the stats tables are created
+        val (cold, _) = interceptedStore(catalog)
+        try {
+          val typeName = "teststatscold"
+          store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+          tableExists(store.stats.metadata.catalog) must beTrue
+          tableExists(store.stats.state.catalog) must beTrue
+          writeFeatures(store, store.getSchema(typeName), 0 until 4)
+          storedCount(store, typeName) must beSome(4L)
+
+          // the second data store sees the stats, instead of overwriting them
+          val sft = cold.getSchema(typeName)
+          writeFeatures(cold, sft, 4 until 6)
+          storedCount(store, typeName) must beSome(6L)
+
+          // switching the schema to 'analyze' removes the marker
+          val update = SimpleFeatureTypes.copy(sft)
+          update.getUserData.put(StatsUpdateKey, "analyze")
+          cold.updateSchema(typeName, update)
+          complete(store, typeName) must beNone
+
+          // clearing the stats removes the stored values
+          cold.stats.writer.clear(sft)
+          statKeys(store, typeName) must beEmpty
+        } finally {
+          cold.dispose()
+        }
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "manage the stats marker over the schema lifecycle" in {
+      import SimpleFeatureTypes.Configs.StatsEnabled
+
+      // the table names are truncated with long catalog names
+      val catalog = "test_stats_lifecycle_with_a_long_catalog_name"
+      val (store, _) = interceptedStore(catalog)
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      try {
+        store.stats.state.catalog must not(beEqualTo(s"${catalog}_stats_state"))
+        store.stats.state.catalog must not(beEqualTo(store.stats.metadata.catalog))
+
+        val typeName = "teststatslifecycle"
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        val sft = store.getSchema(typeName)
+        complete(store, typeName) must beSome
+        // the state table never expires rows
+        val ttl = "SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
+        ds.session.execute(SimpleStatement.newInstance(ttl, "geomesa_cassandra", store.stats.state.catalog))
+            .one().getInt(0) mustEqual 0
+
+        // truncating the schema clears the stats, but the empty stats are still complete
+        writeFeatures(store, sft, 0 until 4)
+        storedCount(store, typeName) must beSome(4L)
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore].removeFeatures(Filter.INCLUDE)
+        statKeys(store, typeName) must beEmpty
+        complete(store, typeName) must beSome
+        writeFeatures(store, sft, 0 until 3)
+        storedCount(store, typeName) must beSome(3L)
+
+        // renaming to a name with existing stats doesn't restore the marker
+        val leftover = ds.session.execute(SimpleStatement.newInstance(
+          s"SELECT value FROM ${store.stats.metadata.catalog} WHERE sft = ? AND key = ?", typeName, CountKey)).one()
+            .getByteBuffer(0)
+        ds.session.execute(SimpleStatement.newInstance(
+          s"INSERT INTO ${store.stats.metadata.catalog} (sft, key, value) VALUES (?, ?, ?)",
+          s"${typeName}2", "stats-count-leftover", leftover))
+        store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2"))
+        val renamed = store.getSchema(s"${typeName}2")
+        complete(store, typeName) must beNone
+        complete(store, s"${typeName}2") must beNone
+        storedCount(store, s"${typeName}2") must beSome(3L)
+        // analyzing removes the leftover stats and marks the stats as complete
+        store.stats.writer.analyze(renamed)
+        statKeys(store, s"${typeName}2") must not(contain("stats-count-leftover"))
+        complete(store, s"${typeName}2") must beSome
+
+        // removing a schema removes its marker, even if stats are disabled
+        store.createSchema(SimpleFeatureTypes.createType("teststatsoff", s"$spec;$StatsEnabled=false"))
+        complete(store, "teststatsoff") must beNone
+        store.stats.markComplete("teststatsoff")
+        complete(store, "teststatsoff") must beSome
+        store.removeSchema("teststatsoff")
+        complete(store, "teststatsoff") must beNone
+
+        store.removeSchema(s"${typeName}2")
+        complete(store, s"${typeName}2") must beNone
+        statKeys(store, s"${typeName}2") must beEmpty
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+      tableExists(store.stats.metadata.catalog) must beFalse
+      tableExists(store.stats.state.catalog) must beFalse
+    }
+
+    "restore the stats marker after renaming a schema" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+
+      val catalog = "test_stats_rename"
+      val (store, intercepting) = interceptedStore(catalog)
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      def rename(sft: SimpleFeatureType, attribute: String, to: String): SimpleFeatureType = {
+        val builder = new SimpleFeatureTypeBuilder()
+        builder.init(sft)
+        val i = sft.indexOf(attribute)
+        builder.set(i, SimpleFeatureSpecParser.parseAttribute(s"$to:String:index=true").toDescriptor)
+        val update = builder.buildFeatureType()
+        update.getUserData.putAll(sft.getUserData)
+        update
+      }
+      try {
+        // renaming an attribute keeps the stats complete, under the new attribute name
+        store.createSchema(SimpleFeatureTypes.createType("teststatsattr", spec))
+        var sft = store.getSchema("teststatsattr")
+        writeFeatures(store, sft, 0 until 4)
+        store.updateSchema("teststatsattr", rename(sft, "name", "label"))
+        sft = store.getSchema("teststatsattr")
+        complete(store, "teststatsattr") must beSome
+        writeFeatures(store, sft, 4 until 6)
+        storedCount(store, "teststatsattr") must beSome(6L)
+        store.stats.getTopK[String](sft, "label", exact = false).map(_.topK(10).map(_._1).toSet) must
+            beSome(beEqualTo(Set("name0", "name1", "name2", "name3", "name4", "name5")))
+
+        // renaming the schema keeps the stats complete under the new name
+        store.updateSchema("teststatsattr", SimpleFeatureTypes.renameSft(sft, "teststatsattr2"))
+        sft = store.getSchema("teststatsattr2")
+        complete(store, "teststatsattr") must beNone
+        complete(store, "teststatsattr2") must beSome
+        writeFeatures(store, sft, 6 until 7)
+        storedCount(store, "teststatsattr2") must beSome(7L)
+
+        // a schema without complete stats doesn't get them by renaming it
+        store.stats.clearComplete("teststatsattr2")
+        store.updateSchema("teststatsattr2", SimpleFeatureTypes.renameSft(sft, "teststatsattr3"))
+        sft = store.getSchema("teststatsattr3")
+        complete(store, "teststatsattr3") must beNone
+        writeFeatures(store, sft, 7 until 8)
+        storedCount(store, "teststatsattr3") must beSome(7L)
+
+        // renaming a schema while switching to ingest updates doesn't mark the stats as complete
+        store.createSchema(SimpleFeatureTypes.createType("teststatssnap", s"$spec;$StatsUpdateKey=analyze"))
+        sft = store.getSchema("teststatssnap")
+        writeFeatures(store, sft, 0 until 2)
+        store.stats.writer.analyze(sft)
+        val update = SimpleFeatureTypes.renameSft(sft, "teststatssnap2")
+        update.getUserData.put(StatsUpdateKey, "ingest")
+        store.updateSchema("teststatssnap", update)
+        complete(store, "teststatssnap2") must beNone
+        storedCount(store, "teststatssnap2") must beSome(2L)
+
+        // failures before the stats are moved also stop the ingest updates: an attribute rename...
+        store.createSchema(SimpleFeatureTypes.createType("teststatsfail", spec))
+        sft = store.getSchema("teststatsfail")
+        complete(store, "teststatsfail") must beSome
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO $catalog ") &&
+              InterceptingSession.values(s).lift(1).exists(_.toString.contains("label"))) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.updateSchema("teststatsfail", rename(sft, "name", "label")) must
+            throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+        complete(store, "teststatsfail") must beNone
+
+        // ... and a schema rename that adds an indexed attribute
+        store.stats.markComplete("teststatsfail")
+        sft = store.getSchema("teststatsfail")
+        val indexed = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.setName("teststatsfail2")
+          builder.add(SimpleFeatureSpecParser.parseAttribute("extra:String:index=true").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update
+        }
+        intercepting.intercept { s =>
+          val q = InterceptingSession.query(s)
+          if (q.startsWith("CREATE TABLE ") && !q.startsWith("CREATE TABLE IF NOT EXISTS")) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        // note: the error may be wrapped, as the tables are created in parallel
+        store.updateSchema("teststatsfail", indexed) must throwAn[Exception](message = "test failure")
+        intercepting.reset()
+        complete(store, "teststatsfail") must beNone
+        complete(store, "teststatsfail2") must beNone
+        // note: delete doesn't handle missing tables, which removing a schema does
+        store.removeSchema("teststatsfail2")
+        store.getSchema("teststatsfail2") must beNull
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "propagate analysis errors and stop ingest updates of partially written stats" in {
+      val catalog = "test_stats_analyze_fail"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsanalyzefail"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+        store.stats.writer.analyze(sft)
+        val analyzed = statKeys(store, typeName)
+        complete(store, typeName) must beSome
+
+        // a failed query doesn't modify the stats, which stay complete
+        val metadataTables = Seq(catalog, store.stats.metadata.catalog, store.stats.state.catalog)
+        intercepting.intercept { s =>
+          val q = InterceptingSession.query(s)
+          if (q.startsWith("SELECT") && !metadataTables.exists(t => q.contains(s"FROM $t "))) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.stats.writer.analyze(sft) must throwA[RuntimeException]
+        intercepting.reset()
+        complete(store, typeName) must beSome
+        statKeys(store, typeName) must containTheSameElementsAs(analyzed)
+        storedCount(store, typeName) must beSome(4L)
+
+        // a failed write propagates, and the partially written stats aren't updated on ingest until analyzed again
+        writeFeatures(store, sft, 4 until 6)
+        val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+              writes.incrementAndGet() == 2) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.stats.writer.analyze(sft) must throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+        complete(store, typeName) must beNone
+        writeFeatures(store, sft, 6 until 7)
+        store.stats.writer.analyze(sft)
+        complete(store, typeName) must beSome
+        storedCount(store, typeName) must beSome(7L)
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "remove stats left by a previous schema with the same name" in {
+      import CassandraGeoMesaStats.{StatsCompleteKey, StatsUpdateKey}
+
+      val catalog = "test_stats_reuse"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsreuse"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      def leftovers(count: java.nio.ByteBuffer): Unit = {
+        ds.session.execute(SimpleStatement.newInstance(
+          s"INSERT INTO ${store.stats.metadata.catalog} (sft, key, value) VALUES (?, ?, ?)", typeName, CountKey, count))
+        ds.session.execute(SimpleStatement.newInstance(
+          s"INSERT INTO ${store.stats.state.catalog} (sft, key, value) VALUES (?, ?, ?)", typeName, StatsCompleteKey,
+          "2026-12-01T00:00:00.000Z"))
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        writeFeatures(store, store.getSchema(typeName), 0 until 4)
+        val count = ds.session.execute(SimpleStatement.newInstance(
+          s"SELECT value FROM ${store.stats.metadata.catalog} WHERE sft = ? AND key = ?", typeName, CountKey))
+            .one().getByteBuffer(0)
+
+        // removing a schema continues if its marker can't be removed
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"DELETE FROM ${store.stats.state.catalog} ")) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.removeSchema(typeName)
+        intercepting.reset()
+        store.getSchema(typeName) must beNull
+        complete(store, typeName) must beSome
+
+        // a new schema with the same name doesn't use any leftover stats or marker. it has a different indexed
+        // attribute, so its stats can't be written with the cached stats serializer of the previous schema
+        leftovers(count)
+        statKeys(store, typeName) mustEqual Seq(CountKey)
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec.replace("name:", "label:")))
+        statKeys(store, typeName) must beEmpty
+        complete(store, typeName) must beSome
+        val recreated = store.getSchema(typeName)
+        writeFeatures(store, recreated, 0 until 2)
+        storedCount(store, typeName) must beSome(2L)
+        store.stats.getMinMax[String](recreated, "label", exact = false).map(_.bounds) must beSome(("name0", "name1"))
+
+        store.removeSchema(typeName)
+        complete(store, typeName) must beNone
+        leftovers(count)
+        store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$StatsUpdateKey=analyze"))
+        complete(store, typeName) must beNone
+        store.stats.getCount(store.getSchema(typeName)) must beNone
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "only track features in writers once the stats are complete" in {
+      val catalog = "test_stats_dormant"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatsdormant"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        val sft = store.getSchema(typeName)
+        store.stats.clearComplete(typeName)
+        // written before the analysis
+        writeFeatures(store, sft, 0 until 2)
+        storedCount(store, typeName) must beNone
+
+        // a writer in another data store doesn't read any stats while it's dormant
+        val (other, intercepting) = interceptedStore(catalog)
+        try {
+          val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+          intercepting.intercept { s =>
+            val q = InterceptingSession.query(s)
+            if (q.startsWith("SELECT") && q.contains(s"FROM ${other.stats.metadata.catalog} ")) {
+              reads.incrementAndGet()
+            }
+          }
+          val writer = other.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+          try {
+            store.stats.writer.analyze(sft)
+            storedCount(store, typeName) must beSome(2L)
+            // written after the analysis, but before the writer checks the stats again
+            writeFeatures(writer, sft, 2 until 5)
+            reads.get mustEqual 0
+            writer.asInstanceOf[java.io.Flushable].flush()
+            // written after the writer checked the stats again
+            writeFeatures(writer, sft, 5 until 9)
+          } finally {
+            writer.close()
+          }
+          reads.get must beGreaterThan(0)
+        } finally {
+          other.dispose()
+        }
+        // the stats include the features written before the analysis, and after the writer checked the stats again
+        storedCount(store, typeName) must beSome(6L)
+        CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList must haveLength(9)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "stop updating stats from writers opened before a schema update" in {
+      import CassandraGeoMesaStats.StatsUpdateKey
+      import SimpleFeatureTypes.Configs.StatsEnabled
+
+      val catalog = "test_stats_stale"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatsstale"
+      def update(mode: Option[String], stats: Boolean = true): Unit = {
+        val update = SimpleFeatureTypes.copy(store.getSchema(typeName))
+        mode.foreach(update.getUserData.put(StatsUpdateKey, _))
+        update.getUserData.put(StatsEnabled, String.valueOf(stats))
+        store.updateSchema(typeName, update)
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+
+        // appending an attribute doesn't affect open writers
+        var writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        val appended = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.add(SimpleFeatureSpecParser.parseAttribute("extra:String").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update
+        }
+        store.updateSchema(typeName, appended)
+        writeFeatures(writer, sft, 4 until 6)
+        writer.close()
+        storedCount(store, typeName) must beSome(6L)
+
+        // switching to 'analyze' stops the updates of open writers
+        writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        update(Some("analyze"))
+        writeFeatures(writer, sft, 6 until 8)
+        writer.close()
+        storedCount(store, typeName) must beSome(6L)
+
+        update(Some("ingest"))
+        store.stats.writer.analyze(store.getSchema(typeName))
+        storedCount(store, typeName) must beSome(8L)
+
+        // disabling stats stops the updates of open writers
+        writer = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        update(None, stats = false)
+        writeFeatures(writer, sft, 8 until 10)
+        writer.close()
+        storedCount(store, typeName) must beNone
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "wait for renames before updating stats in the same data store" in {
+      val catalog = "test_stats_contention"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatscontention"
+      def stats(s: com.datastax.oss.driver.api.core.cql.Statement[_], name: String): Boolean =
+        InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+            InterceptingSession.values(s).headOption.contains(name)
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+
+        // opening a writer doesn't wait for a merge in progress
+        val mergeBlocked = new java.util.concurrent.CountDownLatch(1)
+        val releaseMerge = new java.util.concurrent.CountDownLatch(1)
+        val once = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.intercept { s =>
+          if (stats(s, typeName) && once.compareAndSet(true, false)) {
+            mergeBlocked.countDown()
+            releaseMerge.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val merging = CachedThreadPool.submit(() => writeFeatures(store, sft, 4 until 6))
+        mergeBlocked.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+        val opened = CachedThreadPool.submit(() => store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT).close())
+        opened.get(60, java.util.concurrent.TimeUnit.SECONDS) must not(throwAn[Exception])
+        releaseMerge.countDown()
+        merging.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        storedCount(store, typeName) must beSome(6L)
+
+        // a writer opened before the rename, with the old schema
+        val old = store.getFeatureWriterAppend(typeName, Transaction.AUTO_COMMIT)
+        writeFeatures(old, sft, 6 until 8)
+
+        val moveBlocked = new java.util.concurrent.CountDownLatch(1)
+        val releaseMove = new java.util.concurrent.CountDownLatch(1)
+        val once2 = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.intercept { s =>
+          if (stats(s, s"${typeName}2") && once2.compareAndSet(true, false)) {
+            moveBlocked.countDown()
+            releaseMove.await(60, java.util.concurrent.TimeUnit.SECONDS)
+          }
+        }
+        val renaming =
+          CachedThreadPool.submit(() => store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2")))
+        moveBlocked.await(60, java.util.concurrent.TimeUnit.SECONDS) must beTrue
+
+        // a new writer waits for the stats to be moved
+        val opener = new Thread(() => {
+          val writer = store.getFeatureWriterAppend(s"${typeName}2", Transaction.AUTO_COMMIT)
+          try { writeFeatures(writer, store.getSchema(s"${typeName}2"), 8 until 11) } finally { writer.close() }
+        })
+        opener.start()
+        blockedIn(opener, "java.util.concurrent.locks.ReentrantReadWriteLock") must beTrue
+        // the writer with the old schema waits for the move as well
+        val closer = new Thread(() => old.close())
+        closer.start()
+        blockedIn(closer, classOf[CassandraGeoMesaStats].getName) must beTrue
+
+        releaseMove.countDown()
+        renaming.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        opener.join(60000)
+        closer.join(60000)
+        intercepting.reset()
+        // the new writer updated the moved stats, but the update of the old writer was dropped
+        storedCount(store, s"${typeName}2") must beSome(9L)
+        complete(store, s"${typeName}2") must beSome
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "merge stats with a bounded number of concurrent requests" in {
+      val catalog = "test_stats_bounded"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsbounded"
+      // features spread over a year, so that an update has more keys than the max number of requests in flight
+      def write(sft: SimpleFeatureType, ids: Range): Unit = {
+        val features = ids.map { i =>
+          val dtg = java.time.Instant.parse("2014-01-01T00:00:00Z").plus(java.time.Duration.ofDays((i % 52) * 7L))
+          val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", dtg.toString, s"POINT(4${i % 10} 5${i % 10})")
+          sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+          sf: SimpleFeature
+        }
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+            .addFeatures(new ListFeatureCollection(sft, features.asJava))
+      }
+      def stats(s: com.datastax.oss.driver.api.core.cql.Statement[_], op: String): Boolean = {
+        val q = InterceptingSession.query(s)
+        q.startsWith(op) && q.contains(s" ${store.stats.metadata.catalog} ") &&
+            (q.contains(s"'$typeName'") || InterceptingSession.values(s).headOption.contains(typeName))
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        intercepting.reset()
+        write(sft, 0 until 104)
+        storedCount(store, typeName) must beSome(104L)
+        statKeys(store, typeName).length must beGreaterThan(64)
+        intercepting.peakInFlight must beBetween(2, 32)
+
+        // a failed read doesn't write anything
+        val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+        val inserts = new java.util.concurrent.atomic.AtomicInteger(0)
+        intercepting.intercept { s =>
+          if (stats(s, "SELECT") && reads.incrementAndGet() == 40) {
+            throw new RuntimeException("test failure")
+          } else if (stats(s, "INSERT")) {
+            inserts.incrementAndGet()
+          }
+        }
+        write(sft, 104 until 208) must not(throwAn[Exception])
+        reads.get must beGreaterThanOrEqualTo(40)
+        inserts.get mustEqual 0
+        storedCount(store, typeName) must beSome(104L)
+
+        // a failed write stops the remaining writes, and the update isn't retried
+        inserts.set(0)
+        intercepting.intercept { s =>
+          if (stats(s, "INSERT") && inserts.incrementAndGet() == 5) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        write(sft, 208 until 312) must not(throwAn[Exception])
+        inserts.get mustEqual 5
+        intercepting.reset()
+        store.stats.writer.analyze(sft)
+        storedCount(store, typeName) must beSome(312L)
+
+        // the merge waits for every request in flight, even after a failure
+        inserts.set(0)
+        val latch = new java.util.concurrent.CountDownLatch(1)
+        val first = new java.util.concurrent.atomic.AtomicBoolean(true)
+        intercepting.delayAsync(s => if (stats(s, "INSERT") && first.compareAndSet(true, false)) { Some(latch) } else { None })
+        intercepting.intercept { s =>
+          if (stats(s, "INSERT") && inserts.incrementAndGet() == 3) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        val returned = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val writer = new Thread(() => { write(sft, 312 until 416); returned.set(true) })
+        writer.start()
+        blockedIn(writer, "java.util.concurrent.CompletableFuture", "join") must beTrue
+        returned.get must beFalse
+        latch.countDown()
+        writer.join(60000)
+        returned.get must beTrue
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "recover from a failed attribute rename by analyzing" in {
+      val catalog = "test_stats_attr_fail"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsattrfail"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+        complete(store, typeName) must beSome
+
+        // fail the first stats write for the renamed attribute
+        val update = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.set(0, SimpleFeatureSpecParser.parseAttribute("label:String:index=true").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update
+        }
+        intercepting.intercept { s =>
+          if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ") &&
+              InterceptingSession.values(s).lift(1).exists(_.toString.contains("label"))) {
+            throw new RuntimeException("test failure")
+          }
+        }
+        store.updateSchema(typeName, update) must throwA[RuntimeException](message = "test failure")
+        intercepting.reset()
+        complete(store, typeName) must beNone
+        // the stats of the old attribute name are still there, and can't be read with the new schema
+        statKeys(store, typeName).filter(_.contains("-name")) must not(beEmpty)
+      } finally {
+        intercepting.reset()
+        store.dispose()
+      }
+
+      // analyzing the schema in a new data store replaces the stats, and resumes the ingest updates
+      val (reopened, _) = interceptedStore(catalog)
+      try {
+        val sft = reopened.getSchema(typeName)
+        reopened.stats.writer.analyze(sft) must not(beEmpty)
+        statKeys(reopened, typeName).filter(_.contains("-name")) must beEmpty
+        statKeys(reopened, typeName).filter(_.contains("-label")) must not(beEmpty)
+        complete(reopened, typeName) must beSome
+        reopened.stats.getTopK[String](sft, "label", exact = false).map(_.topK(10).map(_._1).toSet) must
+            beSome(beEqualTo(Set("name0", "name1", "name2", "name3")))
+        writeFeatures(reopened, sft, 4 until 5)
+        storedCount(reopened, typeName) must beSome(5L)
+      } finally {
+        reopened.delete()
+        reopened.dispose()
+      }
+    }
+
+    "not replace lost stats with partial updates" in {
+      val catalog = "test_stats_lost"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatslost"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, spec))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+        storedCount(store, typeName) must beSome(4L)
+
+        // lose the stats table, but keep the marker
+        ds.session.execute(SimpleStatement.newInstance(s"DROP TABLE ${store.stats.metadata.catalog}"))
+        complete(store, typeName) must beSome
+
+        // a new writer doesn't create a new count from its update
+        writeFeatures(store, sft, 4 until 5) must not(throwAn[Exception])
+        tableExists(store.stats.metadata.catalog) must beFalse
+
+        // renaming the schema doesn't restore the marker, as the stats can't be verified
+        store.updateSchema(typeName, SimpleFeatureTypes.renameSft(sft, s"${typeName}2"))
+        val renamed = store.getSchema(s"${typeName}2")
+        complete(store, typeName) must beNone
+        complete(store, s"${typeName}2") must beNone
+        writeFeatures(store, renamed, 5 until 6)
+        tableExists(store.stats.metadata.catalog) must beFalse
+
+        // analyzing re-creates the stats
+        store.stats.writer.analyze(renamed)
+        storedCount(store, s"${typeName}2") must beSome(6L)
+        complete(store, s"${typeName}2") must beSome
+
+        // renaming an empty schema keeps its (empty) stats complete
+        store.createSchema(SimpleFeatureTypes.createType("teststatsempty", spec))
+        store.updateSchema("teststatsempty", SimpleFeatureTypes.renameSft(store.getSchema("teststatsempty"), "teststatsempty2"))
+        complete(store, "teststatsempty2") must beSome
+        writeFeatures(store, store.getSchema("teststatsempty2"), 0 until 2)
+        storedCount(store, "teststatsempty2") must beSome(2L)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "update stats of attributes added to a schema" in {
+      import org.locationtech.geomesa.index.stats.MetadataBackedStats.StatsMetadataSerializer
+      import org.locationtech.geomesa.index.stats.Stat
+      import org.locationtech.geomesa.index.stats.impl.Z3Histogram
+
+      val catalog = "test_stats_append"
+      val (store, intercepting) = interceptedStore(catalog)
+      val typeName = "teststatsappend"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        val sft = store.getSchema(typeName)
+        writeFeatures(store, sft, 0 until 4)
+
+        // append an indexed attribute, which adds new stats
+        val update = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.add(SimpleFeatureSpecParser.parseAttribute("extra:String:index=true").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update
+        }
+        store.updateSchema(typeName, update)
+        val appended = store.getSchema(typeName)
+        val features = testFeatures(sft, 4 until 6).map { f =>
+          val sf = ScalaSimpleFeature.create(appended, f.getID, (f.getAttributes.asScala :+ s"extra${f.getID}").toSeq: _*)
+          sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+          sf: SimpleFeature
+        }
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
+            .addFeatures(new ListFeatureCollection(appended, features.asJava))
+        storedCount(store, typeName) must beSome(6L)
+        store.stats.getMinMax[String](appended, "extra", exact = false).map(_.bounds) must beSome(("extra4", "extra5"))
+
+        // a value that can't be serialized fails the update before anything is written
+        val failing = new StatsMetadataSerializer(store) {
+          override def serialize(typeName: String, value: Stat): Array[Byte] = value match {
+            case _: Z3Histogram => throw new RuntimeException("test failure")
+            case _ => super.serialize(typeName, value)
+          }
+        }
+        val metadata =
+          new CassandraGeoMesaStats.CassandraStatsMetadata(intercepting.session, store.stats.metadata.catalog, failing)
+        try {
+          val stats = new CassandraGeoMesaStats(store, metadata, store.stats.state)
+          val inserts = new java.util.concurrent.atomic.AtomicInteger(0)
+          intercepting.intercept { s =>
+            if (InterceptingSession.query(s).startsWith(s"INSERT INTO ${store.stats.metadata.catalog} ")) {
+              inserts.incrementAndGet()
+            }
+          }
+          val updater = stats.writer.updater(appended)
+          testFeatures(appended, 6 until 8).foreach(updater.add)
+          updater.close() must not(throwAn[Exception])
+          inserts.get mustEqual 0
+          storedCount(store, typeName) must beSome(6L)
+        } finally {
+          intercepting.reset()
+          CloseWithLogging(metadata)
+        }
+      } finally {
+        intercepting.reset()
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "keep frequencies by time period when renaming the date attribute" in {
+      val catalog = "test_stats_dtg_rename"
+      val (store, _) = interceptedStore(catalog)
+      val typeName = "teststatsdtg"
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, "name:String:index=true,dtg:Date,*geom:Point:srid=4326"))
+        var sft = store.getSchema(typeName)
+        // features over two weeks
+        writeFeatures(store, sft, 0 until 14)
+        def frequencies(): Seq[String] = statKeys(store, typeName).filter(_.startsWith("stats-freq-name-")).sorted
+        val keys = frequencies()
+        keys.length must beGreaterThan(1)
+        def counts(dtg: String): Seq[Long] = {
+          Seq("2014-01-02T00:00:00Z/2014-01-08T23:59:59Z", "2014-01-09T00:00:00Z/2014-01-15T23:59:59Z").map { during =>
+            store.stats.getFrequency[String](sft, "name", 0, ECQL.toFilter(s"$dtg DURING $during"), exact = false)
+                .map(_.count("name1")).getOrElse(0L)
+          }
+        }
+        val before = counts("dtg")
+        forall(before)(_ must beGreaterThan(0L))
+
+        // rename only the date attribute
+        val update = {
+          val builder = new SimpleFeatureTypeBuilder()
+          builder.init(sft)
+          builder.set(1, SimpleFeatureSpecParser.parseAttribute("eventTime:Date").toDescriptor)
+          val update = builder.buildFeatureType()
+          update.getUserData.putAll(sft.getUserData)
+          update.getUserData.put(SimpleFeatureTypes.Configs.DefaultDtgField, "eventTime")
+          update
+        }
+        store.updateSchema(typeName, update)
+        sft = store.getSchema(typeName)
+        frequencies() mustEqual keys
+        counts("eventTime") mustEqual before
+        complete(store, typeName) must beSome
+
+        // the frequencies are still updated on ingest
+        writeFeatures(store, sft, 31 until 32) // name1, 2014-01-04
+        counts("eventTime") mustEqual Seq(before.head + 1, before.last)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
     "drop the stats table on delete" in {
       val catalog = "test_stats_delete"
       val store = DataStoreFinder.getDataStore((params + (Params.CatalogParam.getName -> catalog)).asJava)
@@ -951,13 +2144,133 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         store.createSchema(SimpleFeatureTypes.createType("teststatsdelete", "name:String,dtg:Date,*geom:Point:srid=4326"))
         store.stats.writer.analyze(store.getSchema("teststatsdelete"))
         exists(s"${catalog}_stats") must beTrue
+        exists(s"${catalog}_stats_state") must beTrue
         store.delete()
         exists(s"${catalog}_stats") must beFalse
+        exists(s"${catalog}_stats_state") must beFalse
         exists(catalog) must beFalse
       } finally {
         store.dispose()
       }
     }
+  }
+
+  /**
+   * Creates a data store with a new catalog, sharing the session of the main data store through a session that
+   * can intercept statements
+   *
+   * @param catalog catalog table
+   * @return
+   */
+  def interceptedStore(catalog: String): (CassandraDataStore, InterceptingSession) = {
+    val session = new InterceptingSession(ds.session)
+    // note: don't share the audit writer, which is closed on dispose
+    (new CassandraDataStore(session.session, ds.config.copy(catalog = catalog, audit = None)), session)
+  }
+
+  /**
+   * Writes features with ids from the given range
+   *
+   * @param store data store
+   * @param sft simple feature type
+   * @param ids feature ids
+   */
+  def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, ids: Range): Unit = {
+    store.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        .addFeatures(new ListFeatureCollection(sft, testFeatures(sft, ids).asJava))
+  }
+
+  /**
+   * Writes features with ids from the given range to an open feature writer
+   *
+   * @param writer feature writer
+   * @param sft simple feature type
+   * @param ids feature ids
+   */
+  def writeFeatures(writer: FeatureWriter[SimpleFeatureType, SimpleFeature], sft: SimpleFeatureType, ids: Range): Unit =
+    testFeatures(sft, ids).foreach(FeatureUtils.write(writer, _, useProvidedFid = true))
+
+  /**
+   * Creates features with ids from the given range, for the first three attributes of the schema
+   * (name, dtg, geom)
+   *
+   * @param sft simple feature type
+   * @param ids feature ids
+   * @return
+   */
+  def testFeatures(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+    val sf = ScalaSimpleFeature.create(sft, s"$i", s"name${i % 10}", f"2014-01-${i % 28 + 1}%02dT00:00:00.000Z",
+      s"POINT(4${i % 10} 5${i % 10})")
+    sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+    sf
+  }
+
+  /**
+   * Waits until a thread is blocked in a method of the given class
+   *
+   * @param thread thread
+   * @param frame class name of the blocking method, or a prefix of it
+   * @return true if the thread is blocked
+   */
+  def blockedIn(thread: Thread, frame: String, method: String = null): Boolean = {
+    val end = System.currentTimeMillis() + 60000
+    def blocked: Boolean = {
+      val state = thread.getState
+      (state == Thread.State.WAITING || state == Thread.State.BLOCKED || state == Thread.State.TIMED_WAITING) &&
+          thread.getStackTrace.exists(f => f.getClassName.startsWith(frame) && (method == null || f.getMethodName == method))
+    }
+    while (!blocked && thread.isAlive && System.currentTimeMillis() < end) {
+      Thread.sleep(10)
+    }
+    blocked
+  }
+
+  /**
+   * Reads the stored stat keys of a schema directly, without any caching
+   *
+   * @param store data store
+   * @param typeName type name
+   * @return
+   */
+  def statKeys(store: CassandraDataStore, typeName: String): Seq[String] = {
+    val cql = s"SELECT key FROM ${store.stats.metadata.catalog} WHERE sft = ?"
+    ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
+  }
+
+  /**
+   * Reads the complete stats marker of a schema directly, without any caching
+   *
+   * @param store data store
+   * @param typeName type name
+   * @return
+   */
+  def complete(store: CassandraDataStore, typeName: String): Option[String] = {
+    if (!tableExists(store.stats.state.catalog)) { None } else {
+      val cql = s"SELECT value FROM ${store.stats.state.catalog} WHERE sft = ? AND key = ?"
+      val row = ds.session.execute(SimpleStatement.newInstance(cql, typeName, CassandraGeoMesaStats.StatsCompleteKey)).one()
+      Option(row).map(_.getString(0))
+    }
+  }
+
+  /**
+   * Reads the stored count of a schema, without any caching
+   *
+   * @param store data store
+   * @param typeName type name
+   * @return
+   */
+  def storedCount(store: CassandraDataStore, typeName: String): Option[Long] =
+    store.stats.metadata.readFromTable(typeName, CountKey).collect { case c: CountStat => c.count }
+
+  /**
+   * Checks if a table exists
+   *
+   * @param table table name
+   * @return
+   */
+  def tableExists(table: String): Boolean = {
+    val cql = "SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
+    ds.session.execute(SimpleStatement.newInstance(cql, "geomesa_cassandra", table)).one() != null
   }
 
   def testQuery(ds: CassandraDataStore,
