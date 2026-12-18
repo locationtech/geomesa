@@ -13,7 +13,6 @@ import org.geotools.feature.simple.SimpleFeatureBuilder;
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
 import org.geotools.filter.text.ecql.ECQL;
 import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.DriverManager;
@@ -22,9 +21,16 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Read-only semantic parity test; supply -Dgeomesa.it.trino.url=jdbc:trino://host:port?user=user. */
-@Tag("integration")
-class VariantPrefilterIT {
+/**
+ * Read-only semantic parity check: the Trino VARIANT prefilter must not lose matches, and
+ * prefilter plus residual must equal GeoTools equality across JSON value types. Requires the system property
+ * {@code geomesa.it.trino.url=jdbc:trino://host:port?user=user}, and skips without it.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it - the url can be passed with
+ * {@code -Dtrino.check.jvmargs="-Dgeomesa.it.trino.url=..."}.
+ */
+class VariantPrefilterCheck {
     @Test
     void prefilterAndResidualPreserveGeoToolsEqualityAcrossJsonTypes() throws Exception {
         String url = System.getProperty("geomesa.it.trino.url");

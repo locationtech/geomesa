@@ -579,13 +579,6 @@ org.apache.spark:spark-sql_2.13:4.2.0:provided
 org.apache.spark:spark-tags_2.13:4.2.0:provided
 org.apache.spark:spark-unsafe_2.13:4.2.0:provided
 org.apache.spark:spark-variant_2.13:4.2.0:provided
-org.apache.tomcat:tomcat-api:9.0.110:provided
-org.apache.tomcat:tomcat-el-api:9.0.110:provided
-org.apache.tomcat:tomcat-jasper-el:9.0.110:provided
-org.apache.tomcat:tomcat-jasper:9.0.110:provided
-org.apache.tomcat:tomcat-juli:9.0.110:provided
-org.apache.tomcat:tomcat-util-scan:9.0.110:provided
-org.apache.tomcat:tomcat-util:9.0.110:provided
 org.apache.ws.xmlschema:xmlschema-core:2.3.1:provided
 org.apache.xbean:xbean-asm9-shaded:4.30:provided
 org.codehaus.janino:commons-compiler:3.1.9:provided

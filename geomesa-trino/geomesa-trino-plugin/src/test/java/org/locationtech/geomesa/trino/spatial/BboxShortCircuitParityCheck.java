@@ -10,7 +10,6 @@ package org.locationtech.geomesa.trino.spatial;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -44,9 +43,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Requires a running Trino at localhost:8080 with the flag ON; skips otherwise. Relies on the
  * local file auth-mapping (user {@code geomesa} → full ladder; {@code public} → partial tier).
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
-class BboxShortCircuitParityIT {
+class BboxShortCircuitParityCheck {
 
     private static final String SPATIAL = "jdbc:trino://localhost:8080/spatial_iceberg";
     private static final String PLAIN   = "jdbc:trino://localhost:8080/iceberg";

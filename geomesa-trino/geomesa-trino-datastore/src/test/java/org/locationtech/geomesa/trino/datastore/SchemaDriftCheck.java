@@ -18,7 +18,6 @@ import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -38,9 +37,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>DDL goes through the stock {@code iceberg} catalog (the spatial connector
  * is read-only); reads go through {@code spatial_iceberg}.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
-class SchemaDriftIT {
+class SchemaDriftCheck {
 
     private static final String TABLE = "schema_drift_it";
     private static final String DDL_URL = "jdbc:trino://localhost:8080/iceberg/spatial";
@@ -68,7 +69,7 @@ class SchemaDriftIT {
 
         // The marked row's visibility and the store's auths are configurable so the
         // test runs against any deployment's token scheme (same properties as
-        // VisibilityIT). The Trino-layer access control also filters this catalog
+        // VisibilityCheck). The Trino-layer access control also filters this catalog
         // using the deployment's auth mapping for the connecting service user, so
         // the partial token must be one that mapping covers.
         String partial = System.getProperty("geomesa.it.auths.partial", "basic");

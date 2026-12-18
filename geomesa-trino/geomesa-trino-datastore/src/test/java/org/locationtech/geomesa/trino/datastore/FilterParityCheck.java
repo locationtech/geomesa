@@ -20,7 +20,6 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.TestFactory;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
@@ -82,9 +81,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>{@code ais} — MarineCadastre AIS vessel positions; {@code mmsi} (int),
  *       {@code vessel_name} (string), {@code sog} (double)</li>
  * </ul>
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
-class FilterParityIT {
+class FilterParityCheck {
 
     /** Window sizing: grow/shrink the discovery bbox until the feature count
      *  lands in this range — big enough to exercise every predicate, small

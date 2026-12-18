@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@code ST_*(ST_GeomFromBinary(col), ST_GeometryFromText('…'))} shape asserted
  * here, so datastore queries and hand-written Trino SQL get identical plans.
  * Result-set semantics are covered end-to-end by the filter-parity suite
- * ({@code FilterParityIT}).
+ * ({@code FilterParityCheck}).
  */
 class TrinoFilterToSQLTest {
 

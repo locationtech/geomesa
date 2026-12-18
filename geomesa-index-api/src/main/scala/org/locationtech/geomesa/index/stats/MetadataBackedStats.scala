@@ -162,12 +162,71 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def write(typeName: String, stats: Seq[WritableStat]): Unit
 
   /**
+   * Write stats tracked by a stat updater, i.e. changes from ingest that should be merged with the stored stats.
+   * Implementations may override this to handle ingest updates differently from authoritative writes, e.g. from
+   * analyzing or renaming a schema
+   *
+   * @param sft simple feature type of the stat updater
+   * @param stats stats to merge
+   */
+  protected def update(sft: SimpleFeatureType, stats: Seq[WritableStat]): Unit = write(sft.getTypeName, stats)
+
+  /**
+   * Gets the keys of the stats that are stored for a schema. Implementations may override this to avoid reading
+   * the stored values, which may not be readable with the current schema, e.g. after a failed attribute rename
+   *
+   * @param typeName simple feature type name
+   * @return
+   */
+  protected def storedKeys(typeName: String): Seq[String] = metadata.scan(typeName, "", cache = false).map(_._1)
+
+  /**
     * Remove stats
     *
     * @param typeName simple feature type name
     * @param keys keys of the stats to remove
     */
   protected def removeStats(typeName: String, keys: Seq[String]): Unit = metadata.remove(typeName, keys)
+
+  /**
+   * Removes negative counts from a stat. Deletes are tracked as negative counts and merged with the stored stats,
+   * which can result in negative counts if the stored value doesn't include the deleted features (e.g. if it's missing
+   * after a failed write). Modifies the stat in place, where possible.
+   *
+   * @param stat stat
+   * @return stat without negative counts
+   */
+  protected def nonNegative(stat: Stat): Stat = {
+    def clamp(counts: Array[Long]): Unit = {
+      var i = 0
+      while (i < counts.length) {
+        if (counts(i) < 0) {
+          counts(i) = 0
+        }
+        i += 1
+      }
+    }
+    stat match {
+      case s: CountStat =>
+        if (s.counter < 0) {
+          s.counter = 0
+        }
+        s
+
+      case s: TopK[Any] @unchecked =>
+        val items = s.summary.topK(TopK.StreamCapacity).toList
+        if (items.forall(_._2 > 0)) { s } else {
+          val clamped = new TopK[Any](s.sft, s.property)
+          items.foreach { case (item, count) => if (count > 0) { clamped.summary.offer(item, count) } }
+          clamped
+        }
+
+      case s: Histogram[_] => clamp(s.bins.counts); s
+      case s: Z3Histogram  => s.binMap.values.foreach(b => clamp(b.counts)); s
+      case s: SeqStat      => new SeqStat(s.sft, s.stats.map(nonNegative))
+      case s => s
+    }
+  }
 
   /**
     * Gets keys and stats to write. Some stats end up getting split for writing.
@@ -380,7 +439,7 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
       // get the existing keys before calculating the stats, so that keys written concurrently
       // (e.g. by ingest) aren't removed below
-      val existing = metadata.scan(sft.getTypeName, "", cache = false).map(_._1)
+      val existing = storedKeys(sft.getTypeName)
 
       // note: don't use `getStat`, which returns None on errors - that would look the same as having no data,
       // and below we would remove all the existing stats
@@ -491,11 +550,24 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
             metadata.remove(previous.getTypeName, key)
           }
         } else {
+          val overwrites = Seq.newBuilder[WritableStat]
           old.foreach { case (key, stat) =>
             rename(stat).foreach { r =>
-              write(sft.getTypeName, getStatsForWrite(r, sft, merge = true))
-              metadata.remove(previous.getTypeName, key)
+              val renamed = getStatsForWrite(r, sft, merge = true)
+              if (renamed.exists(_.key == key)) {
+                // the key didn't change, e.g. a frequency by time period where only the date attribute was renamed,
+                // so overwrite it instead of removing it
+                overwrites ++= renamed.map(_.copy(merge = false))
+              } else {
+                write(sft.getTypeName, renamed)
+                metadata.remove(previous.getTypeName, key)
+              }
             }
+          }
+          // write the overwrites in a single batch, as each overwrite may require a compaction
+          val batch = overwrites.result()
+          if (batch.nonEmpty) {
+            write(sft.getTypeName, batch)
           }
         }
       }
@@ -517,13 +589,13 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
     override def close(): Unit = {
       if (!stat.isEmpty) {
-        write(sft.getTypeName, getStatsForWrite(stat, sft, merge = true))
+        update(sft, getStatsForWrite(stat, sft, merge = true))
       }
     }
 
     override def flush(): Unit = {
       if (!stat.isEmpty) {
-        write(sft.getTypeName, getStatsForWrite(stat, sft, merge = true))
+        update(sft, getStatsForWrite(stat, sft, merge = true))
       }
       // reload the tracker - for long-held updaters, this will refresh the histogram ranges
       stat = Stat(sft, buildStatsFor(sft, localBounds))
@@ -598,6 +670,14 @@ object MetadataBackedStats {
       }
       serializer
     }
+
+    /**
+     * Removes the cached serializer for a feature type, so that it's re-loaded from the current schema, e.g. after
+     * attributes were added
+     *
+     * @param typeName simple feature type name
+     */
+    def invalidate(typeName: String): Unit = cache.remove(typeName)
 
     override def serialize(typeName: String, value: Stat): Array[Byte] =
       serializer(typeName).serialize(value)

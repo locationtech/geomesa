@@ -10,7 +10,6 @@ package org.locationtech.geomesa.trino.security;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -37,10 +36,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Local Trino has no authentication, so the JDBC {@code user} property sets the
  * session identity. Assertions are monotonic inequalities (robust to row-count
- * variation), mirroring the datastore VisibilityIT.
+ * variation), mirroring the datastore VisibilityCheck.
+ *
+ * <p>Not run as part of the maven build; see the {@code trino-checks} profile in
+ * {@code geomesa-trino/pom.xml} for how to run it.
  */
-@Tag("integration")
-class VisibilityEnforcementIT {
+class VisibilityEnforcementCheck {
 
     private static final String SPATIAL = "jdbc:trino://localhost:8080/spatial_iceberg";
     private static final String PLAIN   = "jdbc:trino://localhost:8080/iceberg";

@@ -204,7 +204,15 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       create(StagingConfig.SchemeKey -> "daily", StagingConfig.DurabilityKey -> "foo") must throwAn[IllegalArgumentException]
       // invalid compression
       create(StagingConfig.SchemeKey -> "daily", StagingConfig.CompressionKey -> "foo") must throwAn[IllegalArgumentException]
+      // invalid storage
+      create(StagingConfig.SchemeKey -> "daily", StagingConfig.StorageKey -> "foo") must throwAn[IllegalArgumentException]
       ds.getSchema("invalid") must beNull
+      // enumerated values ignore case and whitespace, and an empty value is the default
+      val sft = createType("enumerated", userData = Map(
+        StagingConfig.DurabilityKey -> " SYNC ", StagingConfig.CompressionKey -> "", StagingConfig.StorageKey -> " "))
+      sft.getUserData.get(StagingConfig.DurabilityKey) mustEqual "sync"
+      sft.getUserData.get(StagingConfig.CompressionKey) mustEqual "none"
+      sft.getUserData.get(StagingConfig.StorageKey) mustEqual "external"
     }
 
     "write, seal, read and drop partitions" in {
@@ -845,6 +853,147 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       ds.seal("tablespace", day1) must beSome
       write(sft, features(sft, 20 until 30))
       tablespace(active("tablespace", "2026-01-01")) mustEqual "staging_ts"
+    }
+
+    "support storing features inline" in {
+      // note: storage is 'e' for external and 'm' for main, and the toast options are null by default
+      def schemaStorage(typeName: String): String =
+        queryString(s"SELECT storage FROM geomesa_staging_schemas WHERE type_name = '$typeName'")
+      // the compression of a stored feature, null if it isn't compressed
+      def compression(table: String, fid: String): String =
+        queryString(s"SELECT pg_column_compression(data) FROM $table WHERE fid = '$fid'")
+      def storage(table: String): String =
+        queryString(s"SELECT a.attstorage::text FROM pg_attribute a WHERE a.attrelid = '$table'::regclass AND a.attname = 'data'")
+      def options(table: String): String =
+        queryString(s"SELECT array_to_string(c.reloptions, ',') FROM pg_class c WHERE c.oid = '$table'::regclass")
+      def toastSize(table: String): String =
+        queryString(s"SELECT pg_relation_size(c.reltoastrelid)::text FROM pg_class c WHERE c.oid = '$table'::regclass")
+      def active(typeName: String, day: String): String =
+        ds.getPartitions(typeName).find(p => !p.isSealed && partitionValues(p.partition) == day).map(_.table).orNull
+
+      createType("storage", userData = Map(StagingConfig.StorageKey -> "nowhere")) must throwAn[IllegalArgumentException]
+      ds.getSchema("storage") must beNull
+
+      // features of about 3kB, which are moved out of a row by default
+      val large = "name:String,payload:String,dtg:Date,*geom:Point:srid=4326"
+      def big(sft: SimpleFeatureType, ids: Range): Seq[SimpleFeature] = ids.map { i =>
+        val payload = new scala.util.Random(i).alphanumeric.take(3000).mkString
+        ScalaSimpleFeature.create(sft, s"big$i", s"name$i", payload, "2026-01-01T00:00:00.000Z", "POINT (0 0)")
+      }
+
+      // the default is external
+      val sft = createType("storage", large)
+      sft.getUserData.get(StagingConfig.StorageKey) mustEqual "external"
+      write(sft, big(sft, 0 until 20))
+      val day = partition("storage", "2026-01-01")
+      val external = active("storage", "2026-01-01")
+      storage(external) mustEqual "e"
+      toastSize(external).toLong must beGreaterThan(0L)
+
+      // changing the storage only affects new tables
+      ds.updateSchema("storage", updated(sft, large, Map(StagingConfig.StorageKey -> "inline")))
+      ds.getSchema("storage").getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      ds.seal("storage", day) must beSome(external)
+      write(sft, big(sft, 20 until 40))
+      val inline = active("storage", "2026-01-01")
+      inline must not(beOneOf(external, null))
+      // without compression, features are kept in a row until it fills a page
+      storage(external) mustEqual "e"
+      storage(inline) mustEqual "e"
+      options(inline) must contain("toast_tuple_target=8160")
+      toastSize(inline) mustEqual "0"
+      compression(inline, "big20") must beNull
+      // a feature that doesn't fit in a row is moved out of line, without being compressed
+      val huge = ScalaSimpleFeature.create(sft, "huge", "huge", "abcdefghij" * 2000, "2026-01-01T00:00:00.000Z", "POINT (0 0)")
+      write(sft, Seq(huge))
+      toastSize(inline).toLong must beGreaterThan(0L)
+      compression(inline, "huge") must beNull
+      // both are read back the same
+      read("storage", day).map(_.getID) must containTheSameElementsAs((0 until 20).map(i => s"big$i"))
+      ds.drop("storage", day, external) must beTrue
+      ds.seal("storage", day) must beSome(inline)
+      val reread = read("storage", day)
+      reread.map(_.getID) must containTheSameElementsAs((20 until 40).map(i => s"big$i") :+ "huge")
+      foreach(reread.filter(_.getID != "huge"))(f => f.getAttribute("payload").asInstanceOf[String] must haveLength(3000))
+
+      // creating a schema that already exists doesn't change its storage
+      createType("storage", large, Map(StagingConfig.StorageKey -> "external"))
+          .getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      schemaStorage("storage") mustEqual "inline"
+
+      // the storage that is used for new tables takes precedence over the spec, which is replaced without the
+      // storage by a schema update from a version of the code that doesn't know about it
+      val outdated = SimpleFeatureTypes.createType("storage", queryString("SELECT spec FROM geomesa_staging_schemas WHERE type_name = 'storage'"))
+      outdated.getUserData.remove(StagingConfig.StorageKey) mustEqual "inline"
+      withConnection { cx =>
+        WithClose(cx.prepareStatement("UPDATE geomesa_staging_schemas SET spec = ? WHERE type_name = 'storage'")) { st =>
+          st.setString(1, SimpleFeatureTypes.encodeType(outdated, includeUserData = true))
+          st.executeUpdate() mustEqual 1
+        }
+      }
+      ds.updateSchema("storage", outdated)
+      ds.getSchema("storage").getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      schemaStorage("storage") mustEqual "inline"
+      queryString("SELECT spec FROM geomesa_staging_schemas WHERE type_name = 'storage'") must contain("geomesa.staging.storage=\"inline\"")
+
+      // a schema created with inline storage, compressed - features are compressed over about 2kB, and
+      // kept in a row until it doesn't fit in a page
+      val compressed =
+        createType("storagepglz", large, Map(StagingConfig.StorageKey -> " INLINE ", StagingConfig.CompressionKey -> "pglz"))
+      compressed.getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+      // note: the first feature is compressible, and the others are not
+      val repeated = ScalaSimpleFeature.create(compressed, "repeated", "repeated", "abcdefghij" * 300, "2026-01-01T00:00:00.000Z", "POINT (0 0)")
+      write(compressed, Seq(repeated) ++ big(compressed, 0 until 20))
+      val pglz = active("storagepglz", "2026-01-01")
+      storage(pglz) mustEqual "m"
+      options(pglz) must not(contain("toast_tuple_target"))
+      compression(pglz, "repeated") mustEqual "pglz"
+      toastSize(pglz) mustEqual "0"
+      val compressedDay = partition("storagepglz", "2026-01-01")
+      ds.seal("storagepglz", compressedDay) must beSome
+      val uncompressed = read("storagepglz", compressedDay)
+      uncompressed must haveLength(21)
+      uncompressed.find(_.getID == "repeated").map(_.getAttribute("payload")) must beSome("abcdefghij" * 300)
+    }
+
+    "update schemas in a database that was created by an older version" in {
+      def storageColumn(): String =
+        queryString("SELECT attname::text FROM pg_attribute WHERE attrelid = 'geomesa_staging_schemas'::regclass AND attname = 'storage' AND NOT attisdropped")
+      def setVersion(v: Int): Unit = withConnection { cx =>
+        WithClose(cx.createStatement()) { st =>
+          st.execute(s"CREATE OR REPLACE FUNCTION geomesa_staging_version() RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $v'")
+        }
+      }
+      val sft = createType("upgrade")
+      try {
+        // go back to version 1, which didn't have the storage
+        withConnection(cx => WithClose(cx.createStatement())(_.execute("ALTER TABLE geomesa_staging_schemas DROP COLUMN storage")))
+        setVersion(1)
+        storageColumn() must beNull
+        // schemas can still be read, without upgrading anything
+        val other = DataStoreFinder.getDataStore(params.asJava)
+        try {
+          other.getTypeNames.toSeq must contain("upgrade")
+          other.getSchema("upgrade").getUserData.get(StagingConfig.StorageKey) mustEqual "external"
+        } finally {
+          other.dispose()
+        }
+        storageColumn() must beNull
+        // updating a schema upgrades the tables
+        ds.updateSchema("upgrade", updated(sft, spec, Map("geomesa.custom" -> "bar")))
+        storageColumn() mustEqual "storage"
+        queryString("SELECT geomesa_staging_version()") mustEqual StagingSql.Version.toString
+        ds.getSchema("upgrade").getUserData.get("geomesa.custom") mustEqual "bar"
+        ds.getSchema("upgrade").getUserData.get(StagingConfig.StorageKey) mustEqual "external"
+        ds.updateSchema("upgrade", updated(sft, spec, Map(StagingConfig.StorageKey -> "inline")))
+        ds.getSchema("upgrade").getUserData.get(StagingConfig.StorageKey) mustEqual "inline"
+        queryString("SELECT storage FROM geomesa_staging_schemas WHERE type_name = 'upgrade'") mustEqual "inline"
+      } finally {
+        if (storageColumn() == null) {
+          withConnection(cx => WithClose(cx.createStatement())(_.execute("ALTER TABLE geomesa_staging_schemas ADD COLUMN storage text")))
+        }
+        setVersion(StagingSql.Version)
+      }
     }
 
     "not process parameters for other data stores" in {

@@ -19,6 +19,7 @@ import org.locationtech.geomesa.features.kryo.impl.KryoFeatureSerialization
 import org.locationtech.geomesa.fs.staging.StagingConfig.Compression.Compression
 import org.locationtech.geomesa.fs.staging.StagingConfig.Durability.Durability
 import org.locationtech.geomesa.fs.staging.StagingConfig.SortConfig
+import org.locationtech.geomesa.fs.staging.StagingConfig.Storage.Storage
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionScheme.TemporalScheme
 import org.locationtech.geomesa.fs.storage.core.schemes.{PartitionScheme, PartitionSchemeFactory}
 import org.locationtech.geomesa.fs.storage.core.{Partition, StorageKeys}
@@ -38,6 +39,7 @@ import scala.util.control.NonFatal
  * @param durability durability
  * @param compression compression of large features
  * @param tablespace tablespace used for new tables, if any
+ * @param storage where features are stored in new tables
  */
 class StagingConfig(
     val sft: SimpleFeatureType,
@@ -45,7 +47,8 @@ class StagingConfig(
     val sort: Option[SortConfig],
     val durability: Durability,
     val compression: Compression,
-    val tablespace: Option[String]) {
+    val tablespace: Option[String],
+    val storage: Storage) {
 
   // note: the fid is stored in a separate column
   val serializer: KryoFeatureSerializer =
@@ -110,14 +113,20 @@ object StagingConfig {
   val CompressionKey = "geomesa.staging.compression"
 
   /**
-   * Tablespace used for the staging tables - the tablespace must already exist. This is the only configuration
-   * that can be changed after the schema has been created, which will only affect new tables
+   * Tablespace used for the staging tables - the tablespace must already exist. This can be changed after the
+   * schema has been created, which will only affect new tables
    */
   val TablespaceKey = "geomesa.staging.tablespace"
 
+  /**
+   * Where features are stored in the staging tables, one of 'external' or 'inline'. This can be changed after
+   * the schema has been created, which will only affect new tables
+   */
+  val StorageKey = "geomesa.staging.storage"
+
   // keys that keep their existing value in a schema update, if they aren't specified
   // note: the partition schemes are handled separately, as they are kept in their resolved form
-  private val ConfigKeys = Seq(SortKey, DurabilityKey, CompressionKey, TablespaceKey)
+  private val ConfigKeys = Seq(SortKey, DurabilityKey, CompressionKey, TablespaceKey, StorageKey)
 
   private val ff = CommonFactoryFinder.getFilterFactory
 
@@ -141,6 +150,31 @@ object StagingConfig {
      * Features are compressed with pglz, which is slower than lz4 but always available
      */
     val Pglz: Value = Value("pglz")
+  }
+
+  /**
+   * Where the serialized feature is stored in a staging table
+   */
+  object Storage extends Enumeration {
+    type Storage = Value
+
+    /**
+     * Features that are still over about 2kB, after any compression, are stored out of line, in the table's
+     * TOAST relation, and fetched one at a time when the table is read. Sorting moves only the sort key and a
+     * pointer, so a large sort uses little memory, but reading the sorted features back is a random read per
+     * feature.
+     *
+     * Note that this is where a feature is placed, and not the PostgreSQL column storage of the same name
+     */
+    val External: Value = Value("external")
+
+    /**
+     * Features are kept in the table's rows where they fit, after any compression, which is generally up to
+     * about 8kB, so that a table is read sequentially. Sorting moves whole features, so
+     * `staging.export.work.mem` should be large enough to hold a partition or the sort will spill to disk.
+     * Features that don't fit in a row are still stored out of line
+     */
+    val Inline: Value = Value("inline")
   }
 
   /**
@@ -232,24 +266,31 @@ object StagingConfig {
       }
       SortConfig(ecql, expression, sortType(sft, expression))
     }
-    val durability = Option(userData.get(DurabilityKey).asInstanceOf[String]) match {
-      case None => Durability.Async
-      case Some(d) =>
-        Durability.values.find(_.toString == d.toLowerCase(Locale.US)).getOrElse {
-          throw new IllegalArgumentException(
-            s"Invalid durability '$d' - valid values are: ${Durability.values.mkString(", ")}")
-        }
-    }
-    val compression = Option(userData.get(CompressionKey).asInstanceOf[String]) match {
-      case scala.None => Compression.None
-      case Some(c) =>
-        Compression.values.find(_.toString == c.toLowerCase(Locale.US)).getOrElse {
-          throw new IllegalArgumentException(
-            s"Invalid compression '$c' - valid values are: ${Compression.values.mkString(", ")}")
-        }
-    }
+    val durability = enumerated(sft, DurabilityKey, "durability", Durability)(Durability.Async)
+    val compression = enumerated(sft, CompressionKey, "compression", Compression)(Compression.None)
     val tablespace = Option(userData.get(TablespaceKey).asInstanceOf[String]).map(_.trim).filter(_.nonEmpty)
-    new StagingConfig(sft, schemes, sort, durability, compression, tablespace)
+    val storage = enumerated(sft, StorageKey, "storage", Storage)(Storage.External)
+    new StagingConfig(sft, schemes, sort, durability, compression, tablespace, storage)
+  }
+
+  /**
+   * Gets an enumerated configuration value, ignoring case and surrounding whitespace
+   *
+   * @param sft simple feature type
+   * @param key user data key
+   * @param name name of the configuration, for error messages
+   * @param enumeration valid values
+   * @param default value to use if the key is missing or empty
+   * @return
+   */
+  private def enumerated(sft: SimpleFeatureType, key: String, name: String, enumeration: Enumeration)
+      (default: enumeration.Value): enumeration.Value = {
+    Option(sft.getUserData.get(key).asInstanceOf[String]).map(_.trim).filter(_.nonEmpty).fold(default) { value =>
+      enumeration.values.find(_.toString == value.toLowerCase(Locale.US)).getOrElse {
+        throw new IllegalArgumentException(
+          s"Invalid $name '$value' - valid values are: ${enumeration.values.mkString(", ")}")
+      }
+    }
   }
 
   /**
@@ -277,7 +318,7 @@ object StagingConfig {
    *  - attributes may be appended to the end of the feature type
    *  - attributes may be renamed, other than the attributes that are used for partitioning (as the partitions
    *    are identified by attribute name)
-   *  - the tablespace may be changed, which only affects new tables
+   *  - the tablespace and the storage may be changed, which only affects new tables
    *  - user data that isn't used by the staging store may be changed
    *
    * @param existing existing configuration
@@ -389,6 +430,7 @@ object StagingConfig {
     val config = StagingConfig(sft)
     sft.getUserData.put(DurabilityKey, config.durability.toString)
     sft.getUserData.put(CompressionKey, config.compression.toString)
+    sft.getUserData.put(StorageKey, config.storage.toString)
     config
   }
 

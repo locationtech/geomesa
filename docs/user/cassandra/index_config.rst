@@ -47,5 +47,5 @@ See the `Cassandra documentation <https://cassandra.apache.org/doc/latest/cassan
 for details.
 
 Expired features are removed by Cassandra without going through GeoMesa, so cached statistics still include them until
-the schema is analyzed again. To keep statistics current, re-run ``stats-analyze`` periodically. See
-:ref:`cassandra_stats`.
+the schema is analyzed again, even when statistics are updated on ingest. To keep statistics current, re-run
+``stats-analyze`` periodically. See :ref:`cassandra_stats`.
