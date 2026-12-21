@@ -61,6 +61,15 @@ jobs:
           # update README and regenerate
           sed -i "s|<geomesa\.release\.version>.*|<geomesa.release.version>${RELEASE_VERSION}</geomesa.release.version>|" pom.xml
           mvn clean package -pl .
+          # add the release to the GeoServer compatibility table in the docs
+          GEOSERVER_VERSION="$(sed -n 's|.*<geoserver\.version>\([^<]*\)</geoserver\.version>.*|\1|p' pom.xml)"
+          if [[ -z "${GEOSERVER_VERSION}" ]]; then echo "Could not determine GeoServer version"; exit 1; fi
+          GEOSERVER_ROW="$(echo "${RELEASE_VERSION}" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1.x/')"
+          # bug-fix releases keep the existing row
+          if ! grep -q "^   \* - ${GEOSERVER_ROW}$" docs/user/geoserver.rst; then
+            sed -i "/^     - GeoServer Version$/a\\   * - ${GEOSERVER_ROW}\n     - ${GEOSERVER_VERSION}" docs/user/geoserver.rst
+            grep -q "^   \* - ${GEOSERVER_ROW}$" docs/user/geoserver.rst || { echo "Could not update GeoServer versions in docs"; exit 1; }
+          fi
           git commit -am "[release] Prepare release ${RELEASE_VERSION}"
           git tag "${RELEASE_TAG}"
           mvn versions:set -DnewVersion=${DEV_VERSION%-SNAPSHOT}-SNAPSHOT $MAVEN_VERSION_ARGS $MAVEN_CLI_OPTS
