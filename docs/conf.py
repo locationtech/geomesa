@@ -21,7 +21,7 @@ html_title = 'GeoMesa %s Manuals' % release
 exclude_patterns = [ 'README.md' ]
 
 html_theme_options = {
-  'display_version': False,  # disables the fallback theme version string text, replaced by our version picker
+  'version_selector': False,  # disables the theme version selector, replaced by our version picker
 }
 
 # replacement in code blocks - https://github.com/sphinx-doc/sphinx/issues/4054#issuecomment-329097229

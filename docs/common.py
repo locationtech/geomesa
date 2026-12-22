@@ -16,10 +16,6 @@ import sys
 import os
 import shlex
 
-# themes/plugins
-import sphinx_rtd_theme
-from recommonmark.parser import CommonMarkParser
-
 # The version info for the project you're documenting, acts as replacement for
 # |version| and |release|, also used in various other places throughout the
 # built documents.
@@ -51,11 +47,6 @@ extensions = [
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
 
-# Custom source parsers
-source_parsers = {
-    '.md': CommonMarkParser,
-}
-
 # The master toctree document.
 master_doc = 'index'
 
@@ -75,7 +66,7 @@ rst_epilog = """
 #
 # This is also used if you do content translation via gettext catalogs.
 # Usually you set "language" from the command line for these cases.
-language = None
+language = 'en'
 
 # There are two options for replacing |today|: either, you set today to some
 # non-false value, then it is used:
@@ -129,9 +120,6 @@ html_theme_options = {
   'collapse_navigation': True,
   'navigation_depth': 4
 }
-
-# Add any paths that contain custom themes here, relative to this directory.
-html_theme_path = [sphinx_rtd_theme.get_html_theme_path()]
 
 # Customized CSS file
 html_style = 'css/theme_custom.css'

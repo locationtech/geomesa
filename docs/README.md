@@ -5,7 +5,7 @@ This is not the GeoMesa documentation itself, but rather notes on how to build i
 ## Setup
 
 The documentation is built using Python's [Sphinx](https://sphinx-doc.org/) module. It is tested to work with Python
-3.10.
+3.14, and requires Python 3.13 or later.
 
 Installing Sphinx and its dependencies in a Python ``virtualenv``:
 
