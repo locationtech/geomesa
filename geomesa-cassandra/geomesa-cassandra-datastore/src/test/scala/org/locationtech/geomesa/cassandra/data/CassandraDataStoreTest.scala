@@ -57,6 +57,8 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
 
   protected def createContainer(): CassandraContainer = {
     new CassandraContainer(DockerImageName.parse("cassandra").withTag(sys.props.getOrElse("cassandra.docker.tag", "5.0.9")))
+      // skip fsyncs of the system tables, which speeds up schema changes
+      .withEnv("JVM_EXTRA_OPTS", "-Dcassandra.unsafesystem=true")
       .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("cassandra")))
       .withFileSystemBind(MountableFile.forClasspathResource("init.cql").getResolvedPath, "/init.cql", BindMode.READ_ONLY)
   }
@@ -550,12 +552,12 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         CloseableIterator(ds.getFeatureReader(new Query(typeName, ECQL.toFilter(filter)), Transaction.AUTO_COMMIT)).toList
 
       ds.getSchema(typeName) must beNull
-      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='8 seconds'"))
+      ds.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='5 seconds'"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
       ds.getAllIndexTableNames(typeName) must haveLength(4) // id, z3, z2, attr
-      ttls() must contain(beEqualTo(8)).forall
+      ttls() must contain(beEqualTo(5)).forall
       ttl(params(Params.CatalogParam.getName)) mustEqual 0 // the catalog table should never expire
 
       val features = (0 until 2).map { i =>
@@ -615,7 +617,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.getSchema(typeName) must beNull
       // only update the stats through analyze
       ds.createSchema(SimpleFeatureTypes.createType(typeName,
-        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
+        s"$spec;$FeatureExpiration='dtg(5 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
@@ -629,7 +631,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
 
       val now = System.currentTimeMillis()
       val dates = Seq(
-        new java.util.Date(now), // expires in 8 seconds
+        new java.util.Date(now), // expires in 5 seconds
         new java.util.Date(now - 86400000L), // already expired, not written
         null, // no date to expire from, expired like in other data stores
         new java.util.Date(now + 365L * 86400000L) // expires in a year
@@ -651,12 +653,12 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       foreach(tables) { table =>
         val ttl = ds.session.execute(s"SELECT TTL(sf) FROM $table").all().asScala.map(_.getInt(0))
         ttl must haveLength(2)
-        ttl.max must beBetween(365 * 86400 - 60, 365 * 86400 + 8)
-        ttl.min must beBetween(1, 8)
+        ttl.max must beBetween(365 * 86400 - 60, 365 * 86400 + 5)
+        ttl.min must beBetween(1, 5)
       }
 
       // ttls are capped at the max supported by cassandra
-      val expiration = FeatureTimeExpiration("dtg", sft.indexOf("dtg"), 8.seconds)
+      val expiration = FeatureTimeExpiration("dtg", sft.indexOf("dtg"), 5.seconds)
       val farFuture = ScalaSimpleFeature.create(sft, "4", "name4", new java.util.Date(now + 100L * 365 * 86400000L),
         "POINT(44 54)")
       CassandraIndexAdapter.timeToLive(expiration, farFuture) mustEqual CassandraIndexAdapter.MaxTimeToLive
@@ -1059,14 +1061,14 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       ds.getSchema(typeName) must beNull
       // only update the stats through analyze
       ds.createSchema(SimpleFeatureTypes.createType(typeName,
-        s"$spec;$FeatureExpiration='dtg(8 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
+        s"$spec;$FeatureExpiration='dtg(5 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
       val sft = ds.getSchema(typeName)
       sft must not(beNull)
 
       val now = System.currentTimeMillis()
       val dates = Seq(
-        new java.util.Date(now), // expires in 8 seconds
-        new java.util.Date(now), // expires in 8 seconds
+        new java.util.Date(now), // expires in 5 seconds
+        new java.util.Date(now), // expires in 5 seconds
         new java.util.Date(now + 30L * 86400000L), // expires in 30 days
         new java.util.Date(now + 60L * 86400000L) // expires in 60 days
       )
