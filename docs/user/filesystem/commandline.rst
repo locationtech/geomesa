@@ -41,15 +41,27 @@ Commands
 ^^^^^^^^^^^
 
 Compact one or more filesystem partitions. This will merge multiple files into fewer, larger files, which may
-provide better query performance.
+provide better query performance. See :ref:`fsds_compactions` for details on the available options.
 
-======================== =========================================================
+======================== ====================================================================================
 Argument                 Description
-======================== =========================================================
+======================== ====================================================================================
 ``-p, --path *``         The filesystem root path used to store data
 ``-f, --feature-name *`` The name of the schema
 ``--partitions``         Partitions to compact (omit to compact all partitions)
-======================== =========================================================
+``-t, --threads``        Number of threads to use for compaction
+``--sort-by``            ECQL expression used to sort the features in each file
+``--max-files``          Max number of files to compact at once in each partition, by default ``100``
+``--delete-threshold``   Always re-write files where the fraction of deleted features is greater than this
+                         threshold, from ``0`` to ``1``, by default ``0.1``
+``--idle-time``          Only merge small files of a similar size in partitions that have been added to more
+                         recently than this, e.g. ``2 days``
+======================== ====================================================================================
+
+Each run does a limited amount of work in each partition. If there are more files to compact, then the command will
+indicate how many partitions still have files remaining, and can be run again to continue.
+
+When using ``--sort-by``, the memory used for sorting is divided between the threads, see :ref:`fsds_sorting`.
 
 ``generate-partition-filters``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

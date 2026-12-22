@@ -52,6 +52,35 @@ abstract class AttributeScheme[T: ClassTag](val attribute: String, index: Int, n
     PartitionKey(name, partition)
   }
 
+  override def getCoveringFilter(partition: PartitionKey): Filter = {
+    val filter = coveringFilter(partition)
+    // note: null values are written to the default partition
+    if (partition == default) { FilterHelper.ff.or(FilterHelper.ff.isNull(FilterHelper.ff.property(attribute)), filter) } else { filter }
+  }
+
+  /**
+   * Gets a filter that covers the non-null values in a partition
+   *
+   * @param partition partition
+   * @return
+   */
+  protected def coveringFilter(partition: PartitionKey): Filter
+
+  override def getCoveringExpression(partition: PartitionKey): Expression = {
+    val expression = coveringExpression(partition)
+    // note: null values are written to the default partition, but the values in the data file are still null,
+    // so we have to match on nulls to prevent the data file from being excluded based on its column stats
+    if (partition == default) { Expressions.or(Expressions.isNull(column), expression) } else { expression }
+  }
+
+  /**
+   * Gets an expression that covers the non-null values in a partition
+   *
+   * @param partition partition
+   * @return
+   */
+  protected def coveringExpression(partition: PartitionKey): Expression
+
   override def spec(b: PartitionSpec.Builder): PartitionSpec.Builder = bucketing match {
     case None => b.identity(column)
     case Some(bucket) => b.truncate(column, bucket.width)
@@ -187,7 +216,9 @@ object AttributeScheme extends PartitionSchemeFactory {
   }
 
   private case class WidthBucketing(width: Int) extends Bucketing[String] {
-    override def apply(value: String): String = value.slice(0, width)
+    // note: iceberg truncates strings by code points, not chars
+    override def apply(value: String): String =
+      if (value.codePointCount(0, value.length) <= width) { value } else { value.substring(0, value.offsetByCodePoints(0, width)) }
     override def encoded: String = s"width=$width"
   }
 
@@ -218,10 +249,10 @@ object AttributeScheme extends PartitionSchemeFactory {
    */
   private class StringScheme(attribute: String, index: Int) extends AttributeScheme[String](attribute, index, "", None) {
 
-    override def getCoveringFilter(partition: PartitionKey): Filter =
+    override protected def coveringFilter(partition: PartitionKey): Filter =
       ff.equals(ff.property(attribute), ff.literal(partition.value))
 
-    override def getCoveringExpression(partition: PartitionKey): Expression =
+    override protected def coveringExpression(partition: PartitionKey): Expression =
       Expressions.equal[String](column, partition.value)
   }
 
@@ -235,14 +266,20 @@ object AttributeScheme extends PartitionSchemeFactory {
   private class TruncatedStringScheme(attribute: String, index: Int, maxWidth: WidthBucketing)
       extends AttributeScheme[String](attribute, index, "", Some(maxWidth)) {
 
-    override def getCoveringFilter(partition: PartitionKey): Filter = {
-      val escapes = Seq("""\""" -> """\\""", """%""" -> """\%""", """_""" -> """\_""")
-      val escaped =
-        escapes.foldLeft(partition.value) { case (s, (literal, replacement)) => s.replaceAllLiterally(literal, replacement) }
-      ff.like(ff.property(attribute), escaped + "%", "%", "_", "\\", false)
+    override protected def coveringFilter(partition: PartitionKey): Filter = {
+      if (partition.value.codePointCount(0, partition.value.length) < maxWidth.width) {
+        // the value wasn't truncated, so the partition only holds that exact value - a prefix match
+        // would also match longer values, which are in different partitions
+        ff.equals(ff.property(attribute), ff.literal(partition.value))
+      } else {
+        val escapes = Seq("""\""" -> """\\""", """%""" -> """\%""", """_""" -> """\_""")
+        val escaped =
+          escapes.foldLeft(partition.value) { case (s, (literal, replacement)) => s.replaceAllLiterally(literal, replacement) }
+        ff.like(ff.property(attribute), escaped + "%", "%", "_", "\\", false)
+      }
     }
 
-    override def getCoveringExpression(partition: PartitionKey): Expression =
+    override protected def coveringExpression(partition: PartitionKey): Expression =
       Expressions.equal[String](Expressions.truncate[String](column, maxWidth.width), partition.value)
   }
 
@@ -264,7 +301,7 @@ object AttributeScheme extends PartitionSchemeFactory {
 
     private val integral = implicitly[Integral[T]]
 
-    override def getCoveringFilter(partition: PartitionKey): Filter = {
+    override protected def coveringFilter(partition: PartitionKey): Filter = {
       val value = decoder(partition.value)
       val attr = ff.property(attribute)
       divisor match {
@@ -276,7 +313,7 @@ object AttributeScheme extends PartitionSchemeFactory {
       }
     }
 
-    override def getCoveringExpression(partition: PartitionKey): Expression = divisor match {
+    override protected def coveringExpression(partition: PartitionKey): Expression = divisor match {
       case None => Expressions.equal[T](column, decoder(partition.value))
       case Some(d) => Expressions.equal[T](Expressions.truncate[T](column, integral.toInt(d.divisor)), decoder(partition.value))
     }
@@ -323,7 +360,7 @@ object AttributeScheme extends PartitionSchemeFactory {
     private val fractional = implicitly[Fractional[T]]
     private val oneBucket: Option[T] = scale.map(s => fractional.one / s.scaleT)
 
-    override def getCoveringFilter(partition: PartitionKey): Filter = {
+    override protected def coveringFilter(partition: PartitionKey): Filter = {
       val value = decoder(partition.value)
       val attr = ff.property(attribute)
       oneBucket match {
@@ -335,7 +372,7 @@ object AttributeScheme extends PartitionSchemeFactory {
       }
     }
 
-    override def getCoveringExpression(partition: PartitionKey): Expression = scale match {
+    override protected def coveringExpression(partition: PartitionKey): Expression = scale match {
       case None => Expressions.equal[T](column, decoder(partition.value))
       case Some(s) => Expressions.equal[T](Expressions.truncate[T](column, s.scale), decoder(partition.value))
     }

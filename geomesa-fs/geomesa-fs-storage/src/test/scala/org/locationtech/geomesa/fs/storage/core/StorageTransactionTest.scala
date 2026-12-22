@@ -22,6 +22,7 @@ import org.locationtech.geomesa.fs.storage.core.StorageTransactionTest.{FailingO
 import org.locationtech.geomesa.fs.storage.core.iceberg.{IcebergCatalog, SimpleFeatureIcebergSchema}
 import org.locationtech.geomesa.fs.storage.core.observer.{FileSystemObserver, FileSystemObserverFactory}
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionSchemeFactory
+import org.locationtech.geomesa.fs.storage.core.utils.FileSystemCompaction
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.locationtech.geomesa.utils.io.WithClose
 import org.specs2.mutable.SpecificationWithJUnit
@@ -466,7 +467,7 @@ class StorageTransactionTest extends SpecificationWithJUnit {
       remove(storage, tx, "a")
       val other = load()
       other.table.refresh()
-      new FileSystemCompaction(other, Seq(Partition.None), None).compact()
+      new FileSystemCompaction(other, Partition.None, None).compact()
       snapshots(storage).last.operation() mustEqual DataOperations.REPLACE
       tx.commit() must throwA[ConflictException]
       tx.rollback()

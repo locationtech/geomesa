@@ -84,6 +84,8 @@ class LocalCompactionCommandTest extends SpecificationWithJUnit {
 
     "report reader failures and leave the failed partition registered" in withStorage { (storage, config) =>
       append(storage, "broken")
+      // note: a single file wouldn't be compacted
+      append(storage, "other")
       val snapshot = storage.table.currentSnapshot().snapshotId()
       val inputs = storage.metadata.files().scan()
       storage.table.io().deleteFile(inputs.head.file().location())

@@ -18,6 +18,12 @@ object SimpleFeatureSchema {
   val SftNameKey            = "geomesa.fs.sft.name"
   val SftSpecKey            = "geomesa.fs.sft.spec"
   val PartitionKey          = "geomesa.fs.partition"
+  // expression (as ECQL) that the features in a file are sorted by, and the type and bounds of the sort values in the file
+  val SortKey               = "geomesa.fs.sort"
+  val SortTypeKey           = "geomesa.fs.sort.type"
+  val SortMinKey            = "geomesa.fs.sort.min"
+  val SortMaxKey            = "geomesa.fs.sort.max"
+  val SortNullsKey          = "geomesa.fs.sort.nulls"
   // serialized iceberg name mapping, used to stamp iceberg field ids onto written parquet files
   val IcebergNameMappingKey = "geomesa.iceberg.name.mapping"
 }

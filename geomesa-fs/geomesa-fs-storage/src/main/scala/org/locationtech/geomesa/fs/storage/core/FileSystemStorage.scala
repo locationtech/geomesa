@@ -8,6 +8,7 @@
 
 package org.locationtech.geomesa.fs.storage.core
 
+import com.github.benmanes.caffeine.cache.{Cache, Caffeine}
 import com.typesafe.scalalogging.{LazyLogging, StrictLogging}
 import io.micrometer.core.instrument.Tags
 import org.apache.commons.codec.digest.MurmurHash3
@@ -22,6 +23,7 @@ import org.apache.parquet.hadoop.{ParquetFileReader, ParquetReader}
 import org.geotools.api.data.Query
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
+import org.geotools.api.filter.expression.Expression
 import org.geotools.filter.text.ecql.ECQL
 import org.geotools.geometry.jts.ReferencedEnvelope
 import org.locationtech.geomesa.features.{ScalaSimpleFeature, TransformSimpleFeature}
@@ -32,12 +34,13 @@ import org.locationtech.geomesa.fs.storage.core.iceberg.FileBoundsParser.StringP
 import org.locationtech.geomesa.fs.storage.core.iceberg._
 import org.locationtech.geomesa.fs.storage.core.observer.FileSystemObserverFactory.{CompositeObserver, NoOpObserver}
 import org.locationtech.geomesa.fs.storage.core.observer.{FileSystemObserver, FileSystemObserverFactory}
-import org.locationtech.geomesa.fs.storage.core.parquet.io.{ParquetFileSystemReader, ParquetFileSystemWriter}
+import org.locationtech.geomesa.fs.storage.core.parquet.io.{IcebergInputFile, ParquetFileSystemWriter}
+import org.locationtech.geomesa.fs.storage.core.parquet.schema.SortMetadata
 import org.locationtech.geomesa.fs.storage.core.schema.{BoundingBoxField, ColumnName, SimpleFeatureSchema}
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionScheme
 import org.locationtech.geomesa.fs.storage.core.utils.FileScan.FluentScan
 import org.locationtech.geomesa.fs.storage.core.utils.FileSize.UpdatingFileSizeEstimator
-import org.locationtech.geomesa.fs.storage.core.utils.{FileScan, FileSize, MultiPartitionWriter}
+import org.locationtech.geomesa.fs.storage.core.utils.{FileScan, FileSize, FileSystemCompaction, MultiPartitionWriter}
 import org.locationtech.geomesa.index.planning.QueryRunner
 import org.locationtech.geomesa.index.stats.impl.MinMax.MinMaxDefaults
 import org.locationtech.geomesa.index.utils.SortingSimpleFeatureIterator
@@ -81,6 +84,9 @@ case class FileSystemStorage(
   private[core] val partitionSpecId: Int = table.spec().specId()
   val sizer: FileSize = new FileSize(table)
   val metadata: DataFiles = new FsDataFiles()
+
+  // cache of file-level sort metadata, by file location - note that files are immutable, so entries don't go stale
+  private[core] lazy val sortMetadata: Cache[String, Option[SortMetadata]] = Caffeine.newBuilder().maximumSize(10000).build()
 
   // common metrics tags for this storage instance
   val tags: Tags =
@@ -292,16 +298,24 @@ case class FileSystemStorage(
    *
    * @param partition partitions
    * @param transaction transaction
+   * @param sortBy declares that the features will be written in sorted order, according to the expression. The sort
+   *               is recorded in the metadata of each file, under the key `geomesa.fs.sort`, and is used to speed up
+   *               sorted compactions. Note that the features are not sorted or validated by the writer, so they
+   *               must be written in the correct order
    * @return writer
    */
-  def getWriter(partition: Partition, transaction: StorageTransaction = StorageTransaction.AutoCommit): FileSystemWriter = {
+  def getWriter(
+      partition: Partition,
+      transaction: StorageTransaction = StorageTransaction.AutoCommit,
+      sortBy: Option[Expression] = None): FileSystemWriter = {
+    val sort = sortBy.map(SortMetadata.normalize(sft, _))
     transaction match {
       case StorageTransaction.AutoCommit =>
         val tx = new TableTransaction(this)
-        new AutoCommitWriter(newWriter(partition, tx), tx)
+        new AutoCommitWriter(newWriter(partition, tx, sort), tx)
 
       case tx: TableTransaction =>
-        newWriter(partition, validate(tx))
+        newWriter(partition, validate(tx), sort)
     }
   }
 
@@ -361,10 +375,13 @@ case class FileSystemStorage(
    *
    * @param partition partition
    * @param transaction transaction
+   * @param sort normalized sort order of the features being written, if any
    * @return
    */
-  private def newWriter(partition: Partition, transaction: TableTransaction): FileSystemWriter = {
-    val conf = this.conf ++ Map(SimpleFeatureSchema.PartitionKey -> partition.toString)
+  private def newWriter(partition: Partition, transaction: TableTransaction, sort: Option[String]): FileSystemWriter = {
+    // note: the sort is only declared per-writer, it can't be configured for the storage as a whole
+    val conf = (this.conf - SimpleFeatureSchema.SortKey) ++ Map(SimpleFeatureSchema.PartitionKey -> partition.toString) ++
+      sort.map(SimpleFeatureSchema.SortKey -> _)
     transaction.opened()
 
     def newFileWriter(): FileSystemWriter = {
@@ -502,15 +519,13 @@ case class FileSystemStorage(
      */
     private def byPartition(files: Seq[URI]): Map[Partition, Seq[URI]] = {
       val partitioned = scala.collection.mutable.Map.empty[String, ArrayBuffer[URI]]
-      WithClose(ObjectStore(files.head.getScheme, conf)) { fs =>
-        files.foreach { file =>
-          WithClose(ParquetFileReader.open(ParquetFileSystemReader.inputFile(fs, file))) { reader =>
-            val partition = reader.getFileMetaData.getKeyValueMetaData.get(SimpleFeatureSchema.PartitionKey)
-            if (partition == null) {
-              throw new RuntimeException(s"Could not load partition key from Parquet footer for file: $file")
-            }
-            partitioned.getOrElseUpdate(partition, ArrayBuffer.empty) += file
+      files.foreach { file =>
+        WithClose(ParquetFileReader.open(new IcebergInputFile(table.io().newInputFile(file.toString)))) { reader =>
+          val partition = reader.getFileMetaData.getKeyValueMetaData.get(SimpleFeatureSchema.PartitionKey)
+          if (partition == null) {
+            throw new RuntimeException(s"Could not load partition key from Parquet footer for file: $file")
           }
+          partitioned.getOrElseUpdate(partition, ArrayBuffer.empty) += file
         }
       }
 
@@ -519,9 +534,8 @@ case class FileSystemStorage(
 
     override def compactManifests(): Unit = table.rewriteManifests().clusterBy(f => partition(f).toString).commit()
 
-    override def compact(partition: Partition): Unit = {
-      new FileSystemCompaction(FileSystemStorage.this, Seq(partition), sizer.targetSize).compact()
-    }
+    override def compact(partition: Partition, options: CompactionOptions): CompactionResult =
+      new FileSystemCompaction(FileSystemStorage.this, partition, sizer.targetSize, options).compact()
 
     override def partition(file: DataFile): Partition =
       Partition(schemesWithIndex.map { case (s, i) => s.getPartition(file.partition(), i) })
@@ -551,7 +565,6 @@ case class FileSystemStorage(
       .withFileSizeInBytes(inputFile.getLength)
       .withPartition(partitionData(partition, spec))
       .withMetrics(metrics)
-      // TODO withSort(f.sort)
       .build()
   }
 
@@ -972,15 +985,17 @@ object FileSystemStorage extends LazyLogging {
     def compactManifests(): Unit
 
     /**
-     * Compact a partition, merging or splitting data files according to the target file size.
+     * Compact a partition, merging or splitting data files according to the target file size and compaction options.
      *
      * Reads a pinned snapshot and atomically replaces the selected files. Concurrent rewrites or
      * row-level deletes affecting those files fail validation. Concurrent appends are preserved.
      * Replaced files remain available to retained snapshots.
      *
      * @param partition partition to compact
+     * @param options compaction options
+     * @return the files that were replaced, and whether there is more to compact
      */
-    def compact(partition: Partition): Unit
+    def compact(partition: Partition, options: CompactionOptions = CompactionOptions()): CompactionResult
 
     /**
      * Extract the partition from a data file

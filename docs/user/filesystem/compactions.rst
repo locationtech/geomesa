@@ -1,0 +1,59 @@
+.. _fsds_compactions:
+
+Compactions
+===========
+
+Compactions are run through ``FileSystemStorage.metadata.compact``, or with the :ref:`fsds_compact_command` command.
+Each compaction does a limited amount of work, but repeated compactions will converge on a partition where the files are
+the target size (see :ref:`fsds_file_size_config`) and, when sorting, where the files are sorted and do not overlap each
+other, which gives the best query performance. A compaction is configured with the following options:
+
+=================== =====================================================================================================
+Option              Description
+=================== =====================================================================================================
+``sortBy``          Expression used to sort the features in each file, see :ref:`fsds_sorting`
+``maxFiles``        The max number of files to compact in a partition at once, by default ``100``. Any remaining
+                    files are left for subsequent compactions
+``deleteThreshold`` Files are always re-written if the fraction of their features that have been deleted is greater
+                    than this threshold, from ``0`` to ``1``, by default ``0.1``. Deleted features are also removed
+                    whenever a file is compacted for another reason. Use ``0`` to re-write any file that has deletes
+``sortMemory``      The max memory to use for sorting features, in bytes, before spilling to disk, see
+                    :ref:`fsds_sorting`. Note that this applies to each compaction that is running concurrently
+``idleTime``        If set, then a partition that has had data added to it more recently than this is considered to
+                    still be being written to, which limits what is compacted, as described below
+=================== =====================================================================================================
+
+Compacting a partition returns the files that were replaced, the files that replaced them, and a ``pending`` flag which
+indicates if there are more files to compact. A partition can be compacted until nothing is pending:
+
+.. code-block:: scala
+
+    import org.locationtech.geomesa.fs.storage.core.CompactionOptions
+    import scala.concurrent.duration._
+
+    val options = CompactionOptions(sortBy = Some(sort), maxFiles = 20, idleTime = Some(2.days))
+    while (storage.metadata.compact(partition, options).pending) {}
+
+Each compaction will do the following, up to the max number of files:
+
+1. Merge files that are smaller than the target file size.
+2. When sorting, sort any files that are not sorted yet, and merge any files that overlap each other. Files that are
+   not sorted yet are sorted by themselves, and are then merged with any files that they overlap in a subsequent
+   compaction. Overlapping files are merged starting from the low end of the sort order, so it may take several
+   compactions before none of the files in a partition overlap. Files that do not overlap any other files are left as-is.
+3. Split up files that are larger than the target file size.
+4. Re-write files that are over the delete threshold.
+
+A file that has nothing to be merged with is only re-written if that would sort it, split it up, or remove deleted
+features that are over the delete threshold. Once a partition has been fully compacted, further compactions will not do
+anything until the partition changes.
+
+Compacting Partitions That Are Being Written To
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When a partition is being written to in small chunks, for example from a streaming ingest, then merging each new file
+with all of the existing files would re-write the same features over and over. To avoid this, the ``idleTime`` option can
+be used to limit what is compacted while a partition is still being written to. If data has been added to the partition
+more recently than the idle time, then small files are only merged with other files of a similar size, once there are
+several of them, and files that overlap each other are not merged. This limits the number of times that each feature is
+re-written. Once the partition has been idle for long enough, it is compacted as normal.

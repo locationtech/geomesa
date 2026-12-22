@@ -10,9 +10,11 @@ package org.locationtech.geomesa.fs.storage
 
 import com.google.gson._
 import com.typesafe.config.ConfigFactory
-import org.apache.iceberg.Table
+import org.apache.iceberg.{DataFile, Table}
 import org.geotools.api.feature.simple.SimpleFeatureType
+import org.geotools.api.filter.expression.Expression
 import org.locationtech.geomesa.fs.storage.core.parquet.BloomFilterConfig
+import org.locationtech.geomesa.index.conf.QueryProperties
 import org.locationtech.geomesa.utils.conf.GeoMesaSystemProperties.SystemProperty
 import org.locationtech.geomesa.utils.io.IsCloseable
 import org.locationtech.geomesa.utils.text.Suffixes.Memory
@@ -21,6 +23,7 @@ import pureconfig.{ConfigConvert, ConfigSource}
 
 import java.io.Closeable
 import java.lang.reflect.Type
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
@@ -168,6 +171,61 @@ package object core {
     val ObserversKey = "geomesa.fs.observers"
     val BloomFiltersKey = "geomesa.fs.bloom-filters"
   }
+
+  /**
+   * Options for compacting a partition. Each compaction does a limited amount of work, but repeated compactions will
+   * converge on a partition where the files are the target size, and, if sorting, where the files are sorted and
+   * don't overlap each other.
+   *
+   * @param sortBy expression used to sort the features in the compacted files, if any. The sort is recorded in the
+   *               metadata of each file, under the key `geomesa.fs.sort`. Files that are already sorted by the
+   *               expression, according to their metadata, are merged instead of being fully sorted. Note that
+   *               files are not validated to be sorted, so files that declare a sort must be correctly sorted.
+   *               The expression must evaluate to a string, number, boolean, date, UUID or byte array.
+   * @param maxFiles max number of files to compact in one operation. Any remaining files are left for
+   *                 subsequent compactions.
+   * @param deleteThreshold files are always re-written if the fraction of their rows that have been deleted is
+   *                        greater than this threshold, from 0 to 1. Deleted rows are also removed whenever a
+   *                        file is compacted for another reason. Use 0 to re-write any file that has deletes.
+   * @param idleTime if set, a partition that has had data added to it more recently than this is considered to
+   *                 still be being written to. In that case, only small files of a similar size are merged, and the
+   *                 more expensive steps of merging the remaining small files, and merging files that overlap, are
+   *                 deferred until the partition is idle.
+   * @param sortMemory max memory to use for sorting features, in bytes, before spilling to disk. Note that this
+   *                   applies to each compaction, so it should be reduced if running compactions concurrently. By
+   *                   default, uses the system property `geomesa.sort.memory.threshold`, or else an eighth of the
+   *                   max heap size.
+   */
+  case class CompactionOptions(
+      sortBy: Option[Expression] = None,
+      maxFiles: Int = 100,
+      deleteThreshold: Double = 0.1,
+      idleTime: Option[FiniteDuration] = None,
+      sortMemory: Long = CompactionOptions.defaultSortMemory) {
+    require(maxFiles > 1, s"Max files must be greater than 1: $maxFiles")
+    require(deleteThreshold >= 0d && deleteThreshold <= 1d, s"Delete threshold must be between 0 and 1: $deleteThreshold")
+    require(sortMemory > 0, s"Sort memory must be a positive number: $sortMemory")
+  }
+
+  object CompactionOptions {
+
+    /**
+     * The default memory to use for sorting, in bytes. Note that the sort may hold the features that are being
+     * spilled to disk along with the next batch, so the default allows for that.
+     *
+     * @return
+     */
+    def defaultSortMemory: Long = QueryProperties.SortMemoryThreshold.toBytes.getOrElse(Runtime.getRuntime.maxMemory() / 8)
+  }
+
+  /**
+   * Result of a compaction
+   *
+   * @param removed files that were replaced
+   * @param added files that replaced them
+   * @param pending true if there are more files to compact, in which case the compaction can be run again
+   */
+  case class CompactionResult(removed: Seq[DataFile], added: Seq[DataFile], pending: Boolean)
 
   /**
    * Implicit methods to set/retrieve storage configuration options in SimpleFeatureType user data
