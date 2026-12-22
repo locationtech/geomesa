@@ -33,7 +33,8 @@ class ScyllaDBDataStoreTest extends CassandraDataStoreTest {
         .withTag(sys.props.getOrElse("scylladb.docker.tag", "2025.1.4"))
         .asCompatibleSubstituteFor("cassandra")
     )
-      .withCommand("--reactor-backend", "epoll", "--smp", "1")
+      // note: skipping fsyncs speeds up schema changes
+      .withCommand("--reactor-backend", "epoll", "--smp", "1", "--unsafe-bypass-fsync", "1")
       .withLogConsumer(new Slf4jLogConsumer(LoggerFactory.getLogger("scylladb")))
       .withFileSystemBind(MountableFile.forClasspathResource("init.cql").getResolvedPath, "/init.cql", BindMode.READ_ONLY)
   }
