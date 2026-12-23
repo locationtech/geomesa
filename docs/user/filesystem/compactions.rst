@@ -36,13 +36,18 @@ indicates if there are more files to compact. A partition can be compacted until
 
 Each compaction will do the following, up to the max number of files:
 
-1. Merge files that are smaller than the target file size.
+1. Merge files that are smaller than 75% of the target file size, if that will result in fewer files.
 2. When sorting, sort any files that are not sorted yet, and merge any files that overlap each other. Files that are
    not sorted yet are sorted by themselves, and are then merged with any files that they overlap in a subsequent
    compaction. Overlapping files are merged starting from the low end of the sort order, so it may take several
    compactions before none of the files in a partition overlap. Files that do not overlap any other files are left as-is.
-3. Split up files that are larger than the target file size.
+3. Split up files that are larger than 180% of the target file size.
 4. Re-write files that are over the delete threshold.
+
+Files that are between 75% and 180% of the target file size are considered to be close enough, and are not merged or
+split. Re-writing files that are only a bit too small or too big has little benefit, and splitting a file that is only a
+bit too big would create a small file that would then need to be merged again. These are the same thresholds that Apache
+Iceberg uses by default when re-writing data files.
 
 A file that has nothing to be merged with is only re-written if that would sort it, split it up, or remove deleted
 features that are over the delete threshold. Once a partition has been fully compacted, further compactions will not do

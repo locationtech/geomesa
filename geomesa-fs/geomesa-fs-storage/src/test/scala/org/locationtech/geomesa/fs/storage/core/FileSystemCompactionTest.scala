@@ -258,7 +258,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val deletes = liveDeletes(storage, snapshot)
       deletes must haveLength(2)
       deletes.map(_.location()).distinct must haveLength(1)
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plan = compaction.plan().head
       val selected = plan.copy(files = plan.files.filter(_.location() == first))
       selected.files must haveLength(1)
@@ -279,7 +279,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val path = addPositionDeletes(storage, inputs)
       storage.table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit()
       val snapshot = storage.table.currentSnapshot()
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plan = compaction.plan().head
       val selected = plan.copy(files = plan.files.filter(_.location() == first))
       compaction.commit(Seq(selected), Seq(compaction.prepare(selected)))
@@ -296,7 +296,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val path = addPositionDeletes(storage, Seq(first))
       storage.table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit()
       val snapshot = storage.table.currentSnapshot()
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plan = compaction.plan().head
       val selected = plan.copy(files = plan.files.filter(_.location() == first))
       compaction.commit(Seq(selected), Seq(compaction.prepare(selected)))
@@ -730,28 +730,45 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       CompactionOptions(sortMemory = 1024).sortMemory mustEqual 1024L
     }
 
+    "only merge or split files that are well outside of the target size" in withStorage { storage =>
+      val files = Seq(Seq("a", "b"), Seq("c", "d")).map(appendSorted(storage, _))
+      val size = storage.table.io().newInputFile(files.head).getLength
+      def plan(target: Long): Seq[Seq[String]] =
+        new FileSystemCompaction(storage, Partition.None, Some(target), CompactionOptions()).plan().map(_.files.map(_.location()))
+      // files are left alone if they're between 75% and 180% of the target size
+      plan(size) must beEmpty
+      plan((size / 0.8).toLong) must beEmpty
+      plan((size / 1.7).toLong) must beEmpty
+      // smaller files are merged, as long as that results in fewer files
+      plan((size / 0.7).toLong) must beEmpty
+      plan((size / 0.4).toLong).map(_.toSet) mustEqual Seq(files.toSet)
+      // larger files are split, by themselves
+      plan((size / 1.9).toLong) must containTheSameElementsAs(files.map(Seq(_)))
+    }
+
     "not keep trying to split a file that was already compacted with the same target size" in withStorage { storage =>
       // note: with small files, the size estimate isn't accurate enough to split up the file
       append(storage, Seq.tabulate(20)(i => s"a$i" -> "A"))
       val file = storage.metadata.files().scan().head.file()
       def plan(): Seq[Seq[String]] =
-        new FileSystemCompaction(storage, Partition.None, storage.sizer.targetSize).plan().map(_.files.map(_.location()))
+        new FileSystemCompaction(storage, Partition.None, storage.sizer.targetSize, CompactionOptions()).plan().map(_.files.map(_.location()))
 
-      Metadata.set(storage.table, Metadata.TargetFileSize, (file.fileSizeInBytes() - 200).toString)
+      Metadata.set(storage.table, Metadata.TargetFileSize, (file.fileSizeInBytes() / 2).toString)
       plan() mustEqual Seq(Seq(file.location()))
       val result = storage.metadata.compact(Partition.None)
       result.removed must haveLength(1)
-      result.added must haveLength(1)
       result.pending must beFalse
-      storage.table.currentSnapshot().summary().get("geomesa.compaction.target-size") mustEqual (file.fileSizeInBytes() - 200).toString
-      // the file is still too big, but we already tried to split it
+      storage.table.currentSnapshot().summary().get("geomesa.compaction.target-size") mustEqual (file.fileSizeInBytes() / 2).toString
+      // the files are still too big, as they're mostly overhead, but we already tried to split them
       val snapshot = storage.table.currentSnapshot().snapshotId()
+      foreach(storage.metadata.files().scan())(_.file().fileSizeInBytes() must beGreaterThan((file.fileSizeInBytes() * 0.9).toLong))
       plan() must beEmpty
       storage.metadata.compact(Partition.None) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
       storage.table.currentSnapshot().snapshotId() mustEqual snapshot
       // if the target size changes, then we try again
-      Metadata.set(storage.table, Metadata.TargetFileSize, (file.fileSizeInBytes() - 300).toString)
-      plan() must haveLength(1)
+      Metadata.set(storage.table, Metadata.TargetFileSize, (file.fileSizeInBytes() / 3).toString)
+      plan() must not(beEmpty)
+      visible(storage, "A") must haveSize(20)
     }
 
     "clean up staged files if a later group fails" in withStorage { storage =>
@@ -866,7 +883,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
           val (partition, files) = storage.metadata.files().scan().groupBy(t => storage.metadata.partition(t.file())).maxBy(_._2.length)
           files.length must beGreaterThanOrEqualTo(2)
           storage.metadata.files().forPartition(partition).scan().count(t => storage.metadata.partition(t.file()) == partition) mustEqual files.length
-          new FileSystemCompaction(storage, partition, None).plan().map(_.files.length) mustEqual Seq(files.length)
+          new FileSystemCompaction(storage, partition, None, CompactionOptions()).plan().map(_.files.length) mustEqual Seq(files.length)
           val result = storage.metadata.compact(partition)
           result.removed must haveLength(files.length)
           result.added must haveLength(1)
@@ -887,7 +904,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
 
     "keep concurrent appends while replacing only the pinned inputs" in withStorage { storage =>
       append(storage, Seq("a" -> "A"))
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plans = compaction.plan()
       append(storage, Seq("new" -> "C"))
       val outputs = plans.map(compaction.prepare)
@@ -898,7 +915,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
     "reject concurrent deletes without publishing staged rows" in withStorage { storage =>
       append(storage, Seq("a" -> "A"))
       append(storage, Seq("b" -> "B"))
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plans = compaction.plan()
       val outputs = plans.map(compaction.prepare)
       WithClose(storage.getUpdateWriter(ECQL.toFilter("name = 'b'"), 1)) { writer => writer.next(); writer.remove() }
@@ -910,17 +927,17 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       append(storage, Seq("a" -> "A"))
       val snapshot = storage.table.currentSnapshot().snapshotId()
       storage.table.updateSpec().addField("name").commit()
-      new FileSystemCompaction(storage, Partition.None, None).plan() must throwAn[IllegalArgumentException]
+      new FileSystemCompaction(storage, Partition.None, None, CompactionOptions()).plan() must throwAn[IllegalArgumentException]
       val reloaded = storage.copy(schemes = org.locationtech.geomesa.fs.storage.core.schemes.PartitionSchemeFactory
         .load(storage.schema, storage.table.spec()))
-      new FileSystemCompaction(reloaded, Partition.None, None).plan() must throwAn[IllegalArgumentException]
+      new FileSystemCompaction(reloaded, Partition.None, None, CompactionOptions()).plan() must throwAn[IllegalArgumentException]
       storage.table.currentSnapshot().snapshotId() mustEqual snapshot
     }
 
     "reject a schema change after planning" in withStorage { storage =>
       append(storage, Seq("a" -> "A"))
       append(storage, Seq("b" -> "A"))
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plan = compaction.plan().head
       storage.table.updateSchema().addColumn("new", org.apache.iceberg.types.Types.StringType.get()).commit()
       compaction.prepare(plan) must throwAn[IllegalArgumentException]
@@ -930,7 +947,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
     "reject incomplete or inconsistent staged outputs before committing" in withStorage { storage =>
       append(storage, Seq("a" -> "A"))
       append(storage, Seq("b" -> "A"))
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plans = compaction.plan()
       val output = compaction.prepare(plans.head)
       val snapshot = storage.table.currentSnapshot().snapshotId()
@@ -942,7 +959,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
     "leave the snapshot untouched if an input cannot be read" in withStorage { storage =>
       append(storage, Seq("a" -> "A"))
       append(storage, Seq("b" -> "A"))
-      val compaction = new FileSystemCompaction(storage, Partition.None, None)
+      val compaction = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions())
       val plans = compaction.plan()
       val snapshot = storage.table.currentSnapshot().snapshotId()
       storage.table.io().deleteFile(plans.head.files.head.location())
@@ -961,7 +978,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val table = Mockito.mock(classOf[Table], AdditionalAnswers.delegatesTo(storage.table))
       Mockito.doReturn(io, Array.empty[AnyRef]: _*).when(table).io()
 
-      new FileSystemCompaction(storage.copy(table = table), Partition.None, None).compact() must
+      new FileSystemCompaction(storage.copy(table = table), Partition.None, None, CompactionOptions()).compact() must
         throwA[RuntimeException].like { case e => e.getCause must beTheSameAs(error) }
 
       storage.table.refresh()

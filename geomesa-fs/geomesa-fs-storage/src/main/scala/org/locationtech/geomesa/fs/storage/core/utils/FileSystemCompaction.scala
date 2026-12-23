@@ -37,11 +37,8 @@ import scala.util.control.NonFatal
  * @param target target file size, if any
  * @param options compaction options
  */
-class FileSystemCompaction(
-    storage: FileSystemStorage,
-    partition: Partition,
-    target: Option[Long],
-    options: CompactionOptions = CompactionOptions()) extends LazyLogging {
+class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, target: Option[Long], options: CompactionOptions)
+    extends LazyLogging {
 
   import FileSystemCompaction._
 
@@ -272,15 +269,17 @@ class FileSystemCompaction(
     }
   }
 
-  // files that haven't reached the target size, which are candidates for merging
-  private def isSmall(input: Input): Boolean =
-    target.forall(t => input.file.fileSizeInBytes() < t && !storage.sizer.fileIsSized(input.file, t))
+  // note: we follow iceberg's approach, and only consider files to be too small or too big if they're well outside
+  // of the target size, as otherwise we'd spend a lot of effort re-writing files for a marginal benefit, and splitting
+  // a file that is only a bit too big would just create a small file that would then need to be merged again
 
-  // files that are bigger than the target size, which need to be split up - note that if a file was written by a
-  // compaction with the same target size, then we already tried to split it, and trying again would just re-write it
-  private def isLarge(input: Input): Boolean = target.exists { t =>
-    input.file.fileSizeInBytes() > t && !storage.sizer.fileIsSized(input.file, t) && !input.compacted.contains(t)
-  }
+  // files that are small enough that they should be merged
+  private def isSmall(input: Input): Boolean = target.forall(t => input.file.fileSizeInBytes() < t * MinFileSizeRatio)
+
+  // files that are big enough that they should be split up - note that if a file was written by a compaction with
+  // the same target size, then we already tried to split it, and trying again would just re-write it
+  private def isLarge(input: Input): Boolean =
+    target.exists(t => input.file.fileSizeInBytes() > t * MaxFileSizeRatio && !input.compacted.contains(t))
 
   /**
    * Reads the sort metadata from the footer of each file
@@ -493,6 +492,11 @@ private[core] object FileSystemCompaction {
   val TargetSizeProperty = "geomesa.compaction.target-size"
   // snapshot summary property that tracks when the data in a compaction was originally added, in millis
   val DataTimeProperty = "geomesa.compaction.data-time"
+
+  // files are considered to be the target size if they're between these ratios of the target size - these are the
+  // same as the defaults that iceberg uses for re-writing data files
+  val MinFileSizeRatio = 0.75
+  val MaxFileSizeRatio = 1.8
 
   // when a partition is being written to, we only merge files in the same tier, once there are enough of them
   private val TierMinFiles = 4

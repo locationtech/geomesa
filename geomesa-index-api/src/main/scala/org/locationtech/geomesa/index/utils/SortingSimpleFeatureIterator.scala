@@ -31,12 +31,12 @@ import scala.util.{Random, Try}
   *
   * @param features unsorted feature iterator
   * @param createOrdering creates the ordering to sort by, based on the type of the features being sorted
-  * @param threshold gets the max memory to use before spilling to disk, in bytes, if any
+  * @param threshold max memory to use before spilling to disk, in bytes - if not defined, always sorts in memory
   */
 class SortingSimpleFeatureIterator private (
     features: CloseableIterator[SimpleFeature],
     createOrdering: SimpleFeatureType => Ordering[SimpleFeature],
-    threshold: () => Option[Long]
+    threshold: Option[Long]
   ) extends CloseableIterator[SimpleFeature] {
 
   import SortingSimpleFeatureIterator.{sortInMemory, sortWithSpillover}
@@ -49,7 +49,7 @@ class SortingSimpleFeatureIterator private (
    *               for sort by feature id (e.g. natural sort), use an empty string for name
    */
   def this(features: CloseableIterator[SimpleFeature], sortBy: Seq[(String, Boolean)]) =
-    this(features, (sft: SimpleFeatureType) => SimpleFeatureOrdering(sft, sortBy), () => QueryProperties.SortMemoryThreshold.toBytes)
+    this(features, (sft: SimpleFeatureType) => SimpleFeatureOrdering(sft, sortBy), QueryProperties.SortMemoryThreshold.toBytes)
 
   /**
    * Sort by an arbitrary ordering
@@ -58,7 +58,7 @@ class SortingSimpleFeatureIterator private (
    * @param ordering ordering to sort by
    */
   def this(features: CloseableIterator[SimpleFeature], ordering: Ordering[SimpleFeature]) =
-    this(features, (_: SimpleFeatureType) => ordering, () => QueryProperties.SortMemoryThreshold.toBytes)
+    this(features, (_: SimpleFeatureType) => ordering, QueryProperties.SortMemoryThreshold.toBytes)
 
   /**
    * Sort by an arbitrary ordering, with an explicit memory threshold
@@ -68,7 +68,7 @@ class SortingSimpleFeatureIterator private (
    * @param threshold max memory to use before spilling to disk, in bytes - if not defined, always sorts in memory
    */
   def this(features: CloseableIterator[SimpleFeature], ordering: Ordering[SimpleFeature], threshold: Option[Long]) =
-    this(features, (_: SimpleFeatureType) => ordering, () => threshold)
+    this(features, (_: SimpleFeatureType) => ordering, threshold)
 
   private val closed = new AtomicBoolean(false)
 
@@ -78,7 +78,7 @@ class SortingSimpleFeatureIterator private (
         val head = features.next()
         if (!features.hasNext) { CloseableIterator.single(head) } else {
           val ordering = createOrdering(head.getFeatureType)
-          threshold() match {
+          threshold match {
             case None => sortInMemory(head, features, ordering, closed)
             case Some(threshold) => sortWithSpillover(head, features, ordering, closed, threshold)
           }

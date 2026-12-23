@@ -467,7 +467,7 @@ class StorageTransactionTest extends SpecificationWithJUnit {
       remove(storage, tx, "a")
       val other = load()
       other.table.refresh()
-      new FileSystemCompaction(other, Partition.None, None).compact()
+      new FileSystemCompaction(other, Partition.None, None, CompactionOptions()).compact()
       snapshots(storage).last.operation() mustEqual DataOperations.REPLACE
       tx.commit() must throwA[ConflictException]
       tx.rollback()
