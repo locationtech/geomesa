@@ -200,6 +200,42 @@ class AttributeSchemeTest extends SpecificationWithJUnit {
       filter.evaluate(sf1) must beTrue
     }
 
+    "calculate exact covering filters for strings that are shorter than the width" in {
+      val ps = PartitionSchemeFactory.load(sft, "attribute:attribute=name:width=4")
+      def feature(name: String): ScalaSimpleFeature = ScalaSimpleFeature.create(sft, name, name, 10, 1000000L, 3.2f, 9.99d)
+      // note: strings are truncated by code points, not chars
+      val names = Seq("", "a", "ab", "abc", "abcd", "abcde", "abd", "ab\uD83D\uDE00", "ab\uD83D\uDE00cd", "ab\uD83D\uDE00ce")
+      ps.getPartition(feature("ab\uD83D\uDE00")).value mustEqual "ab\uD83D\uDE00"
+      ps.getPartition(feature("ab\uD83D\uDE00cd")).value mustEqual "ab\uD83D\uDE00c"
+      // each value is only matched by the filter for its own partition
+      foreach(names) { name =>
+        val filter = ps.getCoveringFilter(ps.getPartition(feature(name)))
+        names.filter(n => filter.evaluate(feature(n))) mustEqual names.filter(n => ps.getPartition(feature(n)) == ps.getPartition(feature(name)))
+      }
+      ps.getCoveringFilter(ps.getPartition(feature("ab"))) mustEqual ECQL.toFilter("name = 'ab'")
+      ps.getCoveringFilter(ps.getPartition(feature("abcde"))) mustEqual ECQL.toFilter("name LIKE 'abcd%'")
+    }
+
+    "calculate covering filters that match null values" in {
+      val nulls = ScalaSimpleFeature.create(sft, "1", null, null, null, null, null)
+      val schemes = Seq("name", "name:width=4", "age", "age:divisor=10", "time", "weight", "weight:scale=1", "precision")
+      foreach(schemes) { scheme =>
+        val ps = PartitionSchemeFactory.load(sft, s"attribute:attribute=$scheme")
+        // null values go into the default partition
+        val partition = ps.getPartition(nulls)
+        val filter = ps.getCoveringFilter(partition)
+        filter.evaluate(nulls) must beTrue
+        // the filter can be round-tripped through ecql
+        ECQL.toFilter(ECQL.toCQL(filter)).evaluate(nulls) must beTrue
+        // non-null values are matched as before, and only the default partition matches nulls
+        val sf = ScalaSimpleFeature.create(sft, "2", "TestValue", 10, 1000000L, 3.2f, 9.99d)
+        ps.getPartition(sf) must not(beEqualTo(partition))
+        ps.getCoveringFilter(ps.getPartition(sf)).evaluate(sf) must beTrue
+        ps.getCoveringFilter(ps.getPartition(sf)).evaluate(nulls) must beFalse
+        filter.evaluate(sf) must beFalse
+      }
+    }
+
     "calculate covering filter for string partition with width" in {
       val ps = PartitionSchemeFactory.load(sft, "attribute:attribute=name:width=4")
       val sf1 = ScalaSimpleFeature.create(sft, "1", "TestValue", 10, 1000000L, 3.2f, 9.99d)

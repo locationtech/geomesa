@@ -211,8 +211,8 @@ the user data key ``geomesa.fs.file-size``:
         sft.getUserData.put("geomesa.fs.file-size", "1GB")
 
 Once the schema has been created, the file size can be configured through the storage metadata key ``target-file-size``. See
-:ref:`fsds_manage_metadata_command` for setting metadata keys, and see :ref:`fsds_size_threshold_prop` for controlling the file
-size error margin.
+:ref:`fsds_manage_metadata_command` for setting metadata keys, and see :ref:`fsds_compactions` for how files are merged
+and split in order to reach the target size.
 
 .. _fsds_bloom_filter_config:
 

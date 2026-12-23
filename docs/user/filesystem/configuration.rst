@@ -224,13 +224,14 @@ The property is defined as a duration, e.g. ``60 seconds`` or ``100 millis``. By
 geomesa.fs.size.threshold
 +++++++++++++++++++++++++
 
-When specifying a target size for data files, this property controls the error margin that is considered acceptable.
-Files which are outside of the margin may be merged or split during compactions. See :ref:`fsds_file_size_config`
-for more information.
+When specifying a target size for data files, the number of features to write to each file is estimated based on the size
+of the files that have been written so far. This property controls the error margin that is considered acceptable for the
+estimate, before it is updated. See :ref:`fsds_file_size_config` for more information.
 
 The threshold is specified as a float greater than ``0`` and less than ``1``, with a default value of ``0.05``.
-For example, if the target file size is 100 bytes, then an error threshold of ``0.05`` means that files will not
-be compacted if they are between 95 and 105 bytes.
+
+Note that this property does not control which files are merged or split during compactions, see
+:ref:`fsds_compactions`.
 
 geomesa.fs.validate.file
 ++++++++++++++++++++++++
