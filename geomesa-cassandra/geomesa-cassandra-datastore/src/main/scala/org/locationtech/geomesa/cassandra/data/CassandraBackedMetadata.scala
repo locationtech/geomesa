@@ -19,7 +19,7 @@ import org.locationtech.geomesa.index.metadata._
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.CompletionStage
+import java.util.concurrent.{CompletableFuture, CompletionStage}
 import scala.collection.JavaConverters._
 
 /**
@@ -110,6 +110,24 @@ class CassandraBackedMetadata[T](
   protected def writeStatement(statement: SimpleStatement): SimpleStatement = statement
 
   /**
+   * Applies the configured consistency level to a read statement
+   *
+   * @param statement statement
+   * @return
+   */
+  protected def readStatement(statement: SimpleStatement): SimpleStatement =
+    consistency.fold(statement)(statement.setConsistencyLevel)
+
+  /**
+   * Gets the time-to-live for a row
+   *
+   * @param key key
+   * @return time-to-live in seconds, or None if the row never expires. If it's not positive, the row has already
+   *         expired, and isn't written
+   */
+  protected def timeToLive(key: String): Option[Int] = None
+
+  /**
    * Reads a value from the table, without the cache. Unlike `read(cache = false)`, this always queries the table,
    * even if it didn't exist the last time this instance checked. The check is only repeated periodically, so it
    * may miss a table that was created by another data store instance since then. A missing table is treated
@@ -156,7 +174,7 @@ class CassandraBackedMetadata[T](
     val select = QueryBuilder.selectFrom(catalog).column("key")
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .build()
-    ifTableExists(Some(session.execute(read(select)).all().asScala.map(_.getString("key")).toList), None)
+    ifTableExists(Some(session.execute(readStatement(select)).all().asScala.map(_.getString("key")).toList), None)
   }
 
   /**
@@ -173,12 +191,13 @@ class CassandraBackedMetadata[T](
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
       .build()
-    session.executeAsync(read(query)).thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
+    session.executeAsync(readStatement(query)).thenApply[Option[Array[Byte]]](rs => Option(rs.one()).map(fromColumn))
   }
 
   /**
    * Writes a serialized value to the table asynchronously. The table is not created if it doesn't exist, and the
-   * cached value isn't updated, so the caller should invalidate it once the write is complete
+   * cached value isn't updated, so the caller should invalidate it once the write is complete. Rows that have
+   * already expired are not written
    *
    * @param typeName simple feature type name
    * @param key key
@@ -186,17 +205,14 @@ class CassandraBackedMetadata[T](
    * @return
    */
   def writeBytesToTableAsync(typeName: String, key: String, value: Array[Byte]): CompletionStage[Void] = {
-    val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
-      typeName, key, toColumn(value))
-    session.executeAsync(writeStatement(insert)).thenApply[Void](_ => null)
+    insertStatement(typeName, key, value) match {
+      case None => CompletableFuture.completedFuture[Void](null)
+      case Some(insert) => session.executeAsync(insert).thenApply[Void](_ => null)
+    }
   }
 
   override protected def write(typeName: String, rows: Seq[(String, Array[Byte])]): Unit = {
-    rows.foreach { case (key, value) =>
-      val insert = SimpleStatement.newInstance(s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)",
-        typeName, key, toColumn(value))
-      session.execute(writeStatement(insert))
-    }
+    rows.foreach { case (key, value) => insertStatement(typeName, key, value).foreach(session.execute(_)) }
   }
 
   override protected def delete(typeName: String, keys: Seq[String]): Unit = {
@@ -214,7 +230,7 @@ class CassandraBackedMetadata[T](
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .whereColumn("key").isEqualTo(QueryBuilder.literal(key))
       .build()
-    val rows = session.execute(read(query)).all().asScala
+    val rows = session.execute(readStatement(query)).all().asScala
     if (rows.length < 1) { None } else {
       Some(fromColumn(rows.head))
     }
@@ -224,7 +240,7 @@ class CassandraBackedMetadata[T](
     val select = QueryBuilder.selectFrom(catalog).columns("key", "value")
       .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
       .build()
-    val iter = session.execute(read(select)).all().iterator.asScala.map { row =>
+    val iter = session.execute(readStatement(select)).all().iterator.asScala.map { row =>
       (row.getString("key"), fromColumn(row))
     }
     if (prefix == null || prefix.isEmpty) {
@@ -236,12 +252,20 @@ class CassandraBackedMetadata[T](
 
   override protected def scanKeys(): CloseableIterator[(String, String)] = {
     val select = QueryBuilder.selectFrom(catalog).columns("sft", "key").build()
-    val values = session.execute(read(select)).all().iterator.asScala.map(row => (row.getString("sft"), row.getString("key")))
+    val values = session.execute(readStatement(select)).all().iterator.asScala.map(row => (row.getString("sft"), row.getString("key")))
     CloseableIterator(values)
   }
 
-  // applies the configured consistency level to a read statement
-  private def read(statement: SimpleStatement): SimpleStatement = consistency.fold(statement)(statement.setConsistencyLevel)
+  // creates an insert statement, or None if the row has already expired
+  private def insertStatement(typeName: String, key: String, value: Array[Byte]): Option[SimpleStatement] = {
+    val insert = s"INSERT INTO $catalog (sft, key, value) VALUES (?, ?, ?)"
+    val statement = timeToLive(key) match {
+      case None => Some(SimpleStatement.newInstance(insert, typeName, key, toColumn(value)))
+      case Some(ttl) if ttl <= 0 => None // note: a zero ttl would mean that the row never expires
+      case Some(ttl) => Some(SimpleStatement.newInstance(s"$insert USING TTL $ttl", typeName, key, toColumn(value)))
+    }
+    statement.map(writeStatement)
+  }
 
   /**
    * Executes an operation against the table, treating a missing table as empty. Errors are propagated if the

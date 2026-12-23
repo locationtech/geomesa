@@ -390,6 +390,17 @@ abstract class GeoMesaDataStore[DS <: GeoMesaDataStore[DS]](val config: GeoMesaD
   }
 
   /**
+   * Gets the query that a feature writer uses to read the features that it updates or deletes. Implementations may
+   * override this to read additional information along with the features
+   *
+   * @param sft simple feature type
+   * @param filter filter for selecting features
+   * @return
+   */
+  private[geomesa] def getUpdateQuery(sft: SimpleFeatureType, filter: Filter): Query =
+    new Query(sft.getTypeName, filter)
+
+  /**
     * Writes to the specified indices
     *
     * @param typeName feature type name

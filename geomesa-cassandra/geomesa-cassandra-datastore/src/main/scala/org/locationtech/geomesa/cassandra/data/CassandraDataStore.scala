@@ -12,6 +12,7 @@ package org.locationtech.geomesa.cassandra.data
 import com.datastax.oss.driver.api.core._
 import org.geotools.api.data.Query
 import org.geotools.api.feature.simple.SimpleFeatureType
+import org.geotools.api.filter.Filter
 import org.locationtech.geomesa.cassandra.data.CassandraDataStoreFactory.CassandraDataStoreConfig
 import org.locationtech.geomesa.cassandra.schemaStatement
 import org.locationtech.geomesa.index.geotools.GeoMesaDataStore
@@ -48,6 +49,15 @@ class CassandraDataStore(val session: CqlSession, override val config: Cassandra
 
   override def getQueryPlan(query: Query, index: Option[String], explainer: Explainer): Seq[CassandraQueryPlan] =
     super.getQueryPlan(query, index, explainer).asInstanceOf[Seq[CassandraQueryPlan]]
+
+  override private[geomesa] def getUpdateQuery(sft: SimpleFeatureType, filter: Filter): Query = {
+    val query = super.getUpdateQuery(sft, filter)
+    if (sft.isFeatureExpirationEnabled && sft.statsEnabled) {
+      // the stats of features that expire are stored by expiration, so it's needed to remove features from the stats
+      query.getHints.put(CassandraIndexAdapter.IncludeExpiration, java.lang.Boolean.TRUE)
+    }
+    query
+  }
 
   override def delete(): Unit = {
     val tables = getTypeNames.flatMap(getAllIndexTableNames).distinct :+ config.catalog

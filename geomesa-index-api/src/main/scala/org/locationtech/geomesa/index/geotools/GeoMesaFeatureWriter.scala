@@ -10,7 +10,7 @@ package org.locationtech.geomesa.index.geotools
 
 import com.typesafe.scalalogging.LazyLogging
 import io.micrometer.core.instrument.{Metrics, Timer}
-import org.geotools.api.data.{Query, Transaction}
+import org.geotools.api.data.Transaction
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
 import org.geotools.data.DataUtilities
@@ -365,7 +365,7 @@ object GeoMesaFeatureWriter extends LazyLogging {
 
     def filter: Filter
 
-    private val reader = ds.getFeatureReader(new Query(sft.getTypeName, filter), Transaction.AUTO_COMMIT)
+    private val reader = ds.getFeatureReader(ds.getUpdateQuery(sft, filter), Transaction.AUTO_COMMIT)
 
     // feature returned from reader
     private var original: SimpleFeature = _

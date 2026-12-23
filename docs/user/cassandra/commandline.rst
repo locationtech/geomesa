@@ -69,19 +69,31 @@ also after a schema is removed and created again with the same name: each data s
 to read and write the statistics, and fails to update statistics of attributes that it doesn't know about. A writer
 that was opened before a schema update stops updating the statistics, and logs a warning, if the update renamed the
 schema or its attributes, switched it to ``analyze``, or disabled statistics. Updates that keep the existing
-attributes, e.g. appending attributes or adding an index, don't affect open writers. Renaming a schema or its attributes moves the statistics, which are still updated on
-ingest afterwards, unless the rename fails part way or the new name already had statistics - in which case updates on
-ingest stop until ``stats-analyze`` is run. Statistics added to existing attributes by a schema update (e.g. through a
-new attribute index, or ``keep-stats``) only include the features written afterwards, until the next
-``stats-analyze``. For exact values after a schema update, run ``stats-analyze`` while the schema isn't being written to.
+attributes, e.g. appending attributes or adding an index, don't affect open writers. Renaming a schema or its
+attributes moves the statistics, which are still updated on ingest afterwards, unless the rename fails part way or the
+new name already had statistics - in which case updates on ingest stop until ``stats-analyze`` is run. Statistics added
+to existing attributes by a schema update (e.g. through a new attribute index, or ``keep-stats``) only include the
+features written afterwards, until the next ``stats-analyze``. For exact values after a schema update, run
+``stats-analyze`` while the schema isn't being written to.
+
+If a schema has a feature expiration (see :ref:`cassandra_feature_expiry`), its statistics expire along with the
+features, with both settings. The statistics are divided into time slices, based on when each feature expires, and each
+slice is removed once all of the features in it have expired. A slice covers 1/30th of the configured time-to-live
+(e.g. one day for ``30 days``), but at least 10 minutes, so statistics may still include features that expired up to
+that long ago. Features that expire later than the configured time-to-live, i.e. if the expiration is based on an
+attribute with a date in the future, use longer slices. As with any other change, it may take up to 10 minutes until a
+data store that has already read a statistic returns the updated value. Both limits of 10 minutes can be changed
+through the system property ``geomesa.metadata.expiry``.
 
 Statistics updated on ingest are approximate, as with the other data stores:
 
 * Deleted features are removed from the count, top-k and histograms, but not from the frequencies (used to estimate
   the number of features matching an attribute value), and the bounds (min/max values) never shrink.
 * Updating a feature, or writing a feature with an existing ID, counts it again.
-* Features that expire (see :ref:`cassandra_feature_expiry`), or that are changed without going through GeoMesa, are
-  not reflected.
+* Features that are changed without going through GeoMesa are not reflected.
+* After adding, changing or removing the feature expiration of a schema, existing statistics keep the expiration that
+  they were stored with. For exact values, run ``stats-analyze`` after the change. If the expiration was removed, the
+  analyzed statistics don't expire, although features that were written with a time-to-live still do.
 * Updates are merged into the stored statistics by reading and re-writing them. Writes through one data store instance
   are serialized, but if several processes (e.g. GeoServer and the command-line tools) write to the same schema at the
   same time, an update may occasionally be lost.
@@ -95,11 +107,12 @@ Statistics updated on ingest are approximate, as with the other data stores:
 * Each flush or close of a feature writer reads the stored statistics and then writes them back, at ``LOCAL_QUORUM``,
   with up to 32 requests in flight. Writing features in many small transactions (e.g. single-feature WFS-T inserts)
   adds this overhead to each of them, and while an update waits for a slow replica, other updates of the same schema
-  through the same data store instance wait as well. Use the ``analyze`` setting for schemas where this matters.
+  through the same data store instance wait as well. If features expire, the statistics of each time slice with
+  changes are read and written, so ingesting features with a wide range of expiration dates adds more overhead. Use
+  the ``analyze`` setting for schemas where this matters.
 
-Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates, or
-periodically for schemas with feature expiry. Until a schema has been analyzed or updated, no cached statistics are
-available for it.
+Re-run ``stats-analyze`` to replace the statistics with exact values, e.g. after large deletes or updates. Until a
+schema has been analyzed or updated, no cached statistics are available for it.
 
 Cached statistics are used, for example, for layer bounds and feature counts in GeoServer, and by the
 ``stats-bounds``, ``stats-count``, ``stats-histogram`` and ``stats-top-k`` commands, described in :ref:`cli_analytic`.

@@ -24,7 +24,7 @@ import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.filter.FilterHelper
 import org.locationtech.geomesa.index.conf.{QueryHints, QueryProperties}
 import org.locationtech.geomesa.index.geotools.GeoMesaDataStoreFactory.LooseBBoxParam
-import org.locationtech.geomesa.index.metadata.GeoMesaMetadata
+import org.locationtech.geomesa.index.metadata.{GeoMesaMetadata, TableBasedMetadata}
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.CountKey
 import org.locationtech.geomesa.index.stats.impl.CountStat
 import org.locationtech.geomesa.index.utils.{ExplainString, Explainer}
@@ -736,9 +736,10 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
           beSome(containTheSameElementsAs(Seq("name0", "name1", "name2", "name3")))
       ds.getFeatureSource(typeName).getCount(Query.ALL) mustEqual 4
 
-      // the stats table never expires rows, even with feature expiry enabled
-      val ttl = "SELECT default_time_to_live FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?"
-      ds.session.execute(SimpleStatement.newInstance(ttl, "geomesa_cassandra", statsTable)).one().getInt(0) mustEqual 0
+      // the stats table doesn't have a default time-to-live - rows expire based on the features in them
+      val options = ds.session.execute(SimpleStatement.newInstance("SELECT default_time_to_live, gc_grace_seconds " +
+          "FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", "geomesa_cassandra", statsTable)).one()
+      (options.getInt(0), options.getInt(1)) mustEqual ((0, 86400))
 
       // with 'analyze', ingest doesn't update the stats - they are a snapshot until the next analyze
       write(sft, 4 until 6)
@@ -1044,88 +1045,250 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       statRows() must beEmpty
     }
 
-    "update cached stats after features expire and re-analyzing" in {
+    "expire analyzed stats along with the features" in {
       import SimpleFeatureTypes.Configs.FeatureExpiration
 
       val typeName = "teststatsttl"
       val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
-      val statsTable = ds.stats.metadata.catalog
 
-      def statRows(): Seq[String] = {
-        val cql = s"SELECT key FROM $statsTable WHERE sft = ?"
-        ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
-      }
-      def ids(): Seq[String] =
-        CloseableIterator(ds.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
+      withMetadataExpiry("1 second") {
+        val (store, _) = interceptedStore("test_stats_ttl")
+        def ids(): Seq[String] =
+          CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
+        try {
+          // only update the stats through analyze
+          store.createSchema(SimpleFeatureTypes.createType(typeName,
+            s"$spec;$FeatureExpiration='dtg(5 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
+          val sft = store.getSchema(typeName)
 
-      ds.getSchema(typeName) must beNull
-      // only update the stats through analyze
-      ds.createSchema(SimpleFeatureTypes.createType(typeName,
-        s"$spec;$FeatureExpiration='dtg(5 seconds)',${CassandraGeoMesaStats.StatsUpdateKey}=analyze"))
-      val sft = ds.getSchema(typeName)
-      sft must not(beNull)
+          val now = System.currentTimeMillis()
+          val dates = Seq(
+            new java.util.Date(now), // expires in 5 seconds
+            new java.util.Date(now), // expires in 5 seconds
+            new java.util.Date(now + 30L * 86400000L), // expires in 30 days
+            new java.util.Date(now + 60L * 86400000L) // expires in 60 days
+          )
+          writeFeatures(store, sft, testFeatures(sft, 0 until 4).zip(dates).map { case (f, d) => f.setAttribute("dtg", d); f })
 
-      val now = System.currentTimeMillis()
-      val dates = Seq(
-        new java.util.Date(now), // expires in 5 seconds
-        new java.util.Date(now), // expires in 5 seconds
-        new java.util.Date(now + 30L * 86400000L), // expires in 30 days
-        new java.util.Date(now + 60L * 86400000L) // expires in 60 days
-      )
-      val features = dates.zipWithIndex.map { case (date, i) =>
-        val sf = ScalaSimpleFeature.create(sft, s"$i", s"name$i", date, s"POINT(4$i 5$i)")
-        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
-        sf: SimpleFeature
-      }
-      ds.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore]
-          .addFeatures(new ListFeatureCollection(sft, features.asJava))
+          val analyzed = store.stats.writer.analyze(sft)
+          analyzed.collect { case c: CountStat => c.count } mustEqual Seq(4L)
+          store.stats.getCount(sft) must beSome(4L)
+          store.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
+          val rows = statKeys(store, typeName)
 
-      ds.stats.writer.analyze(sft)
-      ds.stats.getCount(sft) must beSome(4L)
-      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
-      val rows = statRows()
+          eventually(40, 500.millis)(ids() must containTheSameElementsAs(Seq("2", "3")))
 
-      eventually(40, 500.millis)(ids() must containTheSameElementsAs(Seq("2", "3")))
+          // cassandra expires the features without going through geomesa, but the stats expire as well
+          eventually(40, 500.millis)(store.stats.getCount(sft) must beSome(2L))
+          store.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name2", "name3"))
+          store.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must beSome((dates(2), dates(3)))
+          store.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
+              beSome(containTheSameElementsAs(Seq("name2", "name3")))
+          val bounds = store.getFeatureSource(typeName).getBounds
+          (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((42d, 52d, 43d, 53d))
+          statKeys(store, typeName).size must beLessThan(rows.size)
 
-      // cassandra expires the features without going through geomesa, so the stats still include them
-      ds.stats.getCount(sft) must beSome(4L)
-      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name0", "name3"))
-      // the stats themselves don't expire with the features
-      statRows() must containTheSameElementsAs(rows)
+          // the result is the same as analyzing again
+          store.stats.writer.analyze(sft)
+          store.stats.getCount(sft) must beSome(2L)
+          store.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name2", "name3"))
 
-      ds.stats.writer.analyze(sft)
-      ds.stats.getCount(sft) must beSome(2L)
-      ds.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name2", "name3"))
-      ds.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must
-          beSome((dates(2), dates(3)))
-      ds.stats.getTopK[String](sft, "name", exact = false).map(_.topK(10).map(_._1).toSeq) must
-          beSome(containTheSameElementsAs(Seq("name2", "name3")))
-      val bounds = ds.getFeatureSource(typeName).getBounds
-      (bounds.getMinX, bounds.getMinY, bounds.getMaxX, bounds.getMaxY) mustEqual ((42d, 52d, 43d, 53d))
-      // the per-week stats of the week that only had expired features are removed
-      statRows().size must beLessThan(rows.size)
+          // expire the remaining features, by updating them with an expired date
+          val writer = store.getFeatureWriter(typeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)
+          try {
+            while (writer.hasNext) {
+              writer.next().setAttribute("dtg", new java.util.Date(now - 86400000L))
+              writer.write()
+            }
+          } finally {
+            writer.close()
+          }
+          ids() must beEmpty
 
-      // expire the remaining features, by updating them with an expired date
-      val writer = ds.getFeatureWriter(typeName, Filter.INCLUDE, Transaction.AUTO_COMMIT)
-      try {
-        while (writer.hasNext) {
-          writer.next().setAttribute("dtg", new java.util.Date(now - 86400000L))
-          writer.write()
+          // with 'analyze', this isn't reflected until the next analyze
+          storedCount(store, typeName) must beSome(2L)
+          store.stats.writer.analyze(sft)
+          store.stats.getCount(sft) must beSome(0L)
+          store.stats.getMinMax[String](sft, "name", exact = false) must beNone
+          store.stats.getTopK[String](sft, "name", exact = false) must beNone
+
+          store.removeSchema(typeName)
+          statKeys(store, typeName) must beEmpty
+        } finally {
+          store.delete()
+          store.dispose()
         }
-      } finally {
-        writer.close()
       }
-      ids() must beEmpty
+    }
 
-      ds.stats.getCount(sft) must beSome(2L)
-      ds.stats.writer.analyze(sft)
-      ds.stats.getCount(sft).getOrElse(0L) mustEqual 0L
-      ds.stats.getMinMax[String](sft, "name", exact = false) must beNone
-      ds.stats.getTopK[String](sft, "name", exact = false) must beNone
+    "expire ingested stats along with the features" in {
+      import SimpleFeatureTypes.Configs.FeatureExpiration
 
-      ds.removeSchema(typeName)
-      ds.getSchema(typeName) must beNull
-      statRows() must beEmpty
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+
+      withMetadataExpiry("1 second") {
+        val (store, _) = interceptedStore("test_stats_ingest_ttl")
+        try {
+          foreach(Seq("testingestttl" -> "8 seconds", "testattributettl" -> "dtg(8 seconds)")) { case (typeName, expiry) =>
+            store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='$expiry'"))
+            val sft = store.getSchema(typeName)
+            def write(ids: Range): Unit = {
+              val features = testFeatures(sft, ids)
+              features.foreach(_.setAttribute("dtg", new java.util.Date()))
+              writeFeatures(store, sft, features)
+            }
+            write(0 until 3)
+            storedCount(store, typeName) must beSome(3L)
+            // features that expire later
+            Thread.sleep(4000)
+            write(3 until 5)
+            storedCount(store, typeName) must beSome(5L)
+            // all of the stats expire
+            foreach(statKeys(store, typeName))(k => CassandraStatsSlices.split(k)._2 must beSome)
+
+            eventually(80, 100.millis)(storedCount(store, typeName) must beSome(2L))
+            store.stats.getMinMax[String](sft, "name", exact = false).map(_.bounds) must beSome(("name3", "name4"))
+            eventually(40, 500.millis)(storedCount(store, typeName) must beNone)
+            statKeys(store, typeName) must beEmpty
+            // the stats are still updated on ingest
+            complete(store, typeName) must beSome
+            write(5 until 6)
+            storedCount(store, typeName) must beSome(1L)
+          }
+        } finally {
+          store.delete()
+          store.dispose()
+        }
+      }
+    }
+
+    "update the stats of features that expire" in {
+      import SimpleFeatureTypes.Configs.FeatureExpiration
+
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val day = 86400000L
+
+      val (store, _) = interceptedStore("test_stats_slices")
+
+      // every row must expire at the end of its slice
+      def checkTtls(typeName: String): MatchResult[Any] = {
+        val now = System.currentTimeMillis() / 1000
+        foreach(statTtls(store, typeName)) { case (key, ttl) =>
+          CassandraStatsSlices.split(key)._2 match {
+            case None => ttl must beNone
+            case Some(end) => ttl.map(now + _) must beSome(beBetween(end - 10, end + 10))
+          }
+        }
+      }
+      // count of a single row
+      def rowCount(typeName: String, key: String): Option[Long] =
+        store.stats.metadata.readBytesFromTableAsync(typeName, key).toCompletableFuture.get
+            .map(store.stats.metadata.serializer.deserialize(typeName, _)).collect { case c: CountStat => c.count }
+      def countKeys(typeName: String): Seq[String] = statKeys(store, typeName).filter(_.startsWith(CountKey))
+      def remove(typeName: String, id: Int): Unit =
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore].removeFeatures(ECQL.toFilter(s"IN('$id')"))
+
+      try {
+        // expiration based on an attribute
+        store.createSchema(SimpleFeatureTypes.createType("testslices", s"$spec;$FeatureExpiration='dtg(30 days)'"))
+        var sft = store.getSchema("testslices")
+        val now = System.currentTimeMillis()
+        def features(ids: Range, date: Long): Seq[SimpleFeature] =
+          testFeatures(sft, ids).map { f => f.setAttribute("dtg", new java.util.Date(date)); f }
+
+        writeFeatures(store, sft, features(0 until 4, now) ++ features(4 until 6, now - 10 * day))
+        storedCount(store, "testslices") must beSome(6L)
+        val slices = countKeys("testslices")
+        slices.flatMap(rowCount("testslices", _)) must containTheSameElementsAs(Seq(4L, 2L))
+        checkTtls("testslices")
+
+        // features that have already expired aren't written, so they aren't counted
+        writeFeatures(store, sft, features(6 until 8, now - 31 * day))
+        storedCount(store, "testslices") must beSome(6L)
+
+        // updates are merged into the existing slices, without extending their time-to-live
+        Thread.sleep(1000)
+        writeFeatures(store, sft, features(8 until 9, now) ++ features(9 until 10, now - 10 * day))
+        countKeys("testslices") must containTheSameElementsAs(slices)
+        slices.flatMap(rowCount("testslices", _)) must containTheSameElementsAs(Seq(5L, 3L))
+        checkTtls("testslices")
+
+        // deletes are removed from the slice that the feature was added to
+        remove("testslices", 0)
+        slices.flatMap(rowCount("testslices", _)) must containTheSameElementsAs(Seq(4L, 3L))
+        countKeys("testslices") must containTheSameElementsAs(slices)
+
+        // reads combine the slices
+        store.stats.getCount(sft) must beSome(7L)
+        store.stats.getTopK[String](sft, "name", exact = false).map(_.topK(20).toMap) must
+            beSome(beEqualTo(Seq(1, 2, 3, 4, 5, 8, 9).map(i => s"name$i" -> 1L).toMap))
+        store.stats.getMinMax[java.util.Date](sft, "dtg", exact = false).map(_.bounds) must
+            beSome((new java.util.Date(now - 10 * day), new java.util.Date(now)))
+        store.stats.getFrequency[String](sft, "name", 0, exact = false).map(_.count("name4")) must beSome(1L)
+
+        // renames keep the slices
+        val builder = new SimpleFeatureTypeBuilder()
+        builder.init(sft)
+        builder.setName("testslices2")
+        builder.set(0, SimpleFeatureSpecParser.parseAttribute("label:String:index=true").toDescriptor)
+        val update = builder.buildFeatureType()
+        update.getUserData.putAll(sft.getUserData)
+        store.updateSchema("testslices", update)
+        sft = store.getSchema("testslices2")
+        statKeys(store, "testslices") must beEmpty
+        countKeys("testslices2") must containTheSameElementsAs(slices)
+        slices.flatMap(rowCount("testslices2", _)) must containTheSameElementsAs(Seq(4L, 3L))
+        store.stats.getCount(sft) must beSome(7L)
+        store.stats.getTopK[String](sft, "label", exact = false).map(_.topK(20).size) must beSome(7)
+        checkTtls("testslices2")
+
+        // analyzing uses the same slices, plus the features that never expire
+        store.stats.writer.analyze(sft).collect { case c: CountStat => c.count } mustEqual Seq(7L)
+        countKeys("testslices2") must containTheSameElementsAs(slices :+ CountKey)
+        slices.flatMap(rowCount("testslices2", _)) must containTheSameElementsAs(Seq(4L, 3L))
+        rowCount("testslices2", CountKey) must beSome(0L)
+        store.stats.getCount(sft) must beSome(7L)
+        checkTtls("testslices2")
+
+        // expiration based on ingest time, for a schema that already has features
+        store.createSchema(SimpleFeatureTypes.createType("testslicesadd", spec))
+        sft = store.getSchema("testslicesadd")
+        writeFeatures(store, sft, 0 until 2)
+        countKeys("testslicesadd") mustEqual Seq(CountKey)
+        def expire(expiry: String): Unit = {
+          val update = SimpleFeatureTypes.mutable(store.getSchema("testslicesadd"))
+          update.getUserData.put(FeatureExpiration, expiry) // an empty value removes the expiry
+          store.updateSchema("testslicesadd", update)
+          sft = store.getSchema("testslicesadd")
+        }
+        expire("30 days")
+        writeFeatures(store, sft, 2 until 5)
+        storedCount(store, "testslicesadd") must beSome(5L)
+        countKeys("testslicesadd") must haveLength(2)
+        val slice = countKeys("testslicesadd").filter(_ != CountKey).head
+        Seq(CountKey, slice).map(rowCount("testslicesadd", _)) mustEqual Seq(Some(2L), Some(3L))
+
+        // deletes are based on the expiration that is stored with each feature
+        remove("testslicesadd", 0)
+        Seq(CountKey, slice).map(rowCount("testslicesadd", _)) mustEqual Seq(Some(1L), Some(3L))
+        remove("testslicesadd", 2)
+        Seq(CountKey, slice).map(rowCount("testslicesadd", _)) mustEqual Seq(Some(1L), Some(2L))
+        store.stats.writer.analyze(sft)
+        Seq(CountKey, slice).map(rowCount("testslicesadd", _)) mustEqual Seq(Some(1L), Some(2L))
+        store.stats.getCount(sft) must beSome(3L)
+        checkTtls("testslicesadd")
+
+        // without an expiration, analyzing replaces the slices
+        expire("")
+        store.stats.getCount(sft) must beSome(3L)
+        store.stats.writer.analyze(sft)
+        countKeys("testslicesadd") mustEqual Seq(CountKey)
+        store.stats.getCount(sft) must beSome(3L)
+        checkTtls("testslicesadd")
+      } finally {
+        store.delete()
+        store.dispose()
+      }
     }
 
     "not fail feature writes if the stats can't be updated" in {
@@ -2171,16 +2334,38 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
   }
 
   /**
+   * Runs a function with a different expiry for cached metadata, which is also the minimum length of the time slices
+   * for the stats of features that expire. Only affects data stores that are created by the function
+   *
+   * @param expiry metadata expiry
+   * @param fn function to run
+   */
+  def withMetadataExpiry[T](expiry: String)(fn: => T): T = {
+    TableBasedMetadata.Expiry.threadLocalValue.set(expiry)
+    try { fn } finally { TableBasedMetadata.Expiry.threadLocalValue.remove() }
+  }
+
+  /**
+   * Writes features
+   *
+   * @param store data store
+   * @param sft simple feature type
+   * @param features features
+   */
+  def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, features: Seq[SimpleFeature]): Unit = {
+    store.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
+        .addFeatures(new ListFeatureCollection(sft, features.asJava))
+  }
+
+  /**
    * Writes features with ids from the given range
    *
    * @param store data store
    * @param sft simple feature type
    * @param ids feature ids
    */
-  def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, ids: Range): Unit = {
-    store.getFeatureSource(sft.getTypeName).asInstanceOf[SimpleFeatureStore]
-        .addFeatures(new ListFeatureCollection(sft, testFeatures(sft, ids).asJava))
-  }
+  def writeFeatures(store: CassandraDataStore, sft: SimpleFeatureType, ids: Range): Unit =
+    writeFeatures(store, sft, testFeatures(sft, ids))
 
   /**
    * Writes features with ids from the given range to an open feature writer
@@ -2237,6 +2422,20 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
   def statKeys(store: CassandraDataStore, typeName: String): Seq[String] = {
     val cql = s"SELECT key FROM ${store.stats.metadata.catalog} WHERE sft = ?"
     ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.map(_.getString(0)).toSeq
+  }
+
+  /**
+   * Reads the time-to-live of the stored stats of a schema
+   *
+   * @param store data store
+   * @param typeName type name
+   * @return stat keys, and their time-to-live in seconds if they expire
+   */
+  def statTtls(store: CassandraDataStore, typeName: String): Seq[(String, Option[Int])] = {
+    val cql = s"SELECT key, ttl(value) FROM ${store.stats.metadata.catalog} WHERE sft = ?"
+    ds.session.execute(SimpleStatement.newInstance(cql, typeName)).all().asScala.toSeq.map { row =>
+      row.getString(0) -> (if (row.isNull(1)) { None } else { Some(row.getInt(1)) })
+    }
   }
 
   /**

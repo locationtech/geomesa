@@ -181,6 +181,25 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
   protected def storedKeys(typeName: String): Seq[String] = metadata.scan(typeName, "", cache = false).map(_._1)
 
   /**
+   * Calculates the stats of a schema by querying its data. Implementations may override this to split the stats into
+   * groups that are stored separately, e.g. by expiration
+   *
+   * @param sft simple feature type
+   * @param query stat string
+   * @return stats by group, where the key is the suffix that is appended to the metadata keys of the group
+   */
+  protected def calculate(sft: SimpleFeatureType, query: String): Map[String, SeqStat] =
+    Map("" -> execute[SeqStat](sft, Filter.INCLUDE, query))
+
+  /**
+   * Gets the suffix of a stored metadata key that identifies a group of stats, see `calculate`
+   *
+   * @param key metadata key
+   * @return suffix, or an empty string
+   */
+  protected def keySuffix(key: String): String = ""
+
+  /**
     * Remove stats
     *
     * @param typeName simple feature type name
@@ -234,27 +253,32 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
     * @param stat stat to write
     * @param sft simple feature type
     * @param merge merge or overwrite existing stats
+    * @param suffix suffix to append to the metadata keys, for stats that are stored in groups
     * @return metadata keys and split stats
     */
-  private def getStatsForWrite(stat: Stat, sft: SimpleFeatureType, merge: Boolean): Seq[WritableStat] = {
+  protected def getStatsForWrite(
+      stat: Stat,
+      sft: SimpleFeatureType,
+      merge: Boolean,
+      suffix: String = ""): Seq[WritableStat] = {
     stat match {
-      case s: SeqStat      => s.stats.flatMap(getStatsForWrite(_, sft, merge))
-      case s: CountStat    => Seq(WritableStat(countKey(), s, merge))
-      case s: MinMax[_]    => Seq(WritableStat(minMaxKey(s.property), s, merge))
-      case s: TopK[_]      => Seq(WritableStat(topKKey(s.property), s, merge))
-      case s: Histogram[_] => Seq(WritableStat(histogramKey(s.property), s, merge))
+      case s: SeqStat      => s.stats.flatMap(getStatsForWrite(_, sft, merge, suffix))
+      case s: CountStat    => Seq(WritableStat(countKey() + suffix, s, merge))
+      case s: MinMax[_]    => Seq(WritableStat(minMaxKey(s.property) + suffix, s, merge))
+      case s: TopK[_]      => Seq(WritableStat(topKKey(s.property) + suffix, s, merge))
+      case s: Histogram[_] => Seq(WritableStat(histogramKey(s.property) + suffix, s, merge))
 
       case s: Frequency[_] =>
         if (s.dtg.isEmpty) {
-          Seq(WritableStat(frequencyKey(s.property), s, merge))
+          Seq(WritableStat(frequencyKey(s.property) + suffix, s, merge))
         } else {
           // split up the frequency and store by week
-          s.splitByTime.map { case (b, f) => WritableStat(frequencyKey(s.property, b), f, merge) }
+          s.splitByTime.map { case (b, f) => WritableStat(frequencyKey(s.property, b) + suffix, f, merge) }
         }
 
       case s: Z3Histogram  =>
         // split up the z3 histogram and store by week
-        s.splitByTime.map { case (b, z) => WritableStat(histogramKey(s.geom, s.dtg, b), z, merge) }
+        s.splitByTime.map { case (b, z) => WritableStat(histogramKey(s.geom, s.dtg, b) + suffix, z, merge) }
 
       case _ => throw new UnsupportedOperationException("Only Count, Frequency, MinMax, TopK and Histogram stats are tracked")
     }
@@ -273,7 +297,7 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
     * @param bounds lookup function for histogram bounds
     * @return stat string
     */
-  private def buildStatsFor(sft: SimpleFeatureType, bounds: String => Option[MinMax[Any]]): String = {
+  protected def buildStatsFor(sft: SimpleFeatureType, bounds: String => Option[MinMax[Any]]): String = {
     import GeoMesaStats._
     import org.locationtech.geomesa.utils.geotools.RichAttributeDescriptors.RichAttributeDescriptor
 
@@ -443,17 +467,17 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
 
       // note: don't use `getStat`, which returns None on errors - that would look the same as having no data,
       // and below we would remove all the existing stats
-      val stats = try { execute[SeqStat](sft, Filter.INCLUDE, statString) } catch {
+      val stats = try { calculate(sft, statString) } catch {
         case NonFatal(e) =>
           throw new RuntimeException(
             s"Error calculating stats for ${sft.getTypeName} - existing stats were not modified", e)
       }
 
-      logger.trace(s"Stats for ${sft.getTypeName}: ${stats.stats.map(_.toJson).mkString(", ")}")
+      logger.trace(s"Stats for ${sft.getTypeName}: ${stats.values.flatMap(_.stats).map(_.toJson).mkString(", ")}")
       logger.debug(s"Writing stats for ${sft.getTypeName}")
 
       // write the stats in one go - don't merge, this is the authoritative value
-      val writable = getStatsForWrite(stats, sft, merge = false)
+      val writable = stats.toSeq.flatMap { case (suffix, stat) => getStatsForWrite(stat, sft, merge = false, suffix) }
       write(sft.getTypeName, writable)
 
       // remove any stats that weren't re-calculated, e.g. the per-period histograms and frequencies of
@@ -473,7 +497,8 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
         case _ => // no-op
       }
 
-      stats.stats
+      // note: combining the groups may modify them, so this has to be done after they are written
+      Stat.combine(stats.values.toSeq).map(_.stats).getOrElse(Seq.empty)
     }
 
     override def updater(sft: SimpleFeatureType): StatUpdater =
@@ -545,7 +570,7 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
         // note: we can avoid a compaction by setting merge = true, since there won't be any previous values
         if (sft.getTypeName != previous.getTypeName) {
           old.foreach { case (key, stat) =>
-            val renamed = getStatsForWrite(rename(stat).getOrElse(stat), sft, merge = true)
+            val renamed = getStatsForWrite(rename(stat).getOrElse(stat), sft, merge = true, keySuffix(key))
             write(sft.getTypeName, renamed)
             metadata.remove(previous.getTypeName, key)
           }
@@ -553,7 +578,7 @@ abstract class MetadataBackedStats(ds: DataStore, metadata: GeoMesaMetadata[Stat
           val overwrites = Seq.newBuilder[WritableStat]
           old.foreach { case (key, stat) =>
             rename(stat).foreach { r =>
-              val renamed = getStatsForWrite(r, sft, merge = true)
+              val renamed = getStatsForWrite(r, sft, merge = true, keySuffix(key))
               if (renamed.exists(_.key == key)) {
                 // the key didn't change, e.g. a frequency by time period where only the date attribute was renamed,
                 // so overwrite it instead of removing it
