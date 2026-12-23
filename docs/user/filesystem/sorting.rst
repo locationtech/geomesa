@@ -10,6 +10,11 @@ is compacted.
 Sorting is based on an ECQL expression, which must evaluate to a string, number, boolean, date, UUID or byte array,
 and can only reference attributes that are in the schema.
 
+Features are sorted in ascending order, with null values last. Strings are sorted by Unicode code point, which is the
+same as sorting by their UTF-8 bytes, and byte arrays are sorted as unsigned bytes. Files that are written in sorted order
+by another process must use the same order - for example, this corresponds to ``ORDER BY ... NULLS LAST`` in PostgreSQL,
+using the ``"C"`` collation for text. This is the order used when exporting from the :ref:`fsds_staging`.
+
 Sorted files contain the following keys in their Parquet file metadata:
 
 ========================= ===============================================================================================
@@ -19,7 +24,7 @@ Key                       Description
 ``geomesa.fs.sort.type``  The type of the sort values, one of ``string``, ``int``, ``long``, ``float``, ``double``,
                           ``boolean``, ``date``, ``uuid`` or ``bytes``
 ``geomesa.fs.sort.min``   The minimum non-null sort value in the file. Dates are encoded as ISO-8601, and bytes as Base64
-``geomesa.fs.sort.max``   The maximum sort value in the file
+``geomesa.fs.sort.max``   The maximum non-null sort value in the file
 ``geomesa.fs.sort.nulls`` Set to ``true`` if any of the sort values in the file are null
 ========================= ===============================================================================================
 
@@ -77,6 +82,10 @@ maximum heap size. Note that the threshold applies to each partition that is bei
 
 The type and bounds are omitted if all of the sort values in the file are null. The sort expression must be able to be
 represented as ECQL.
+
+If a partition is compacted without a sort expression, then any files that are already sorted will stay sorted: files
+that are all sorted the same way are merged based on that sort, and a file that is re-written by itself keeps its sort.
+Files that are not all sorted the same way are merged without any sort.
 
 When files are compacted with a sort expression, the file metadata is used to avoid unnecessary work. Files that are already
 sorted by the same expression are merged, instead of being fully sorted, and files that do not overlap any other files

@@ -223,7 +223,9 @@ package object core {
    *
    * @param removed files that were replaced
    * @param added files that replaced them
-   * @param pending true if there are more files to compact, in which case the compaction can be run again
+   * @param pending true if there may be more files to compact, in which case the compaction should be run again.
+   *                Each compaction is limited in what it does, so this will be true whenever files were compacted -
+   *                once a compaction finds nothing left to do, it will be false.
    */
   case class CompactionResult(removed: Seq[DataFile], added: Seq[DataFile], pending: Boolean)
 

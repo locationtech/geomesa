@@ -108,7 +108,7 @@ class FsCompactCommand extends FsDataStoreCommand with LazyLogging {
     Option(failure.get()).foreach(e => throw new CommandException("Compaction failed").initCause(e))
     Command.user.info(s"Compaction complete in ${TextTools.getTime(start)}")
     if (pending.get > 0) {
-      Command.user.info(s"${pending.get} partition(s) have more files to compact - run the command again to continue")
+      Command.user.info(s"${pending.get} partition(s) were compacted, and may have more files to compact - run the command again to continue")
     }
   }
 }

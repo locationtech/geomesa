@@ -9,7 +9,7 @@
 package org.locationtech.geomesa.fs.storage.core.utils
 
 import com.typesafe.scalalogging.LazyLogging
-import org.apache.iceberg.{DataFile, FileScanTask}
+import org.apache.iceberg.{DataFile, DataOperations, FileScanTask}
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.geotools.api.feature.simple.SimpleFeature
 import org.geotools.api.filter.expression.Expression
@@ -27,6 +27,7 @@ import org.locationtech.geomesa.utils.io.{CloseQuietly, WithClose}
 
 import java.util.concurrent.{ExecutionException, Executors}
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /**
@@ -46,47 +47,48 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
 
   private val sort = options.sortBy.map(SortMetadata.normalize(storage.sft, _))
   // note: we sort by the normalized expression, so that the sort is consistent with what's recorded in the file metadata
-  private val sortExpression = sort.map(SortMetadata.expression)
-  private val ordering = sortExpression.map(new ExpressionOrdering(_))
 
   def compact(): CompactionResult = {
-    val plans = plan()
+    val plans = ArrayBuffer.empty[Plan]
     val outputs = ArrayBuffer.empty[Output]
-    try { plans.foreach(p => outputs += prepare(p)) } catch {
+    try {
+      plan().foreach { planned =>
+        var plan = planned
+        var output: Output = null
+        while (output == null) {
+          try { output = prepare(plan) } catch {
+            case e: UnsortedFileException if !plan.unsorted.contains(e.file) =>
+              // files aren't validated when they're written, so treat the file as unsorted (which will sort it), and try
+              // the group again. note: each attempt excludes another file, so this won't keep re-trying indefinitely
+              logger.warn(s"${e.getMessage} - the file will be sorted again")
+              storage.sortMetadata.put(e.file, None)
+              plan = plan.copy(unsorted = plan.unsorted + e.file)
+          }
+        }
+        plans += plan
+        outputs += output
+      }
+    } catch {
       // note: we want to try to clean up for any failure, including out of memory errors
       case e: Throwable =>
         // clean up the files that were already staged, as nothing is going to be committed
         outputs.flatMap(_.paths).foreach { path =>
           try { storage.table.io().deleteFile(path) } catch { case NonFatal(cleanup) => e.addSuppressed(cleanup) }
         }
-        e match {
-          case unsorted: UnsortedFileException =>
-            // files aren't validated when they're written, so treat the file as unsorted (which will sort it), and try again
-            // note: each attempt excludes another file, so this won't keep re-trying indefinitely
-            logger.warn(s"${e.getMessage} - the file will be sorted again")
-            storage.sortMetadata.put(unsorted.file, None)
-            return compact()
-
-          case _ => throw e
-        }
+        throw e
     }
-    val added = commit(plans, outputs.toSeq)
-    // note: each compaction is limited in what it does, so check if there's anything left to do. we only indicate
-    // that there's more to do if we made progress, so that callers can safely loop until there's nothing pending -
-    // for example, we may not be able to split up a file if the file size estimate is off
-    val progress = plans.zip(outputs).exists { case (plan, output) =>
+    val added = commit(plans.toSeq, outputs.toSeq)
+    // note: each compaction is limited in what it does, so there may be more to do. we don't check for that here, as
+    // it would mean planning again - instead, the next compaction will plan, and find that there's nothing left to do.
+    // we only indicate that there may be more to do if we made progress, so that callers can safely loop until there's
+    // nothing pending - for example, we may not be able to split up a file if the file size estimate is off
+    val pending = plans.zip(outputs).exists { case (plan, output) =>
       val in = plan.files.length
       val out = output.paths.length
-      out < in || (in == 1 && out > 1) || plan.overlaps || (sort.isDefined && !plan.sorted) ||
+      out < in || (in == 1 && out > 1) || plan.overlaps || (plan.sort.isDefined && !plan.sorted) ||
           plan.files.exists(f => plan.tasks.get(f.location()).exists(hasDeletes))
     }
-    val pending = progress && {
-      // note: the compaction has already been committed, so we don't want to fail it here
-      try { plan().nonEmpty } catch {
-        case NonFatal(e) => logger.warn(s"Error checking for pending compactions in $partition:", e); false
-      }
-    }
-    CompactionResult(plans.flatMap(_.files), added, pending)
+    CompactionResult(plans.flatMap(_.files).toSeq, added, pending)
   }
 
   private[core] def plan(): Seq[Plan] = {
@@ -113,18 +115,20 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
           // carried forward from the files that were compacted
           // note: if the snapshot has been expired, then we assume that the file is old
           val dataTime = snapshot.map(_.fold(0L)(s => Option(s.summary().get(DataTimeProperty)).fold(s.timestampMillis())(_.toLong)))
-          // the target file size, if the file was written by a compaction
-          val compacted = snapshot.flatten.flatMap(s => Option(s.summary().get(TargetSizeProperty))).map(_.toLong)
+          // the compaction that wrote the file, if any
+          val compacted = snapshot.flatten.filter(_.operation() == DataOperations.REPLACE).map { s =>
+            Compacted(s.snapshotId(), Option(s.summary().get(TargetSizeProperty)).map(_.toLong))
+          }
           Input(task, hasDeletes(task), dataTime, compacted)
         }.toList
       }
-      plan(inputs).map { case Group(files, unsorted, overlaps) =>
+      plan(inputs).map { case Group(files, unsorted, overlaps, sort) =>
         val schemaId = storage.table.schema().schemaId()
         val tasks = files.map(f => f.file.location() -> f.task).toMap
         val times = files.map(_.dataTime)
         val dataTime = if (times.forall(_.isDefined)) { Some(times.flatten.max) } else { None }
         Plan(snapshot.snapshotId(), schemaId, storage.table.spec().specId(), partition, files.map(_.file),
-          unsorted.map(_.file.location()).toSet, overlaps, tasks, dataTime)
+          unsorted.map(_.file.location()).toSet, overlaps, tasks, dataTime, sort)
       }
     }
   }
@@ -156,7 +160,20 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     def isSorted(f: Input): Boolean = sort.forall(s => metadata(f).exists(_.sortedBy(s)))
     // files that are sorted, but that we don't have any bounds for, are merged along with the unsorted files
     val (unbounded, bounded) = inputs.partition(f => sort.isDefined && (!isSorted(f) || metadata(f).forall(_.bounds.isEmpty)))
-    def group(files: Seq[Input], overlaps: Boolean = false): Group = Group(files, files.filterNot(isSorted), overlaps)
+    def group(files: Seq[Input], overlaps: Boolean = false): Group = {
+      sort match {
+        case Some(_) => Group(files, files.filterNot(isSorted), overlaps, sort)
+        case None =>
+          // we're not sorting, but if the files are all already sorted the same way, then we keep them sorted
+          val sorts = readSortMetadata(files.map(_.file)).map(_.flatMap(_.normalized))
+          val existing = Some(sorts.flatten.distinct).filter(s => s.lengthCompare(1) == 0 && sorts.forall(_.isDefined)).map(_.head)
+          // note: make sure that the sort is still valid for the feature type
+          existing.filter(s => Try(SortMetadata.normalize(storage.sft, SortMetadata.expression(s))).isSuccess) match {
+            case None => Group(files, files, overlaps, None)
+            case s => Group(files, Seq.empty, overlaps, s)
+          }
+      }
+    }
 
     val small = inputs.filter(isSmall)
     if (active || sort.isEmpty) {
@@ -248,7 +265,11 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
    */
   private def reduces(files: Seq[Input]): Boolean = {
     files.lengthCompare(1) > 0 && target.forall { t =>
-      math.ceil(files.map(_.file.fileSizeInBytes()).sum.toDouble / t) < files.length
+      // note: if the files were all written by the same compaction, with the same target size, then we already
+      // tried to merge them, and trying again would just re-write them
+      lazy val merged = files.forall(_.compacted.exists(_.target.contains(t))) &&
+          files.flatMap(_.compacted.map(_.snapshot)).distinct.lengthCompare(1) == 0
+      math.ceil(files.map(_.file.fileSizeInBytes()).sum.toDouble / t) < files.length && !merged
     }
   }
 
@@ -279,7 +300,7 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
   // files that are big enough that they should be split up - note that if a file was written by a compaction with
   // the same target size, then we already tried to split it, and trying again would just re-write it
   private def isLarge(input: Input): Boolean =
-    target.exists(t => input.file.fileSizeInBytes() > t * MaxFileSizeRatio && !input.compacted.contains(t))
+    target.exists(t => input.file.fileSizeInBytes() > t * MaxFileSizeRatio && !input.compacted.exists(_.target.contains(t)))
 
   /**
    * Reads the sort metadata from the footer of each file
@@ -291,8 +312,13 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     // note: files are immutable, so we can cache the metadata
     def read(file: DataFile): Option[SortMetadata] = {
       storage.sortMetadata.get(file.location(), _ => {
-        WithClose(ParquetFileReader.open(new IcebergInputFile(storage.table.io().newInputFile(file)))) { reader =>
-          SortMetadata.read(reader.getFileMetaData.getKeyValueMetaData)
+        try {
+          WithClose(ParquetFileReader.open(new IcebergInputFile(storage.table.io().newInputFile(file)))) { reader =>
+            SortMetadata.read(reader.getFileMetaData.getKeyValueMetaData)
+          }
+        } catch {
+          // make sure that a missing dependency is handled as a regular failure
+          case e: LinkageError => throw new RuntimeException("Error reading Iceberg data", e)
         }
       })
     }
@@ -362,7 +388,10 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     val writeConf = (storage.conf - SimpleFeatureSchema.SortKey) ++
       ParquetFileSystemWriter.icebergBloomFilterConf(storage.table.properties()) ++
       Map(SimpleFeatureSchema.PartitionKey -> plan.partition.toString) ++
-      sort.map(SimpleFeatureSchema.SortKey -> _)
+      plan.sort.map(SimpleFeatureSchema.SortKey -> _)
+    // note: we sort by the normalized expression, so that the sort is consistent with what's recorded in the file metadata
+    val sortExpression = plan.sort.map(SortMetadata.expression)
+    val ordering = sortExpression.map(new ExpressionOrdering(_))
     val estimator = target.map(storage.sizer.estimator)
     var writer: ParquetFileSystemWriter = null
     var rows = 0L
@@ -517,6 +546,7 @@ private[core] object FileSystemCompaction {
    * @param overlaps true if the files are being merged because they overlap each other
    * @param tasks scan tasks for reading the files, keyed by file location
    * @param dataTime when the data in the files was originally added, if known
+   * @param sort the sort for the compacted files, if any, as normalized ECQL
    */
   case class Plan(
       snapshotId: Long,
@@ -527,7 +557,8 @@ private[core] object FileSystemCompaction {
       unsorted: Set[String] = Set.empty,
       overlaps: Boolean = false,
       tasks: Map[String, FileScanTask] = Map.empty,
-      dataTime: Option[Long] = None) {
+      dataTime: Option[Long] = None,
+      sort: Option[String] = None) {
 
     /**
      * Are the files all already sorted by the compaction sort order
@@ -545,9 +576,9 @@ private[core] object FileSystemCompaction {
    * @param task scan task for the file
    * @param deletes true if the file has enough deletes that it needs to be re-written
    * @param dataTime when the data in the file was originally added, if known
-   * @param compacted the target file size, if the file was written by a compaction
+   * @param compacted the compaction that wrote the file, if any
    */
-  private case class Input(task: FileScanTask, deletes: Boolean, dataTime: Option[Long], compacted: Option[Long]) {
+  private case class Input(task: FileScanTask, deletes: Boolean, dataTime: Option[Long], compacted: Option[Compacted]) {
     def file: DataFile = task.file()
   }
 
@@ -557,8 +588,17 @@ private[core] object FileSystemCompaction {
    * @param files files
    * @param unsorted the files that are not already sorted by the compaction sort order
    * @param overlaps true if the files are being merged because they overlap each other
+   * @param sort the sort for the compacted files, if any, as normalized ECQL
    */
-  private case class Group(files: Seq[Input], unsorted: Seq[Input], overlaps: Boolean = false)
+  private case class Group(files: Seq[Input], unsorted: Seq[Input], overlaps: Boolean, sort: Option[String])
+
+  /**
+   * A compaction that wrote a file
+   *
+   * @param snapshot snapshot id
+   * @param target the target file size used, if any
+   */
+  private case class Compacted(snapshot: Long, target: Option[Long])
 
   /**
    * Indicates that a file is marked as sorted, but isn't

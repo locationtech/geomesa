@@ -24,7 +24,9 @@ Option              Description
 =================== =====================================================================================================
 
 Compacting a partition returns the files that were replaced, the files that replaced them, and a ``pending`` flag which
-indicates if there are more files to compact. A partition can be compacted until nothing is pending:
+indicates if there may be more files to compact. The flag is set whenever files were compacted, as each compaction is
+limited in what it does - once a compaction finds that there is nothing left to do, the flag will not be set. A
+partition can be compacted until nothing is pending:
 
 .. code-block:: scala
 

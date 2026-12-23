@@ -29,6 +29,7 @@ import org.locationtech.geomesa.fs.storage.core.parquet.io.ParquetFileSystemWrit
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.VisibilityMetadata
 import org.locationtech.geomesa.fs.storage.core.schema.SimpleFeatureSchema
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionSchemeFactory
+import org.locationtech.geomesa.fs.storage.core.utils.FileSize
 import org.locationtech.geomesa.fs.storage.core.utils.FileSystemCompaction
 import org.locationtech.geomesa.index.conf.QueryProperties
 import org.locationtech.geomesa.security.{AuthsParam, SecurityUtils}
@@ -337,7 +338,8 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
     "sort features by an expression" in withStorage { storage =>
       append(storage, Seq("d" -> "A", "b" -> "B"))
       append(storage, Seq("c" -> "", "a" -> null, "e" -> "C"))
-      storage.metadata.compact(Partition.None, CompactionOptions(Some(ECQL.toExpression("name")))).pending must beFalse
+      // one compaction to sort the files, then one that finds that there is nothing left to do
+      compactAll(storage, CompactionOptions(Some(ECQL.toExpression("name")))) mustEqual 2
       storage.metadata.files().scan() must haveLength(1)
       snapshotOrder(storage) mustEqual Seq("a", "b", "c", "d", "e")
       visible(storage, "A") mustEqual Set("a", "c", "d")
@@ -368,12 +370,12 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       storage.metadata.compact(Partition.None, CompactionOptions(Some(ECQL.toExpression("name"))))
       sortMetadata(storage, storage.metadata.files().scan().head.file().location()) mustEqual
           Map("geomesa.fs.sort" -> "name", "geomesa.fs.sort.type" -> "string", "geomesa.fs.sort.min" -> "b", "geomesa.fs.sort.max" -> "d")
-      // null values are sorted first, and tracked separately from the bounds
+      // null values are sorted last, and tracked separately from the bounds
       WithClose(storage.getWriter(Partition.None))(_.write(ScalaSimpleFeature.create(storage.sft, "a", null, "POINT (1 1)")))
-      // the new file is sorted, then merged with the existing file
-      compactAll(storage, CompactionOptions(Some(ECQL.toExpression("name")))) mustEqual 2
+      // the new file is sorted, then merged with the existing file, then there is nothing left to do
+      compactAll(storage, CompactionOptions(Some(ECQL.toExpression("name")))) mustEqual 3
       storage.metadata.files().scan() must haveLength(1)
-      snapshotOrder(storage) mustEqual Seq("a", "b", "d")
+      snapshotOrder(storage) mustEqual Seq("b", "d", "a")
       sortMetadata(storage, storage.metadata.files().scan().head.file().location()) mustEqual
           Map("geomesa.fs.sort" -> "name", "geomesa.fs.sort.type" -> "string", "geomesa.fs.sort.min" -> "b",
             "geomesa.fs.sort.max" -> "d", "geomesa.fs.sort.nulls" -> "true")
@@ -490,7 +492,8 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val merge = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions(sort)).plan()
       merge.map(_.files.length) mustEqual Seq(2)
       merge.map(_.sorted) mustEqual Seq(true)
-      storage.metadata.compact(Partition.None, CompactionOptions(sort)).pending must beFalse
+      storage.metadata.compact(Partition.None, CompactionOptions(sort)).removed must haveLength(2)
+      storage.metadata.compact(Partition.None, CompactionOptions(sort)) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
       snapshotOrder(storage) mustEqual Seq("0", "1", "a", "b", "c", "d", "e", "f", "g", "h")
     }
 
@@ -534,28 +537,116 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
 
     "skip sorted files that contain nulls" in withStorage { storage =>
       val sort = Some(ECQL.toExpression("name"))
-      WithClose(storage.getWriter(Partition.None, sortBy = sort)) { writer =>
-        Seq("0" -> null, "a" -> "a", "b" -> "b").foreach { case (id, name) =>
-          writer.write(ScalaSimpleFeature.create(storage.sft, id, name, "POINT (1 1)"))
+      def write(features: (String, String)*): Unit = {
+        WithClose(storage.getWriter(Partition.None, sortBy = sort)) { writer =>
+          features.foreach { case (id, name) => writer.write(ScalaSimpleFeature.create(storage.sft, id, name, "POINT (1 1)")) }
         }
       }
-      val nulls = storage.metadata.files().scan().head.file()
+      appendSorted(storage, Seq("a", "b", "c"))
+      // note: nulls are sorted last
+      write("d" -> "d", "e" -> "e", "0" -> null)
+      val nulls = storage.metadata.files().scan().map(_.file()).find(f => sortMetadata(storage, f.location()).contains("geomesa.fs.sort.nulls")).get
       sortMetadata(storage, nulls.location()) mustEqual
-          Map("geomesa.fs.sort" -> "name", "geomesa.fs.sort.type" -> "string", "geomesa.fs.sort.min" -> "a",
-            "geomesa.fs.sort.max" -> "b", "geomesa.fs.sort.nulls" -> "true")
-      appendSorted(storage, Seq("c", "d", "e"))
+          Map("geomesa.fs.sort" -> "name", "geomesa.fs.sort.type" -> "string", "geomesa.fs.sort.min" -> "d",
+            "geomesa.fs.sort.max" -> "e", "geomesa.fs.sort.nulls" -> "true")
       def plan(): Seq[Seq[String]] = {
         val options = CompactionOptions(sort)
         new FileSystemCompaction(storage, Partition.None, Some(nulls.fileSizeInBytes()), options).plan().map(_.files.map(_.location()))
       }
       plan() must beEmpty
       // files that both contain nulls overlap
+      write("f" -> "f", "g" -> "g", "1" -> null)
+      plan().map(_.length) mustEqual Seq(2)
+      plan().head must contain(nulls.location())
+    }
+
+    "sort strings by code point" in withStorage { storage =>
+      // note: a char from U+E000 to U+FFFF sorts after a surrogate pair, but its code point sorts before it
+      val names = Seq("a", "a\uE000", "a\uD83D\uDE00", "b")
+      names.sorted must not(beEqualTo(names))
+      WithClose(storage.getWriter(Partition.None)) { writer =>
+        names.reverse.zipWithIndex.foreach { case (name, i) => writer.write(ScalaSimpleFeature.create(storage.sft, s"$i", name, "POINT (1 1)")) }
+      }
+      val sort = Some(ECQL.toExpression("name"))
+      storage.metadata.compact(Partition.None, CompactionOptions(sort))
+      snapshotOrder(storage) mustEqual Seq("3", "2", "1", "0")
+      sortMetadata(storage, storage.metadata.files().scan().head.file().location()) mustEqual
+          Map("geomesa.fs.sort" -> "name", "geomesa.fs.sort.type" -> "string", "geomesa.fs.sort.min" -> "a", "geomesa.fs.sort.max" -> "b")
+      // a file that's sorted by code point is accepted as being sorted
       WithClose(storage.getWriter(Partition.None, sortBy = sort)) { writer =>
-        Seq("1" -> null, "f" -> "f", "g" -> "g").foreach { case (id, name) =>
-          writer.write(ScalaSimpleFeature.create(storage.sft, id, name, "POINT (1 1)"))
+        names.zipWithIndex.foreach { case (name, i) => writer.write(ScalaSimpleFeature.create(storage.sft, s"1$i", name, "POINT (1 1)")) }
+      }
+      val result = storage.metadata.compact(Partition.None, CompactionOptions(sort))
+      result.removed must haveLength(2)
+      snapshotOrder(storage) must haveLength(8)
+      // note: there aren't any left-over files from having to re-sort a file
+      val root = Paths.get(java.net.URI.create(storage.table.location()))
+      WithClose(Files.walk(root))(_.iterator().asScala.map(_.toString).count(_.endsWith(".parquet"))) mustEqual 4
+    }
+
+    "keep files sorted when compacting without a sort" in withStorage { storage =>
+      val sort = Some(ECQL.toExpression("name"))
+      appendSorted(storage, Seq.tabulate(10)(i => s"a$i"))
+      appendSorted(storage, Seq.tabulate(10)(i => s"a${i}b"))
+      // the files are merged based on their existing sort
+      val plans = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions()).plan()
+      plans.map(_.sort) mustEqual Seq(Some("name"))
+      plans.map(_.sorted) mustEqual Seq(true)
+      storage.metadata.compact(Partition.None).removed must haveLength(2)
+      val merged = storage.metadata.files().scan().map(_.file())
+      merged must haveLength(1)
+      sortMetadata(storage, merged.head.location()).get("geomesa.fs.sort") must beSome("name")
+      snapshotOrder(storage) mustEqual snapshotOrder(storage).sorted
+      // a file that is re-written by itself stays sorted
+      Metadata.set(storage.table, Metadata.TargetFileSize, merged.head.fileSizeInBytes().toString)
+      WithClose(storage.getUpdateWriter(ECQL.toFilter("name LIKE 'a1%' OR name LIKE 'a2%'"), 1)) { writer =>
+        while (writer.hasNext) {
+          writer.next()
+          writer.remove()
         }
       }
-      plan().map(_.length) mustEqual Seq(3)
+      storage.metadata.compact(Partition.None).removed.map(_.location()) mustEqual Seq(merged.head.location())
+      val rewritten = storage.metadata.files().scan().map(_.file())
+      rewritten must haveLength(1)
+      sortMetadata(storage, rewritten.head.location()).get("geomesa.fs.sort") must beSome("name")
+      snapshotOrder(storage) must haveLength(16)
+      snapshotOrder(storage) mustEqual snapshotOrder(storage).sorted
+      // files that aren't all sorted the same way aren't sorted when they're merged
+      Metadata.set(storage.table, Metadata.TargetFileSize, (merged.head.fileSizeInBytes() * 10).toString)
+      append(storage, Seq("0" -> "A"))
+      new FileSystemCompaction(storage, Partition.None, storage.sizer.targetSize, CompactionOptions()).plan().map(_.sort) mustEqual Seq(None)
+      storage.metadata.compact(Partition.None).removed must haveLength(2)
+      sortMetadata(storage, storage.metadata.files().scan().head.file().location()) must beEmpty
+    }
+
+    "not keep merging small files that were already merged with the same target size" in withStorage { created =>
+      val ids = Seq.tabulate(12)(i => "%02d".format(i))
+      ids.foreach(id => append(created, Seq(id -> "A")))
+      val size = created.metadata.files().scan().head.file().fileSizeInBytes()
+      // note: the size estimate is set so that we end up with multiple small files
+      Metadata.set(created.table, Metadata.TargetFileSize, (size * 2).toString)
+      Metadata.set(created.table, FileSize.BytesPerFeature, size.toString)
+      // re-load the storage in order to pick up the size estimate
+      val storage = created.copy()
+      def plan(): Seq[Seq[String]] =
+        new FileSystemCompaction(storage, Partition.None, storage.sizer.targetSize, CompactionOptions()).plan().map(_.files.map(_.location()))
+
+      plan().map(_.length) mustEqual Seq(12)
+      storage.metadata.compact(Partition.None).removed must haveLength(12)
+      val files = storage.metadata.files().scan().map(_.file())
+      // the merged files are still small enough that merging them again should result in fewer files
+      files.length must beGreaterThan(1)
+      foreach(files)(_.fileSizeInBytes() must beLessThan((size * 2 * 0.75).toLong))
+      math.ceil(files.map(_.fileSizeInBytes()).sum.toDouble / (size * 2)) must beLessThan(files.length.toDouble)
+      // but we already tried that, so they're left alone
+      val snapshot = storage.table.currentSnapshot().snapshotId()
+      plan() must beEmpty
+      storage.metadata.compact(Partition.None) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
+      storage.table.currentSnapshot().snapshotId() mustEqual snapshot
+      // a new file can be merged with them
+      append(storage, Seq("g" -> "A"))
+      plan().map(_.length) mustEqual Seq(files.length + 1)
+      visible(storage, "A") mustEqual ids.toSet + "g"
     }
 
     "not re-write a single file that can't be improved" in withStorage { storage =>
@@ -577,7 +668,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val result = storage.metadata.compact(Partition.None, CompactionOptions(sort))
       result.removed must haveLength(3)
       result.added must haveLength(1)
-      result.pending must beFalse
+      result.pending must beTrue
       // the result is a small file, but it's left alone, instead of being re-written every time
       val snapshot = storage.table.currentSnapshot().snapshotId()
       foreach(Seq(sort, None)) { sort =>
@@ -615,7 +706,9 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val result = storage.metadata.compact(Partition.None, CompactionOptions(sort))
       result.removed.map(_.location()) mustEqual Seq(file)
       result.added must haveLength(1)
-      result.pending must beFalse
+      // note: the flag indicates that files were compacted, the next compaction won't find anything to do
+      result.pending must beTrue
+      storage.metadata.compact(Partition.None, CompactionOptions(sort)) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
       liveDeletes(storage, storage.table.currentSnapshot()) must beEmpty
       visible(storage, "A") mustEqual Seq.tabulate(8)(i => s"a${i + 2}").toSet
     }
@@ -643,7 +736,8 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       result.pending must beTrue
       result = storage.metadata.compact(Partition.None, CompactionOptions(maxFiles = 2))
       result.removed must haveLength(2)
-      result.pending must beFalse
+      result.pending must beTrue
+      storage.metadata.compact(Partition.None, CompactionOptions(maxFiles = 2)) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
       storage.metadata.files().scan() must haveLength(1)
       visible(storage, "A") must haveSize(1003)
     }
@@ -694,19 +788,21 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val plans = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions(sort)).plan()
       plans.map(_.sorted) mustEqual Seq(true)
       plans.map(_.files.length) mustEqual Seq(2)
-      // the merge fails, so the file that is out of order is sorted by itself
+      // the merge fails, so the file that is out of order is sorted, and the merge is tried again
       val result = storage.metadata.compact(Partition.None, CompactionOptions(sort))
-      result.removed.map(_.location()) mustEqual Seq(unsorted)
+      result.removed.map(_.location()) must containTheSameElementsAs(Seq(sorted, unsorted))
       result.added must haveLength(1)
-      result.pending must beTrue
-      storage.metadata.files().scan().map(_.file().location()) must contain(sorted)
+      snapshotOrder(storage) mustEqual Seq("a", "b", "c", "d", "e", "f")
       // only the files that are committed are left
       val root = Paths.get(java.net.URI.create(storage.table.location()))
       val files = WithClose(Files.walk(root))(_.iterator().asScala.map(_.toString).filter(_.endsWith(".parquet")).toList)
       files must haveLength(3)
-      compactAll(storage, CompactionOptions(sort))
-      storage.metadata.files().scan() must haveLength(1)
-      snapshotOrder(storage) mustEqual Seq("a", "b", "c", "d", "e", "f")
+      storage.metadata.compact(Partition.None, CompactionOptions(sort)) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
+      // the same applies when keeping the existing sort
+      Seq(Seq("h", "g"), Seq("i", "j")).foreach(appendSorted(storage, _))
+      storage.metadata.compact(Partition.None).removed must haveLength(3)
+      snapshotOrder(storage) mustEqual Seq("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
+      sortMetadata(storage, storage.metadata.files().scan().head.file().location()).get("geomesa.fs.sort") must beSome("name")
     }
 
     "sort features that have null sort values" in withStorage { storage =>
@@ -722,9 +818,9 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       } finally {
         QueryProperties.SortMemoryThreshold.threadLocalValue.remove()
       }
-      // nulls are sorted first
-      snapshotOrder(storage).take(3) must containTheSameElementsAs(Seq("0", "1", "2"))
-      snapshotOrder(storage).drop(3) mustEqual Seq("a", "b", "c")
+      // nulls are sorted last
+      snapshotOrder(storage).take(3) mustEqual Seq("a", "b", "c")
+      snapshotOrder(storage).drop(3) must containTheSameElementsAs(Seq("0", "1", "2"))
       // the memory used for sorting can also be set directly
       CompactionOptions(sortMemory = 0) must throwAn[IllegalArgumentException]
       CompactionOptions(sortMemory = 1024).sortMemory mustEqual 1024L
@@ -810,7 +906,8 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val result = storage.metadata.compact(Partition.None, active)
       result.removed must haveLength(4)
       result.added must haveLength(1)
-      result.pending must beFalse
+      result.pending must beTrue
+      storage.metadata.compact(Partition.None, active) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
       // the compaction tracks when the data was added
       storage.table.currentSnapshot().summary().get("geomesa.compaction.data-time").toLong must beLessThanOrEqualTo(added)
       // files of different sizes aren't merged, even though they overlap
@@ -819,7 +916,7 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       // once the partition is idle, the overlapping files are merged
       Thread.sleep(100)
       plan(CompactionOptions(sort, idleTime = Some(20.millis))).map(_.length) mustEqual Seq(2)
-      storage.metadata.compact(Partition.None, CompactionOptions(sort, idleTime = Some(20.millis))).pending must beFalse
+      storage.metadata.compact(Partition.None, CompactionOptions(sort, idleTime = Some(20.millis))).removed must haveLength(2)
       storage.metadata.files().scan() must haveLength(1)
       // the idle time is based on when the data was added, not when it was compacted
       plan(CompactionOptions(sort, idleTime = Some(20.millis))) must beEmpty

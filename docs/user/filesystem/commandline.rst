@@ -58,8 +58,8 @@ Argument                 Description
                          recently than this, e.g. ``2 days``
 ======================== ====================================================================================
 
-Each run does a limited amount of work in each partition. If there are more files to compact, then the command will
-indicate how many partitions still have files remaining, and can be run again to continue.
+Each run does a limited amount of work in each partition. The command will indicate how many partitions had files
+compacted, and it can be run again to continue, until it reports that nothing was compacted.
 
 When using ``--sort-by``, the memory used for sorting is divided between the threads, see :ref:`fsds_sorting`.
 

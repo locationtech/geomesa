@@ -29,8 +29,11 @@ import scala.util.control.NonFatal
  */
 case class SortMetadata(sort: String, bounds: Option[SortMetadata.SortBounds]) {
 
-  // the sort may have been written by another process, so it might not be in our normalized form
-  private lazy val normalized = Try(SortMetadata.normalize(ECQL.toExpression(sort))).toOption
+  /**
+   * The normalized form of the sort, if it's a valid expression. The sort may have been written by another
+   * process, so it might not be in our normalized form
+   */
+  lazy val normalized: Option[String] = Try(SortMetadata.normalize(ECQL.toExpression(sort))).toOption
 
   /**
    * Checks if this file is sorted by an expression
@@ -52,28 +55,50 @@ object SortMetadata {
    * Bounds for the sort values in a file
    *
    * @param binding type of the values, if there are any non-null values - bounds with different types are not comparable
-   * @param min min value - will be null if the file contains any null values, as nulls are sorted first
-   * @param max max value - will be null if the file only contains null values
+   * @param min min value - will be null if the file only contains null values
+   * @param max max value - will be null if the file contains any null values, as nulls are sorted last
    */
   case class SortBounds(binding: Option[String], min: AnyRef, max: AnyRef)
 
   /**
-   * Ordering for the values of a sort expression, with nulls sorted first. Values must be comparable, or byte arrays,
-   * and all of the same type
+   * Ordering for the values of a sort expression. Values must be comparable, or byte arrays, and all of the same type.
+   *
+   * Nulls are sorted last, and strings are sorted by code point (which is the same as sorting by their UTF-8 bytes),
+   * instead of by char. This matches the order used by parquet and iceberg for string statistics, and by the
+   * staging store when exporting features (i.e. postgres with a "C" collation, and nulls last).
    */
   object SortValueOrdering extends Ordering[AnyRef] {
+
     override def compare(x: AnyRef, y: AnyRef): Int = {
       if (x == null) {
-        if (y == null) { 0 } else { -1 }
+        if (y == null) { 0 } else { 1 }
       } else if (y == null) {
-        1
+        -1
       } else {
         x match {
+          case s: String => compareCodePoints(s, y.asInstanceOf[String])
           case b: Array[Byte] => ByteArrays.ByteOrdering.compare(b, y.asInstanceOf[Array[Byte]])
           case c: Comparable[AnyRef @unchecked] => c.compareTo(y)
           case _ => throw new IllegalArgumentException(s"Sort value is not a comparable type: ${x.getClass.getName}")
         }
       }
+    }
+
+    private def compareCodePoints(x: String, y: String): Int = {
+      val length = math.min(x.length, y.length)
+      var i = 0
+      while (i < length) {
+        val cx = x.charAt(i)
+        val cy = y.charAt(i)
+        if (cx != cy) {
+          // surrogates (used for code points above the basic plane) sort before the chars from U+E000 to U+FFFF,
+          // but the code points they represent sort after them
+          val sx = Character.isSurrogate(cx)
+          return if (sx == Character.isSurrogate(cy)) { cx - cy } else if (sx) { 1 } else { -1 }
+        }
+        i += 1
+      }
+      x.length - y.length
     }
   }
 
@@ -199,7 +224,7 @@ object SortMetadata {
         lo   <- Try(tpe.decode(min)).toOption
         hi   <- Try(tpe.decode(max)).toOption
       } yield {
-        SortBounds(Some(tpe.name), if (nulls) { null } else { lo }, hi)
+        SortBounds(Some(tpe.name), lo, if (nulls) { null } else { hi })
       }
       // note: if there's a type we can't read, then we don't know the bounds, even if there are nulls
       val bounds = typed.orElse(if (nulls && !metadata.containsKey(SortTypeKey)) { Some(SortBounds(None, null, null)) } else { None })
