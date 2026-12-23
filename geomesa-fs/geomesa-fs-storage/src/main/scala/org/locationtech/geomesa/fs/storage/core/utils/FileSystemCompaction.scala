@@ -174,7 +174,7 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     } else {
       // files that aren't sorted (or don't have bounds) could overlap anything, so they have to be sorted first -
       // they are sorted by themselves, so that we only have to re-write the files that they turn out to overlap
-      budget.take(unbounded, _.nonEmpty).foreach(groups += group(_, overlaps = true))
+      Some(budget.take(unbounded)).filter(_.nonEmpty).foreach(groups += group(_, overlaps = true))
       // merge files that overlap, along with any small files that are next to each other
       val (overlapping, adjacent) = planSorted(bounded.map(f => f -> metadata(f).get.bounds.get))
       // note: taking the first files in each group ensures that they overlap, so that merging them makes progress
@@ -182,6 +182,8 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
       adjacent.foreach(g => budget.take(g, reduces, prioritize = false).foreach(groups += group(_)))
     }
     // split up large files, and remove deletes - these files are re-written by themselves
+    // note: load the metadata for any big files up front, so that it's read in parallel
+    target.foreach(t => readMetadata(inputs.filter(_.file.fileSizeInBytes() > t * MaxFileSizeRatio).map(_.file)))
     val rewrites = inputs.filter(f => isLarge(f) || f.deletes).filterNot(grouped.contains)
     groups ++= budget.take(rewrites).map(f => group(Seq(f)))
     groups.toSeq
@@ -380,11 +382,8 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     val tasks = plan.files.map { file =>
       plan.tasks.getOrElse(file.location(), throw new IllegalArgumentException(s"Compaction input was not planned: ${file.location()}"))
     }
-    // note: the sort is only declared per-writer, it can't be configured for the storage as a whole
-    val writeConf = (storage.conf - SimpleFeatureSchema.SortKey) ++
+    val writeConf = storage.writerConf(plan.partition, sort) ++
       ParquetFileSystemWriter.icebergBloomFilterConf(storage.table.properties()) ++
-      Map(SimpleFeatureSchema.PartitionKey -> plan.partition.toString) ++
-      sort.map(SimpleFeatureSchema.SortKey -> _) ++
       // note: we track the files that are written together, and the target size, so that we can tell if we've
       // already tried to split up or merge the files
       Map(SimpleFeatureSchema.CompactionKey -> UUID.randomUUID().toString) ++
@@ -430,7 +429,8 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
             }
             if (streams.lengthCompare(1) == 0) { streams.head } else { SortingSimpleFeatureIterator.merge(streams.toSeq, ordering) }
           } catch {
-            case NonFatal(e) => CloseQuietly(streams.toSeq).foreach(e.addSuppressed); throw e
+            // note: we want to clean up for any failure, including out of memory errors
+            case e: Throwable => CloseQuietly(streams.toSeq).foreach(e.addSuppressed); throw e
           }
       }
       WithClose(reader) { features =>

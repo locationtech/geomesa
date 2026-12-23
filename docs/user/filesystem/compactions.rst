@@ -38,7 +38,9 @@ partition can be compacted until nothing is pending:
 
 Each compaction will do the following, up to the max number of files:
 
-1. Merge files that are smaller than 75% of the target file size, if that will result in fewer files.
+1. Merge files that are smaller than 75% of the target file size, if that will result in fewer files. When sorting,
+   small files are only merged with the files that are next to them in the sort order, so that merging them does not
+   cause them to overlap any other files.
 2. When sorting, sort any files that are not sorted yet, and merge any files that overlap each other. Files that are
    not sorted yet are sorted by themselves, and are then merged with any files that they overlap in a subsequent
    compaction. Overlapping files are merged starting from the low end of the sort order, so it may take several

@@ -380,9 +380,7 @@ case class FileSystemStorage(
    * @return
    */
   private def newWriter(partition: Partition, transaction: TableTransaction, sort: Option[String]): FileSystemWriter = {
-    // note: the sort is only declared per-writer, it can't be configured for the storage as a whole
-    val conf = (this.conf - SimpleFeatureSchema.SortKey) ++ Map(SimpleFeatureSchema.PartitionKey -> partition.toString) ++
-      sort.map(SimpleFeatureSchema.SortKey -> _)
+    val conf = writerConf(partition, sort)
     transaction.opened()
 
     def newFileWriter(): FileSystemWriter = {
@@ -542,6 +540,19 @@ case class FileSystemStorage(
       Partition(schemesWithIndex.map { case (s, i) => s.getPartition(file.partition(), i) })
 
     override def partition(partition: Partition): PartitionData = partitionData(partition, table.spec())
+  }
+
+  /**
+   * Gets the configuration for writing a data file, including the file-level metadata
+   *
+   * @param partition partition that the file is in
+   * @param sort normalized sort order of the features being written, if any
+   * @return
+   */
+  private[core] def writerConf(partition: Partition, sort: Option[String]): Map[String, String] = {
+    // note: the sort is only declared per-writer, it can't be configured for the storage as a whole
+    (conf - SimpleFeatureSchema.SortKey) ++ Map(SimpleFeatureSchema.PartitionKey -> partition.toString) ++
+      sort.map(SimpleFeatureSchema.SortKey -> _)
   }
 
   private[core] def newFilePath(ext: String = "parquet"): String =
