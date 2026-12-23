@@ -140,8 +140,7 @@ class CassandraGeoMesaStats(
         WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
           while (reader.hasNext) {
             val feature = reader.next()
-            val slice = CassandraIndexAdapter.expires(feature).map(slices.slice(_, System.currentTimeMillis()))
-            stats.getOrElseUpdate(slice, create()).observe(feature)
+            stats.getOrElseUpdate(slices.stored(feature), create()).observe(feature)
           }
         }
         stats.map { case (slice, stat) => slice.fold("")(CassandraStatsSlices.suffix) -> stat }.toMap
@@ -570,8 +569,7 @@ class CassandraGeoMesaStats(
     }
 
     // note: use the expiration that is stored with the feature, which may be different from the current one
-    override def remove(sf: SimpleFeature): Unit =
-      tracked(CassandraIndexAdapter.expires(sf).map(slices.slice(_, System.currentTimeMillis()))).unobserve(sf)
+    override def remove(sf: SimpleFeature): Unit = tracked(slices.stored(sf)).unobserve(sf)
 
     override def flush(): Unit = {
       save()

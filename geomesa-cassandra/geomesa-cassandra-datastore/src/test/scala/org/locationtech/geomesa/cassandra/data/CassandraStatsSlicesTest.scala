@@ -8,17 +8,24 @@
 
 package org.locationtech.geomesa.cassandra.data
 
+import com.datastax.oss.driver.api.core.cql.Row
+import org.geotools.api.feature.simple.SimpleFeature
 import org.junit.runner.RunWith
+import org.locationtech.geomesa.cassandra.data.CassandraIndexAdapter.ExpirationToFeatures
+import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.TimedRow
 import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.Configs.FeatureExpiration
 import org.specs2.mutable.Specification
 import org.specs2.runner.JUnitRunner
 
-import java.util.Date
+import java.lang.reflect.{InvocationHandler, Method, Proxy}
+import java.util.{Date, Locale}
 
 @RunWith(classOf[JUnitRunner])
 class CassandraStatsSlicesTest extends Specification {
+
+  sequential // one of the tests changes the default locale
 
   private val now = 1798000000123L // 2026-12-23
   private val minute = 60000L
@@ -99,16 +106,57 @@ class CassandraStatsSlicesTest extends Specification {
       attribute.slice(feature(null), now) must beNone
 
       val ingest = slices("30 days")
+      ingest.slice(feature(null), now) must beSome(ingest.slice(now / 1000 * 1000 + 30 * day, now))
       val current = System.currentTimeMillis()
-      ingest.slice(feature(null)).map(_ * 1000) must beSome(beBetween(current + 30 * day, current + 32 * day))
+      ingest.slice(feature(null)).map(_ * 1000) must beSome(beBetween(current + 30 * day - 1000, current + 32 * day))
+    }
+
+    "use the same slice for features that are written and read" in {
+      // features that expire at midnight, which is the end of a slice
+      val midnight = (now / day + 10) * day
+      val noon = midnight - day / 2
+
+      // reads a feature with a time-to-live
+      def read(expiration: String, date: Long, time: Long, ttl: Int): SimpleFeature = {
+        val row = Proxy.newProxyInstance(classOf[Row].getClassLoader, Array(classOf[Row]), new InvocationHandler() {
+          override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = method.getName match {
+            case "isNull" => java.lang.Boolean.FALSE
+            case "getInt" => Int.box(ttl)
+            case m => throw new UnsupportedOperationException(m)
+          }
+        }).asInstanceOf[Row]
+        new ExpirationToFeatures(_ => ScalaSimpleFeature.create(sft(expiration), "0", "name0", new Date(date), "POINT(45 55)"))
+            .apply(TimedRow(row, time))
+      }
+
+      // the time-to-live is in whole seconds, so the fraction of the current second doesn't matter
+      foreach(Seq(0L, 1L, 250L, 999L)) { millis =>
+        val feature = read("30 days", now, noon + millis, 43200)
+        CassandraIndexAdapter.expires(feature) must beSome(midnight)
+        slices("30 days").stored(feature, noon + millis) must beSome(midnight / 1000)
+      }
+
+      // for attribute-based expiration, the result doesn't depend on when the feature was written or read
+      val attribute = slices("dtg(30 days)")
+      foreach(Seq(-10, -1, 0, 1, 10)) { drift =>
+        val feature = read("dtg(30 days)", midnight - 30 * day, noon, 43200 + drift)
+        attribute.stored(feature, noon) must beSome(midnight / 1000)
+        attribute.stored(feature, noon) mustEqual attribute.slice(feature, noon)
+      }
+      // but if the expiration was changed, the stored value is used
+      val changed = read("dtg(30 days)", midnight - 20 * day, noon, 43200)
+      attribute.slice(changed, noon) must beSome(midnight / 1000 + 10 * 86400)
+      attribute.stored(changed, noon) must beSome(midnight / 1000)
+      // features that never expire
+      attribute.stored(ScalaSimpleFeature.create(sft("dtg(30 days)"), "0", "name0", new Date(now), "POINT(45 55)")) must beNone
     }
 
     "encode slices in stat keys" in {
       val end = now / 1000 + 86400
       val key = s"stats-count${CassandraStatsSlices.suffix(end)}"
-      key mustEqual "stats-count#001798086400"
+      key mustEqual "stats-count:001798086400"
       CassandraStatsSlices.split(key) mustEqual (("stats-count", Some(end)))
-      foreach(Seq("stats-count", "stats-freq-name-2505", "stats-bounds-a#b", "stats-bounds-a#1")) { k =>
+      foreach(Seq("stats-count", "stats-freq-name-2505", "stats-bounds-a#b", "stats-bounds-a#001798086400")) { k =>
         CassandraStatsSlices.split(k) mustEqual ((k, None))
         CassandraStatsSlices.timeToLive(k, now) must beNone
       }
@@ -121,6 +169,23 @@ class CassandraStatsSlicesTest extends Specification {
           beSome(CassandraIndexAdapter.MaxTimeToLive)
     }
 
+    "encode slices independently of the default locale" in {
+      val end = now / 1000 + 86400
+      val default = Locale.getDefault(Locale.Category.FORMAT)
+      val key = try {
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ar-EG-u-nu-arab"))
+        "%d".format(1) mustNotEqual "1" // verify that the locale uses other digits
+        s"stats-count${CassandraStatsSlices.suffix(end)}"
+      } finally {
+        Locale.setDefault(Locale.Category.FORMAT, default)
+      }
+      key mustEqual "stats-count:001798086400"
+      CassandraStatsSlices.split(key) mustEqual (("stats-count", Some(end)))
+      CassandraStatsSlices.timeToLive(key, now) must beSome(86400)
+      val (from, to) = CassandraStatsSlices.range("stats-count", now)
+      (key >= from && key < to) must beTrue
+    }
+
     "select the live slices of a stat" in {
       val (start, end) = CassandraStatsSlices.range("stats-freq-name", now)
       def selected(key: String): Boolean = key >= start && key < end
@@ -129,7 +194,7 @@ class CassandraStatsSlicesTest extends Specification {
       // expired slices
       selected(s"stats-freq-name${CassandraStatsSlices.suffix(now / 1000 - 1)}") must beFalse
       // other stats, including the frequencies of the same attribute by time period
-      foreach(Seq("stats-freq-name", "stats-freq-name-2505", "stats-freq-name2", "stats-freq-names")) { k =>
+      foreach(Seq("stats-freq-name", "stats-freq-name-2505", "stats-freq-name2", "stats-freq-names", "stats-freq-name#1")) { k =>
         selected(k) must beFalse
         selected(k + CassandraStatsSlices.suffix(now / 1000 + 1)) mustEqual (k == "stats-freq-name")
       }

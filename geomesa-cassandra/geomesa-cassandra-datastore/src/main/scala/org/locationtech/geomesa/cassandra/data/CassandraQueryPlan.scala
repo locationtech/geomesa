@@ -9,11 +9,12 @@
 
 package org.locationtech.geomesa.cassandra.data
 
-import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement, Statement}
+import com.datastax.oss.driver.api.core.cql.{SimpleStatement, Statement}
 import org.geotools.api.feature.simple.SimpleFeature
 import org.geotools.api.filter.Filter
 import org.locationtech.geomesa.cassandra.data.CassandraIndexAdapter.{CassandraResultsToFeatures, ExpirationToFeatures}
 import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan
+import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.TimedRow
 import org.locationtech.geomesa.filter.FilterHelper
 import org.locationtech.geomesa.index.api.QueryPlan.{FeatureReducer, QueryStrategyPlan, ResultsToFeatures}
 import org.locationtech.geomesa.index.api.QueryStrategy
@@ -71,10 +72,10 @@ object CassandraQueryPlan {
     override def scan(): CloseableIterator[SimpleFeature] = {
       ds.interceptors.runGuards(strategy) // query guard hook - also handles full table scan checks
       val timeout = ds.config.queries.timeout.map(Timeout.apply)
-      val toFeatures: Row => SimpleFeature = {
+      val toFeatures: TimedRow => SimpleFeature = {
         val base = new CassandraResultsToFeatures(strategy.index, strategy.index.sft)
-        if (!CassandraIndexAdapter.includeExpiration(strategy.hints)) { base.apply } else {
-          new ExpirationToFeatures(base.apply)
+        if (CassandraIndexAdapter.includeExpiration(strategy.hints)) { new ExpirationToFeatures(base.apply) } else {
+          result => base.apply(result.row)
         }
       }
       val scanner = CassandraBatchScan(this, ds.session, ranges, numThreads, timeout).map(toFeatures)

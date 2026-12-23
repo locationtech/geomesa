@@ -8,40 +8,57 @@
 
 package org.locationtech.geomesa.cassandra.utils
 
-import com.datastax.oss.driver.api.core.`type`.DataType
-import com.datastax.oss.driver.api.core.`type`.codec.registry.CodecRegistry
-import com.datastax.oss.driver.api.core.{CqlIdentifier, CqlSession, ProtocolVersion}
-import com.datastax.oss.driver.api.core.cql.{ColumnDefinitions, Row, SimpleStatement}
-import com.datastax.oss.driver.api.core.detach.AttachmentPoint
+import com.datastax.oss.driver.api.core.CqlSession
+import com.datastax.oss.driver.api.core.cql.{ResultSet, Row, SimpleStatement}
 import org.locationtech.geomesa.cassandra.data.CassandraQueryPlan
+import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.{TimedRow, TimedRows}
 import org.locationtech.geomesa.index.utils.AbstractBatchScan
 import org.locationtech.geomesa.index.utils.ThreadManagement.{LowLevelScanner, ManagedScan, Timeout}
 import org.locationtech.geomesa.utils.collection.CloseableIterator
 
-import java.nio.ByteBuffer
-
 private class CassandraBatchScan(session: CqlSession, ranges: Seq[SimpleStatement], threads: Int, buffer: Int)
-    extends AbstractBatchScan[SimpleStatement, Row](ranges, threads, buffer, CassandraBatchScan.Sentinel) {
+    extends AbstractBatchScan[SimpleStatement, TimedRow](ranges, threads, buffer, CassandraBatchScan.Sentinel) {
 
-  override protected def scan(range: SimpleStatement): CloseableIterator[Row] =
-    CloseableIterator(session.execute(range).iterator())
+  override protected def scan(range: SimpleStatement): CloseableIterator[TimedRow] =
+    CloseableIterator(new TimedRows(session.execute(range)))
 }
 
 object CassandraBatchScan {
 
-  private val Sentinel: Row = new Row {
-    override def getColumnDefinitions: ColumnDefinitions = null
-    override def firstIndexOf(id: CqlIdentifier): Int = -1
-    override def getType(id: CqlIdentifier): DataType = null
-    override def firstIndexOf(name: String): Int = -1
-    override def getType(name: String): DataType = null
-    override def getBytesUnsafe(i: Int): ByteBuffer = null
-    override def size(): Int = 0
-    override def getType(i: Int): DataType = null
-    override def codecRegistry(): CodecRegistry = null
-    override def protocolVersion(): ProtocolVersion = ProtocolVersion.DEFAULT
-    override def isDetached: Boolean = true
-    override def attach(attachmentPoint: AttachmentPoint): Unit = ()
+  private val Sentinel: TimedRow = TimedRow(null, 0L)
+
+  /**
+   * A row, along with the time that it was read. Rows may be buffered before they are used, so this has to be tracked
+   * in order to interpret values that are relative to the current time, i.e. `ttl`
+   *
+   * @param row row
+   * @param time time right before the row was requested, in millis since the java epoch
+   */
+  case class TimedRow(row: Row, time: Long)
+
+  /**
+   * Tracks the time that each row was read
+   *
+   * @param execute executes the query
+   * @param clock current time, in millis since the java epoch
+   */
+  private[cassandra] class TimedRows(execute: => ResultSet, clock: () => Long = () => System.currentTimeMillis())
+      extends Iterator[TimedRow] {
+
+    // note: `time` has to be initialized before the query is executed
+    private var time = clock()
+    private val results = execute
+    private val rows = results.iterator()
+
+    override def hasNext: Boolean = {
+      // the driver requests the next page once all the rows in the current page have been consumed
+      if (results.getAvailableWithoutFetching == 0) {
+        time = clock()
+      }
+      rows.hasNext
+    }
+
+    override def next(): TimedRow = TimedRow(rows.next(), time)
   }
 
   def apply(
@@ -49,7 +66,7 @@ object CassandraBatchScan {
       session: CqlSession,
       ranges: Seq[SimpleStatement],
       threads: Int,
-      timeout: Option[Timeout]): CloseableIterator[Row] = {
+      timeout: Option[Timeout]): CloseableIterator[TimedRow] = {
     val scanner = new CassandraBatchScan(session, ranges, threads, 100000)
     timeout match {
       case None => scanner.start()
@@ -57,8 +74,8 @@ object CassandraBatchScan {
     }
   }
 
-  private class CassandraScanner(scanner: CassandraBatchScan) extends LowLevelScanner[Row] {
-    override def iterator: Iterator[Row] = scanner.start()
+  private class CassandraScanner(scanner: CassandraBatchScan) extends LowLevelScanner[TimedRow] {
+    override def iterator: Iterator[TimedRow] = scanner.start()
     override def close(): Unit = scanner.close()
   }
 }

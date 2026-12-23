@@ -23,6 +23,7 @@ import org.locationtech.geomesa.cassandra.data.CassandraIndexAdapter.CassandraIn
 import org.locationtech.geomesa.cassandra.data.CassandraQueryPlan.{EmptyPlan, StatementPlan}
 import org.locationtech.geomesa.cassandra.index.CassandraColumnMapper
 import org.locationtech.geomesa.cassandra.index.CassandraColumnMapper.{FeatureIdColumnName, SimpleFeatureColumnName}
+import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.TimedRow
 import org.locationtech.geomesa.features.SerializationOption
 import org.locationtech.geomesa.features.kryo.KryoFeatureSerializer
 import org.locationtech.geomesa.index.api.IndexAdapter.{BaseIndexWriter, RequiredVisibilityWriter}
@@ -172,7 +173,8 @@ object CassandraIndexAdapter extends LazyLogging {
 
   /**
    * Gets the time that a feature expires, as stored in Cassandra. Only available for features that were queried with
-   * the `IncludeExpiration` hint
+   * the `IncludeExpiration` hint. Cassandra tracks expiration in whole seconds, based on the clock of the server, so
+   * this may be off by a second or more if the feature was written or read across a tick, or if the clocks differ
    *
    * @param feature feature
    * @return expiration in millis since the java epoch, or None if the feature doesn't expire
@@ -309,11 +311,13 @@ object CassandraIndexAdapter extends LazyLogging {
    *
    * @param toFeatures converts rows to features
    */
-  class ExpirationToFeatures(toFeatures: Row => SimpleFeature) extends (Row => SimpleFeature) {
-    override def apply(result: Row): SimpleFeature = {
-      val feature = toFeatures(result)
-      if (!result.isNull(TimeToLiveColumnName)) {
-        val expires = System.currentTimeMillis() + result.getInt(TimeToLiveColumnName) * 1000L
+  class ExpirationToFeatures(toFeatures: Row => SimpleFeature) extends (TimedRow => SimpleFeature) {
+    override def apply(result: TimedRow): SimpleFeature = {
+      val feature = toFeatures(result.row)
+      if (!result.row.isNull(TimeToLiveColumnName)) {
+        // the time-to-live is relative to the current time in whole seconds, so drop the millis - otherwise, features
+        // would always seem to expire later than they do
+        val expires = (result.time / 1000 + result.row.getInt(TimeToLiveColumnName)) * 1000
         feature.getUserData.put(ExpirationKey, Long.box(expires))
       }
       feature

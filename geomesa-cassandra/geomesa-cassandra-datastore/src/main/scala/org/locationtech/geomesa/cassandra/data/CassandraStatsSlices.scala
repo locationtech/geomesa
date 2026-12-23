@@ -13,16 +13,17 @@ import org.locationtech.geomesa.index.metadata.TableBasedMetadata
 import org.locationtech.geomesa.utils.conf.FeatureExpiration
 import org.locationtech.geomesa.utils.conf.FeatureExpiration.{FeatureTimeExpiration, IngestTimeExpiration}
 
+import java.util.Locale
 import scala.concurrent.duration.Duration
 
 /**
  * Assigns features that expire to time slices, so that their stats can be stored in rows that expire along with them.
  *
- * Slices are based on the time that a feature expires, and are identified by their end, so a slice always expires at or
- * after the features in it. The slice of a feature may depend on the current time, which only affects how precisely
- * its stats expire: any slice that ends after the feature expires is valid, and slices of different lengths can be
- * combined. This also means that existing slices are still correct if the expiration of the schema is changed, as
- * existing features keep the time-to-live that they were written with.
+ * Slices are based on the time that a feature expires, and are identified by their end, so a slice expires at or after
+ * the features in it (apart from any rounding or clock differences). The slice of a feature may depend on the current
+ * time, which only affects how precisely its stats expire: any slice that ends after the feature expires is valid, and
+ * slices of different lengths can be combined. This also means that existing slices are still correct if the expiration
+ * of the schema is changed, as existing features keep the time-to-live that they were written with.
  *
  * @param expiration feature expiration
  * @param retention time-to-live of the features
@@ -32,8 +33,10 @@ class CassandraStatsSlices private [data] (expiration: FeatureExpiration, retent
 
   import CassandraStatsSlices._
 
+  private val retentionSeconds = ceilDiv(retention.toMillis, 1000)
+
   // length of the slices for features that expire within the configured retention
-  private val length = math.max(minLength, ceilDiv(ceilDiv(retention.toMillis, 1000), SliceCount))
+  private val length = math.max(minLength, ceilDiv(retentionSeconds, SliceCount))
 
   /**
    * Gets the slice for a feature that is being written
@@ -44,8 +47,34 @@ class CassandraStatsSlices private [data] (expiration: FeatureExpiration, retent
    *         case it isn't written
    */
   def slice(feature: SimpleFeature, now: Long = System.currentTimeMillis()): Option[Long] = {
-    val expires = expiration.expires(feature)
+    val expires = expiration match {
+      // calculate this in whole seconds, the same as cassandra does for the default time-to-live of a table
+      case _: IngestTimeExpiration => (now / 1000 + retentionSeconds) * 1000
+      case e => e.expires(feature)
+    }
     if (expires <= now) { None } else { Some(slice(expires, now)) }
+  }
+
+  /**
+   * Gets the slice for a feature that was read from Cassandra, based on the time-to-live that is stored with it. The
+   * feature must have been queried with the `IncludeExpiration` hint
+   *
+   * @param feature feature
+   * @param now current time, in millis since the java epoch
+   * @return end of the slice, in seconds since the java epoch, or None if the feature never expires
+   */
+  def stored(feature: SimpleFeature, now: Long = System.currentTimeMillis()): Option[Long] = {
+    CassandraIndexAdapter.expires(feature).map { stored =>
+      val expires = expiration match {
+        // the stored value may be off by a few seconds, which matters if features expire right at the end of a slice,
+        // e.g. for dates without a time. if it's close to the current expiration, then use the exact value instead
+        case e: FeatureTimeExpiration =>
+          val exact = e.expires(feature)
+          if (math.abs(exact - stored) <= ClockMargin * 1000) { exact } else { stored }
+        case _ => stored
+      }
+      slice(expires, now)
+    }
   }
 
   /**
@@ -78,13 +107,15 @@ object CassandraStatsSlices {
   // number of slices to divide the retention into
   private val SliceCount = 30
 
-  // cassandra versions before 5.0 can't store expiration dates after 2038-01-19, see CASSANDRA-14227. includes a
-  // margin of one minute, to account for differences between the client and server clocks
-  private val MaxExpirationDate = Int.MaxValue - 60L
+  // margin for differences between the client and server clocks, in seconds
+  private val ClockMargin = 60L
 
-  // separates a stat key from the end of its slice. this has to sort before any characters that are used in stat keys
-  // (i.e. letters, digits and '-'), so that the slices of a stat are contiguous
-  private val Separator = '#'
+  // cassandra versions before 5.0 can't store expiration dates after 2038-01-19, see CASSANDRA-14227
+  private val MaxExpirationDate = Int.MaxValue - ClockMargin
+
+  // separates a stat key from the end of its slice. stat keys contain attribute names, so this has to be a character
+  // that isn't allowed in them - see `SimpleFeatureSpecParser`
+  private val Separator = ':'
 
   // zero-padded so that slices are sorted by time
   private val SliceKey = s"^(.*)$Separator([0-9]{12})$$".r
@@ -110,7 +141,8 @@ object CassandraStatsSlices {
    * @param slice end of the slice, in seconds since the java epoch
    * @return
    */
-  def suffix(slice: Long): String = f"$Separator$slice%012d"
+  def suffix(slice: Long): String =
+    s"$Separator${"%012d".formatLocal(Locale.ROOT, slice)}" // note: the default locale may not use ascii digits
 
   /**
    * Splits a stat key into the key without a slice, and the slice
