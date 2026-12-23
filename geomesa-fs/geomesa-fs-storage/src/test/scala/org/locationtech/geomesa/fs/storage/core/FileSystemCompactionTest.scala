@@ -598,39 +598,18 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       WithClose(Files.walk(root))(_.iterator().asScala.map(_.toString).count(_.endsWith(".parquet"))) mustEqual 4
     }
 
-    "keep files sorted when compacting without a sort" in withStorage { storage =>
-      val sort = Some(ECQL.toExpression("name"))
-      appendSorted(storage, Seq.tabulate(10)(i => s"a$i"))
-      appendSorted(storage, Seq.tabulate(10)(i => s"a${i}b"))
-      // the files are merged based on their existing sort
+    "not keep files sorted when compacting without a sort" in withStorage { storage =>
+      appendSorted(storage, Seq("a", "c"))
+      appendSorted(storage, Seq("b", "d"))
+      foreach(storage.metadata.files().scan())(t => sortMetadata(storage, t.file().location()).get("geomesa.fs.sort") must beSome("name"))
       val plans = new FileSystemCompaction(storage, Partition.None, None, CompactionOptions()).plan()
-      plans.map(_.sort) mustEqual Seq(Some("name"))
-      plans.map(_.sorted) mustEqual Seq(true)
+      plans.map(_.files.length) mustEqual Seq(2)
       storage.metadata.compact(Partition.None).removed must haveLength(2)
       val merged = storage.metadata.files().scan().map(_.file())
       merged must haveLength(1)
-      sortMetadata(storage, merged.head.location()).get("geomesa.fs.sort") must beSome("name")
-      snapshotOrder(storage) mustEqual snapshotOrder(storage).sorted
-      // a file that is re-written by itself stays sorted
-      Metadata.set(storage.table, Metadata.TargetFileSize, merged.head.fileSizeInBytes().toString)
-      WithClose(storage.getUpdateWriter(ECQL.toFilter("name LIKE 'a1%' OR name LIKE 'a2%'"), 1)) { writer =>
-        while (writer.hasNext) {
-          writer.next()
-          writer.remove()
-        }
-      }
-      storage.metadata.compact(Partition.None).removed.map(_.location()) mustEqual Seq(merged.head.location())
-      val rewritten = storage.metadata.files().scan().map(_.file())
-      rewritten must haveLength(1)
-      sortMetadata(storage, rewritten.head.location()).get("geomesa.fs.sort") must beSome("name")
-      snapshotOrder(storage) must haveLength(16)
-      snapshotOrder(storage) mustEqual snapshotOrder(storage).sorted
-      // files that aren't all sorted the same way aren't sorted when they're merged
-      Metadata.set(storage.table, Metadata.TargetFileSize, (merged.head.fileSizeInBytes() * 10).toString)
-      append(storage, Seq("0" -> "A"))
-      new FileSystemCompaction(storage, Partition.None, storage.sizer.targetSize, CompactionOptions()).plan().map(_.sort) mustEqual Seq(None)
-      storage.metadata.compact(Partition.None).removed must haveLength(2)
-      sortMetadata(storage, storage.metadata.files().scan().head.file().location()) must beEmpty
+      // the files are just combined, so the result isn't marked as being sorted
+      sortMetadata(storage, merged.head.location()) must beEmpty
+      visible(storage, "A") mustEqual Set("a", "b", "c", "d")
     }
 
     "not keep merging small files that were already merged with the same target size" in withStorage { created =>
@@ -812,11 +791,6 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val files = WithClose(Files.walk(root))(_.iterator().asScala.map(_.toString).filter(_.endsWith(".parquet")).toList)
       files must haveLength(3)
       storage.metadata.compact(Partition.None, CompactionOptions(sort)) mustEqual CompactionResult(Seq.empty, Seq.empty, pending = false)
-      // the same applies when keeping the existing sort
-      Seq(Seq("h", "g"), Seq("i", "j")).foreach(appendSorted(storage, _))
-      storage.metadata.compact(Partition.None).removed must haveLength(3)
-      snapshotOrder(storage) mustEqual Seq("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
-      sortMetadata(storage, storage.metadata.files().scan().head.file().location()).get("geomesa.fs.sort") must beSome("name")
     }
 
     "sort features that have null sort values" in withStorage { storage =>

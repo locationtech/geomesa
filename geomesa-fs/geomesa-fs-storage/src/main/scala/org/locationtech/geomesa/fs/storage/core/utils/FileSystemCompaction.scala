@@ -48,6 +48,8 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
 
   private val sort = options.sortBy.map(SortMetadata.normalize(storage.sft, _))
   // note: we sort by the normalized expression, so that the sort is consistent with what's recorded in the file metadata
+  private val sortExpression = sort.map(SortMetadata.expression)
+  private val ordering = sortExpression.map(new ExpressionOrdering(_))
 
   def compact(): CompactionResult = {
     val plans = ArrayBuffer.empty[Plan]
@@ -87,7 +89,7 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     val pending = plans.zip(outputs).exists { case (plan, output) =>
       val in = plan.files.length
       val out = output.paths.length
-      out < in || (in == 1 && out > 1) || plan.overlaps || (plan.sort.isDefined && !plan.sorted) ||
+      out < in || (in == 1 && out > 1) || plan.overlaps || (sort.isDefined && !plan.sorted) ||
           plan.files.exists(f => plan.tasks.get(f.location()).exists(hasDeletes))
     }
     CompactionResult(plans.flatMap(_.files).toSeq, added, pending)
@@ -120,13 +122,13 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
           Input(task, hasDeletes(task), dataTime)
         }.toList
       }
-      plan(inputs).map { case Group(files, unsorted, overlaps, sort) =>
+      plan(inputs).map { case Group(files, unsorted, overlaps) =>
         val schemaId = storage.table.schema().schemaId()
         val tasks = files.map(f => f.file.location() -> f.task).toMap
         val times = files.map(_.dataTime)
         val dataTime = if (times.forall(_.isDefined)) { Some(times.flatten.max) } else { None }
         Plan(snapshot.snapshotId(), schemaId, storage.table.spec().specId(), partition, files.map(_.file),
-          unsorted.map(_.file.location()).toSet, overlaps, tasks, dataTime, sort)
+          unsorted.map(_.file.location()).toSet, overlaps, tasks, dataTime)
       }
     }
   }
@@ -158,20 +160,7 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     def isSorted(f: Input): Boolean = sort.forall(s => metadata(f).exists(_.sortedBy(s)))
     // files that are sorted, but that we don't have any bounds for, are merged along with the unsorted files
     val (unbounded, bounded) = inputs.partition(f => sort.isDefined && (!isSorted(f) || metadata(f).forall(_.bounds.isEmpty)))
-    def group(files: Seq[Input], overlaps: Boolean = false): Group = {
-      sort match {
-        case Some(_) => Group(files, files.filterNot(isSorted), overlaps, sort)
-        case None =>
-          // we're not sorting, but if the files are all already sorted the same way, then we keep them sorted
-          val sorts = readMetadata(files.map(_.file)).map(_.sort.flatMap(_.normalized))
-          val existing = Some(sorts.flatten.distinct).filter(s => s.lengthCompare(1) == 0 && sorts.forall(_.isDefined)).map(_.head)
-          // note: make sure that the sort is still valid for the feature type
-          existing.filter(s => Try(SortMetadata.normalize(storage.sft, SortMetadata.expression(s))).isSuccess) match {
-            case None => Group(files, files, overlaps, None)
-            case s => Group(files, Seq.empty, overlaps, s)
-          }
-      }
-    }
+    def group(files: Seq[Input], overlaps: Boolean = false): Group = Group(files, files.filterNot(isSorted), overlaps)
 
     val small = inputs.filter(isSmall)
     if (active || sort.isEmpty) {
@@ -395,14 +384,11 @@ class FileSystemCompaction(storage: FileSystemStorage, partition: Partition, tar
     val writeConf = (storage.conf - SimpleFeatureSchema.SortKey) ++
       ParquetFileSystemWriter.icebergBloomFilterConf(storage.table.properties()) ++
       Map(SimpleFeatureSchema.PartitionKey -> plan.partition.toString) ++
-      plan.sort.map(SimpleFeatureSchema.SortKey -> _) ++
+      sort.map(SimpleFeatureSchema.SortKey -> _) ++
       // note: we track the files that are written together, and the target size, so that we can tell if we've
       // already tried to split up or merge the files
       Map(SimpleFeatureSchema.CompactionKey -> UUID.randomUUID().toString) ++
       target.map(t => SimpleFeatureSchema.CompactionSizeKey -> t.toString)
-    // note: we sort by the normalized expression, so that the sort is consistent with what's recorded in the file metadata
-    val sortExpression = plan.sort.map(SortMetadata.expression)
-    val ordering = sortExpression.map(new ExpressionOrdering(_))
     val estimator = target.map(storage.sizer.estimator)
     var writer: ParquetFileSystemWriter = null
     var rows = 0L
@@ -553,7 +539,6 @@ private[core] object FileSystemCompaction {
    * @param overlaps true if the files are being merged because they overlap each other
    * @param tasks scan tasks for reading the files, keyed by file location
    * @param dataTime when the data in the files was originally added, if known
-   * @param sort the sort for the compacted files, if any, as normalized ECQL
    */
   case class Plan(
       snapshotId: Long,
@@ -564,8 +549,7 @@ private[core] object FileSystemCompaction {
       unsorted: Set[String] = Set.empty,
       overlaps: Boolean = false,
       tasks: Map[String, FileScanTask] = Map.empty,
-      dataTime: Option[Long] = None,
-      sort: Option[String] = None) {
+      dataTime: Option[Long] = None) {
 
     /**
      * Are the files all already sorted by the compaction sort order
@@ -594,9 +578,8 @@ private[core] object FileSystemCompaction {
    * @param files files
    * @param unsorted the files that are not already sorted by the compaction sort order
    * @param overlaps true if the files are being merged because they overlap each other
-   * @param sort the sort for the compacted files, if any, as normalized ECQL
    */
-  private case class Group(files: Seq[Input], unsorted: Seq[Input], overlaps: Boolean, sort: Option[String])
+  private case class Group(files: Seq[Input], unsorted: Seq[Input], overlaps: Boolean)
 
   /**
    * File-level metadata that is used for planning compactions

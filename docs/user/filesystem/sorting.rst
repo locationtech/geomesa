@@ -83,9 +83,9 @@ maximum heap size. Note that the threshold applies to each partition that is bei
 The type and bounds are omitted if all of the sort values in the file are null. The sort expression must be able to be
 represented as ECQL.
 
-If a partition is compacted without a sort expression, then any files that are already sorted will stay sorted: files
-that are all sorted the same way are merged based on that sort, and a file that is re-written by itself keeps its sort.
-Files that are not all sorted the same way are merged without any sort.
+If a partition is compacted without a sort expression, then any existing sort is not considered. Files that are
+re-written will no longer be marked as sorted, and will have to be sorted again if the partition is subsequently compacted
+with a sort expression. To keep a partition sorted, always compact it with the same sort expression.
 
 When files are compacted with a sort expression, the file metadata is used to avoid unnecessary work. Files that are already
 sorted by the same expression are merged, instead of being fully sorted, and files that do not overlap any other files
