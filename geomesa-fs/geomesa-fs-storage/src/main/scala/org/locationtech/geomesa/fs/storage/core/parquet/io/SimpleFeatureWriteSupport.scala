@@ -56,16 +56,17 @@ class SimpleFeatureWriteSupport extends WriteSupport[SimpleFeature] {
     val schema = SimpleFeatureParquetSchema.apply(conf).getOrElse {
       throw new IllegalArgumentException("Could not extract SimpleFeatureType from write context")
     }
-    init(schema, Option(conf.get(SimpleFeatureSchema.PartitionKey)), Option(conf.get(SimpleFeatureSchema.SortKey)))
+    val fileKeys = Seq(SimpleFeatureSchema.PartitionKey, SimpleFeatureSchema.CompactionKey, SimpleFeatureSchema.CompactionSizeKey)
+    init(schema, fileKeys.flatMap(k => Option(conf.get(k)).map(k -> _)), Option(conf.get(SimpleFeatureSchema.SortKey)))
   }
 
-  private def init(schema: SimpleFeatureParquetSchema, partition: Option[String], sort: Option[String]): WriteContext = {
+  private def init(schema: SimpleFeatureParquetSchema, fileMetadata: Seq[(String, String)], sort: Option[String]): WriteContext = {
     this.writer = new SimpleFeatureWriteSupport.SimpleFeatureWriter(schema)
     this.geoParquetObserver = new GeoParquetObserver(schema)
     this.baseMetadata = new java.util.HashMap[String, String](schema.metadata)
     this.baseMetadata.remove(VisibilityMetadata.MetadataKey)
-    // note: the partition and sort describe the features being written, they're not part of the schema
-    partition.foreach(this.baseMetadata.put(SimpleFeatureSchema.PartitionKey, _))
+    // note: the partition, sort, etc describe the file being written, they're not part of the schema
+    fileMetadata.foreach { case (k, v) => this.baseMetadata.put(k, v) }
     this.sortObserver = sort.map(new SortObserver(_))
     val visibility = schema.messageType.getFields.get(schema.messageType.getFieldIndex(SimpleFeatureSchema.VisibilitiesField))
     this.visibilityMetadata = new VisibilityMetadata(Option(visibility.getId).map(_.intValue()).getOrElse(-1))

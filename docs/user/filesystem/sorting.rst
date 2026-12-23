@@ -11,7 +11,7 @@ Sorting is based on an ECQL expression, which must evaluate to a string, number,
 and can only reference attributes that are in the schema.
 
 Features are sorted in ascending order, with null values last. Strings are sorted by Unicode code point, which is the
-same as sorting by their UTF-8 bytes, and byte arrays are sorted as unsigned bytes. Files that are written in sorted order
+same as sorting by their UTF-8 bytes, and byte arrays and UUIDs are sorted as unsigned bytes. Files that are written in sorted order
 by another process must use the same order - for example, this corresponds to ``ORDER BY ... NULLS LAST`` in PostgreSQL,
 using the ``"C"`` collation for text. This is the order used when exporting from the :ref:`fsds_staging`.
 

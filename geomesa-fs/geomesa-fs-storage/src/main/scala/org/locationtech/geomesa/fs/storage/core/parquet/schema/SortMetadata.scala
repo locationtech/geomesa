@@ -63,9 +63,9 @@ object SortMetadata {
   /**
    * Ordering for the values of a sort expression. Values must be comparable, or byte arrays, and all of the same type.
    *
-   * Nulls are sorted last, and strings are sorted by code point (which is the same as sorting by their UTF-8 bytes),
-   * instead of by char. This matches the order used by parquet and iceberg for string statistics, and by the
-   * staging store when exporting features (i.e. postgres with a "C" collation, and nulls last).
+   * Nulls are sorted last, strings are sorted by code point (which is the same as sorting by their UTF-8 bytes)
+   * instead of by char, and UUIDs are sorted by their bytes. This matches the order used by parquet and iceberg for
+   * statistics, and by the staging store when exporting features (i.e. postgres with a "C" collation, and nulls last).
    */
   object SortValueOrdering extends Ordering[AnyRef] {
 
@@ -77,11 +77,18 @@ object SortMetadata {
       } else {
         x match {
           case s: String => compareCodePoints(s, y.asInstanceOf[String])
+          case u: UUID => compareUnsigned(u, y.asInstanceOf[UUID])
           case b: Array[Byte] => ByteArrays.ByteOrdering.compare(b, y.asInstanceOf[Array[Byte]])
           case c: Comparable[AnyRef @unchecked] => c.compareTo(y)
           case _ => throw new IllegalArgumentException(s"Sort value is not a comparable type: ${x.getClass.getName}")
         }
       }
+    }
+
+    // note: uuids are compared as signed longs by default, instead of by their bytes
+    private def compareUnsigned(x: UUID, y: UUID): Int = {
+      val c = java.lang.Long.compareUnsigned(x.getMostSignificantBits, y.getMostSignificantBits)
+      if (c != 0) { c } else { java.lang.Long.compareUnsigned(x.getLeastSignificantBits, y.getLeastSignificantBits) }
     }
 
     private def compareCodePoints(x: String, y: String): Int = {

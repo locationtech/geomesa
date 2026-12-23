@@ -55,6 +55,11 @@ A file that has nothing to be merged with is only re-written if that would sort 
 features that are over the delete threshold. Once a partition has been fully compacted, further compactions will not do
 anything until the partition changes.
 
+Files that are written by a compaction record an identifier for the files that were written together, and the target file
+size that was used, in their Parquet file metadata, under the keys ``geomesa.fs.compaction`` and
+``geomesa.fs.compaction.target-size``. This is used to avoid repeatedly re-writing files that could not be merged or split
+any further.
+
 Compacting Partitions That Are Being Written To
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

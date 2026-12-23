@@ -85,8 +85,9 @@ case class FileSystemStorage(
   val sizer: FileSize = new FileSize(table)
   val metadata: DataFiles = new FsDataFiles()
 
-  // cache of file-level sort metadata, by file location - note that files are immutable, so entries don't go stale
-  private[core] lazy val sortMetadata: Cache[String, Option[SortMetadata]] = Caffeine.newBuilder().maximumSize(10000).build()
+  // cache of file-level metadata used for compactions, by file location - note that files are immutable, so entries don't go stale
+  private[core] lazy val fileMetadata: Cache[String, FileSystemCompaction.FileMetadata] =
+    Caffeine.newBuilder().maximumSize(10000).build()
 
   // common metrics tags for this storage instance
   val tags: Tags =

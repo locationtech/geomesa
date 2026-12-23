@@ -24,6 +24,9 @@ object SimpleFeatureSchema {
   val SortMinKey            = "geomesa.fs.sort.min"
   val SortMaxKey            = "geomesa.fs.sort.max"
   val SortNullsKey          = "geomesa.fs.sort.nulls"
+  // identifies the files that were written together by a compaction, and the target file size that was used
+  val CompactionKey         = "geomesa.fs.compaction"
+  val CompactionSizeKey     = "geomesa.fs.compaction.target-size"
   // serialized iceberg name mapping, used to stamp iceberg field ids onto written parquet files
   val IcebergNameMappingKey = "geomesa.iceberg.name.mapping"
 }

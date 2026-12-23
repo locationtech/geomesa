@@ -26,7 +26,7 @@ import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.fs.storage.core.fs.LocalObjectStore
 import org.locationtech.geomesa.fs.storage.core.iceberg.{IcebergCatalog, IcebergParquetScan, SimpleFeatureIcebergSchema}
 import org.locationtech.geomesa.fs.storage.core.parquet.io.ParquetFileSystemWriter
-import org.locationtech.geomesa.fs.storage.core.parquet.schema.VisibilityMetadata
+import org.locationtech.geomesa.fs.storage.core.parquet.schema.{SortMetadata, VisibilityMetadata}
 import org.locationtech.geomesa.fs.storage.core.schema.SimpleFeatureSchema
 import org.locationtech.geomesa.fs.storage.core.schemes.PartitionSchemeFactory
 import org.locationtech.geomesa.fs.storage.core.utils.FileSize
@@ -139,6 +139,13 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
   private def sortMetadata(storage: FileSystemStorage, file: String): Map[String, String] = {
     WithClose(ParquetFileReader.open(new LocalInputFile(Paths.get(java.net.URI.create(file))))) { reader =>
       reader.getFooter.getFileMetaData.getKeyValueMetaData.asScala.filter(_._1.startsWith("geomesa.fs.sort")).toMap
+    }
+  }
+
+  // the files that were written together by a compaction, and the target size
+  private def compactionMetadata(storage: FileSystemStorage, file: String): Map[String, String] = {
+    WithClose(ParquetFileReader.open(new LocalInputFile(Paths.get(java.net.URI.create(file))))) { reader =>
+      reader.getFooter.getFileMetaData.getKeyValueMetaData.asScala.filter(_._1.startsWith("geomesa.fs.compaction")).toMap
     }
   }
 
@@ -523,9 +530,12 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       plan(sort) must containTheSameElementsAs(Seq(before, Seq(overlapping, contained), Seq(second)))
       plan(None) mustEqual Seq(Seq(second))
 
-      new FileSystemCompaction(storage, Partition.None, target, CompactionOptions(sort)).compact()
+      val result = new FileSystemCompaction(storage, Partition.None, target, CompactionOptions(sort)).compact()
       val files = storage.metadata.files().scan().map(_.file().location())
       files must contain(first, third)
+      // each group of files is tracked separately, so that we don't treat files from different groups as already merged
+      result.added.flatMap(f => compactionMetadata(storage, f.location()).get("geomesa.fs.compaction")).distinct must haveLength(3)
+      compactionMetadata(storage, first) must beEmpty
       foreach(before ++ Seq(second, overlapping, contained))(file => files must not(contain(file)))
       visible(storage, "A") mustEqual Set("0", "1", "2", "3", "a", "b", "d", "e", "f", "g", "h")
       foreach(files) { file =>
@@ -564,6 +574,10 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       // note: a char from U+E000 to U+FFFF sorts after a surrogate pair, but its code point sorts before it
       val names = Seq("a", "a\uE000", "a\uD83D\uDE00", "b")
       names.sorted must not(beEqualTo(names))
+      // uuids are also sorted by their bytes, instead of as signed numbers
+      val uuids = Seq("7fffffff-ffff-ffff-ffff-ffffffffffff", "80000000-0000-0000-0000-000000000000").map(java.util.UUID.fromString)
+      uuids.head.compareTo(uuids.last) must beGreaterThan(0)
+      SortMetadata.SortValueOrdering.compare(uuids.head, uuids.last) must beLessThan(0)
       WithClose(storage.getWriter(Partition.None)) { writer =>
         names.reverse.zipWithIndex.foreach { case (name, i) => writer.write(ScalaSimpleFeature.create(storage.sft, s"$i", name, "POINT (1 1)")) }
       }
@@ -854,7 +868,11 @@ class FileSystemCompactionTest extends SpecificationWithJUnit {
       val result = storage.metadata.compact(Partition.None)
       result.removed must haveLength(1)
       result.pending must beFalse
-      storage.table.currentSnapshot().summary().get("geomesa.compaction.target-size") mustEqual (file.fileSizeInBytes() / 2).toString
+      // the target size is tracked in the files that were written
+      foreach(result.added) { added =>
+        compactionMetadata(storage, added.location()).get("geomesa.fs.compaction.target-size") must beSome((file.fileSizeInBytes() / 2).toString)
+      }
+      result.added.flatMap(f => compactionMetadata(storage, f.location()).get("geomesa.fs.compaction")).distinct must haveLength(1)
       // the files are still too big, as they're mostly overhead, but we already tried to split them
       val snapshot = storage.table.currentSnapshot().snapshotId()
       foreach(storage.metadata.files().scan())(_.file().fileSizeInBytes() must beGreaterThan((file.fileSizeInBytes() * 0.9).toLong))

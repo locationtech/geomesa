@@ -86,7 +86,9 @@ class FsCompactCommand extends FsDataStoreCommand with LazyLogging {
                   pending.incrementAndGet()
                 }
               } catch {
-                case NonFatal(e) =>
+                // note: we track any failure, including out of memory errors, as otherwise it would be
+                // swallowed by the executor, and the command would appear to succeed
+                case e: Throwable =>
                   failure.compareAndSet(null, e)
                   logger.error(s"Error processing partition '$p':", e)
               } finally {
