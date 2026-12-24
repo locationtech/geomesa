@@ -9,7 +9,6 @@
 package org.locationtech.geomesa.cassandra.data
 
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
-import org.locationtech.geomesa.index.metadata.TableBasedMetadata
 import org.locationtech.geomesa.utils.conf.FeatureExpiration
 import org.locationtech.geomesa.utils.conf.FeatureExpiration.{FeatureTimeExpiration, IngestTimeExpiration}
 
@@ -57,7 +56,13 @@ class CassandraStatsSlices private [data] (expiration: FeatureExpiration, retent
 
   /**
    * Gets the slice for a feature that was read from Cassandra, based on the time-to-live that is stored with it. The
-   * feature must have been queried with the `IncludeExpiration` hint
+   * feature must have been queried with the `IncludeExpiration` hint.
+   *
+   * The stored value may be off by a few seconds, which matters for features that expire right at the end of a slice,
+   * e.g. if their dates don't have a time. If it matches the current expiration of the schema, apart from that, then
+   * the exact value is used instead. Otherwise, the expiration of the schema was changed after the feature was
+   * written, and only the stored value is right. A change of a few seconds can't be told apart, but then the stats
+   * of a feature still don't expire more than a few seconds before the feature does
    *
    * @param feature feature
    * @param now current time, in millis since the java epoch
@@ -66,11 +71,9 @@ class CassandraStatsSlices private [data] (expiration: FeatureExpiration, retent
   def stored(feature: SimpleFeature, now: Long = System.currentTimeMillis()): Option[Long] = {
     CassandraIndexAdapter.expires(feature).map { stored =>
       val expires = expiration match {
-        // the stored value may be off by a few seconds, which matters if features expire right at the end of a slice,
-        // e.g. for dates without a time. if it's close to the current expiration, then use the exact value instead
         case e: FeatureTimeExpiration =>
           val exact = e.expires(feature)
-          if (math.abs(exact - stored) <= ClockMargin * 1000) { exact } else { stored }
+          if (math.abs(exact - stored) <= StoredMargin * 1000) { exact } else { stored }
         case _ => stored
       }
       slice(expires, now)
@@ -107,8 +110,23 @@ object CassandraStatsSlices {
   // number of slices to divide the retention into
   private val SliceCount = 30
 
+  /**
+   * Minimum slice length, in seconds. Stats are read through the metadata cache, which has the same expiry by default,
+   * so shorter slices wouldn't make them much more precise, but would leave more expired rows in the table.
+   *
+   * Note that this can't depend on client settings (e.g. the configured expiry of the metadata cache). The length
+   * determines the row that a feature is counted in, so it has to be the same for every client that adds or removes it
+   */
+  val MinLength: Long = 600L
+
   // margin for differences between the client and server clocks, in seconds
   private val ClockMargin = 60L
+
+  // max difference between the exact expiration of a feature and the one that is stored with it, in seconds. it's
+  // caused by rounding (up to a second) and by the duration of the request (up to 2 seconds, the default timeout), both
+  // when the feature is written and when it's read, which partly cancel out. this should be as short as possible, as a
+  // smaller change to the expiration of the schema can't be detected - see `stored`
+  private val StoredMargin = 5L
 
   // cassandra versions before 5.0 can't store expiration dates after 2038-01-19, see CASSANDRA-14227
   private val MaxExpirationDate = Int.MaxValue - ClockMargin
@@ -124,11 +142,10 @@ object CassandraStatsSlices {
    * Gets the slices for a schema, if its features expire
    *
    * @param sft simple feature type
+   * @param minLength minimum slice length, in seconds - only intended to be changed for testing
    * @return
    */
-  def apply(sft: SimpleFeatureType): Option[CassandraStatsSlices] = {
-    // stats are read through the metadata cache, so shorter slices wouldn't make them more precise
-    val minLength = math.max(1L, ceilDiv(TableBasedMetadata.Expiry.toDuration.get.toMillis, 1000))
+  def apply(sft: SimpleFeatureType, minLength: Long = MinLength): Option[CassandraStatsSlices] = {
     sft.getFeatureExpiration.collect {
       case e: IngestTimeExpiration  => new CassandraStatsSlices(e, e.ttl, minLength)
       case e: FeatureTimeExpiration => new CassandraStatsSlices(e, e.ttl, minLength)

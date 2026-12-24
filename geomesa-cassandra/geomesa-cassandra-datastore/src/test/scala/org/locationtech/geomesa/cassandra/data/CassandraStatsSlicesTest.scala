@@ -14,6 +14,7 @@ import org.junit.runner.RunWith
 import org.locationtech.geomesa.cassandra.data.CassandraIndexAdapter.ExpirationToFeatures
 import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.TimedRow
 import org.locationtech.geomesa.features.ScalaSimpleFeature
+import org.locationtech.geomesa.index.metadata.TableBasedMetadata
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes.Configs.FeatureExpiration
 import org.specs2.mutable.Specification
@@ -38,6 +39,19 @@ class CassandraStatsSlicesTest extends Specification {
 
   private def sft(expiration: String) =
     SimpleFeatureTypes.createType("test", s"name:String,dtg:Date,*geom:Point:srid=4326;$FeatureExpiration='$expiration'")
+
+  // reads a feature with a time-to-live
+  private def read(expiration: String, date: Long, time: Long, ttl: Int): SimpleFeature = {
+    val row = Proxy.newProxyInstance(classOf[Row].getClassLoader, Array(classOf[Row]), new InvocationHandler() {
+      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = method.getName match {
+        case "isNull" => java.lang.Boolean.FALSE
+        case "getInt" => Int.box(ttl)
+        case m => throw new UnsupportedOperationException(m)
+      }
+    }).asInstanceOf[Row]
+    new ExpirationToFeatures(_ => ScalaSimpleFeature.create(sft(expiration), "0", "name0", new Date(date), "POINT(45 55)"))
+        .apply(TimedRow(row, time))
+  }
 
   "CassandraStatsSlices" should {
 
@@ -80,10 +94,23 @@ class CassandraStatsSlicesTest extends Specification {
           beLessThanOrEqualTo(31)
     }
 
-    "not use slices shorter than the metadata cache expiry" in {
+    "not use slices shorter than 10 minutes" in {
       val s = slices("1 hour")
       Iterator.range(0, 3600).map(i => s.slice(now + i * 1000L, now)).toSet.size must beLessThanOrEqualTo(7)
       foreach(0 until 60)(i => s.slice(now + i * minute, now) % 600 mustEqual 0L)
+    }
+
+    "use slices that don't depend on the metadata cache expiry of the client" in {
+      val times = Seq.tabulate(60)(i => now + i * minute)
+      foreach(Seq("1 hour", "dtg(1 hour)", "30 days")) { expiration =>
+        val expected = times.map(slices(expiration).slice(_, now))
+        foreach(Seq("1 second", "1 minute", "2 hours")) { expiry =>
+          TableBasedMetadata.Expiry.threadLocalValue.set(expiry)
+          try { times.map(slices(expiration).slice(_, now)) mustEqual expected } finally {
+            TableBasedMetadata.Expiry.threadLocalValue.remove()
+          }
+        }
+      }
     }
 
     "not extend slices past the max expiration date" in {
@@ -116,19 +143,6 @@ class CassandraStatsSlicesTest extends Specification {
       val midnight = (now / day + 10) * day
       val noon = midnight - day / 2
 
-      // reads a feature with a time-to-live
-      def read(expiration: String, date: Long, time: Long, ttl: Int): SimpleFeature = {
-        val row = Proxy.newProxyInstance(classOf[Row].getClassLoader, Array(classOf[Row]), new InvocationHandler() {
-          override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = method.getName match {
-            case "isNull" => java.lang.Boolean.FALSE
-            case "getInt" => Int.box(ttl)
-            case m => throw new UnsupportedOperationException(m)
-          }
-        }).asInstanceOf[Row]
-        new ExpirationToFeatures(_ => ScalaSimpleFeature.create(sft(expiration), "0", "name0", new Date(date), "POINT(45 55)"))
-            .apply(TimedRow(row, time))
-      }
-
       // the time-to-live is in whole seconds, so the fraction of the current second doesn't matter
       foreach(Seq(0L, 1L, 250L, 999L)) { millis =>
         val feature = read("30 days", now, noon + millis, 43200)
@@ -138,7 +152,7 @@ class CassandraStatsSlicesTest extends Specification {
 
       // for attribute-based expiration, the result doesn't depend on when the feature was written or read
       val attribute = slices("dtg(30 days)")
-      foreach(Seq(-10, -1, 0, 1, 10)) { drift =>
+      foreach(Seq(-5, -1, 0, 1, 5)) { drift =>
         val feature = read("dtg(30 days)", midnight - 30 * day, noon, 43200 + drift)
         attribute.stored(feature, noon) must beSome(midnight / 1000)
         attribute.stored(feature, noon) mustEqual attribute.slice(feature, noon)
@@ -149,6 +163,32 @@ class CassandraStatsSlicesTest extends Specification {
       attribute.stored(changed, noon) must beSome(midnight / 1000)
       // features that never expire
       attribute.stored(ScalaSimpleFeature.create(sft("dtg(30 days)"), "0", "name0", new Date(now), "POINT(45 55)")) must beNone
+    }
+
+    "use the stored expiration if the expiration of the schema was changed" in {
+      // the end of a 10 minute slice, as an offset in seconds
+      val end = (now / (10 * minute) + 1) * 600
+      def at(seconds: Long): Long = (end + seconds) * 1000
+
+      val s = slices("dtg(60 seconds)")
+
+      // written with a retention of 90 seconds, so it expires 30 seconds after the end of the slice. with the current
+      // retention, it would expire at the end of the slice. it's read right before and after that
+      foreach(Seq(-60, -5, -1, 0, 1, 5, 29)) { time =>
+        val feature = read("dtg(60 seconds)", at(-60), at(time), 30 - time)
+        CassandraIndexAdapter.expires(feature) must beSome(at(30))
+        s.stored(feature, at(time)) must beSome(end + 600)
+      }
+      // written with a retention of 30 seconds, so it expires at the end of the slice
+      s.stored(read("dtg(60 seconds)", at(-30), at(-10), 10), at(-10)) must beSome(end)
+
+      // whatever the retention was, the stats of a feature never expire more than 5 seconds before it does
+      foreach(Seq(-3600, -60, -30, -10, -6, -5, -1, 0, 1, 5, 6, 10, 30, 60, 3600)) { change =>
+        foreach(-70 to 70) { expires =>
+          val feature = read("dtg(60 seconds)", at(expires + change - 60), at(-100), expires + 100)
+          s.stored(feature, at(-100)) must beSome(beGreaterThanOrEqualTo(end + expires - 5))
+        }
+      }
     }
 
     "encode slices in stat keys" in {

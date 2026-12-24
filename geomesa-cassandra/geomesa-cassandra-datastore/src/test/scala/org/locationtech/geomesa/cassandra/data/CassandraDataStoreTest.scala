@@ -1053,7 +1053,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
 
       withMetadataExpiry("1 second") {
-        val (store, _) = interceptedStore("test_stats_ttl")
+        val (store, _) = interceptedStore("test_stats_ttl", minSliceLength = 1)
         def ids(): Seq[String] =
           CloseableIterator(store.getFeatureReader(new Query(typeName), Transaction.AUTO_COMMIT)).toList.map(_.getID)
         try {
@@ -1128,7 +1128,7 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
       val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
 
       withMetadataExpiry("1 second") {
-        val (store, _) = interceptedStore("test_stats_ingest_ttl")
+        val (store, _) = interceptedStore("test_stats_ingest_ttl", minSliceLength = 1)
         try {
           foreach(Seq("testingestttl" -> "8 seconds", "testattributettl" -> "dtg(8 seconds)")) { case (typeName, expiry) =>
             store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='$expiry'"))
@@ -1337,6 +1337,89 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         val delete = s"DELETE FROM ${store.stats.metadata.catalog} WHERE sft = ? AND key = ?"
         ds.session.execute(SimpleStatement.newInstance(delete, typeName, slices.head))
         storedCount(store, typeName) must beSome(2L)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "store stats for the time that features expire, after changing the expiration of a schema" in {
+      import SimpleFeatureTypes.Configs.FeatureExpiration
+
+      val typeName = "testslicechange"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+
+      val (store, _) = interceptedStore("test_stats_slice_change", minSliceLength = 10)
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(60 seconds)'"))
+        var sft = store.getSchema(typeName)
+        // the end of a 10 second slice, 20 to 30 seconds from now. the features expire in the middle of the slice, so
+        // that any rounding doesn't matter
+        val end = (System.currentTimeMillis() / 10000 + 3) * 10
+        val date = new java.util.Date((end - 5 - 60) * 1000)
+        writeFeatures(store, sft, testFeatures(sft, 0 until 3).map { f => f.setAttribute("dtg", date); f })
+        // the features would already have expired with the new expiration
+        val update = SimpleFeatureTypes.mutable(sft)
+        update.getUserData.put(FeatureExpiration, "dtg(10 seconds)")
+        store.updateSchema(typeName, update)
+        sft = store.getSchema(typeName)
+
+        val slice = CountKey + CassandraStatsSlices.suffix(end)
+        def counts: Seq[(String, Option[Long])] =
+          statKeys(store, typeName).filter(_.startsWith(CountKey)).sorted.map(k => k -> storedRowCount(store, typeName, k))
+
+        counts mustEqual Seq(slice -> Some(3L))
+        // existing features are removed from the slice that they were added to
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore].removeFeatures(ECQL.toFilter("IN('0')"))
+        counts mustEqual Seq(slice -> Some(2L))
+        // the stored stats match the result of the analysis, and don't expire before the features
+        store.stats.writer.analyze(sft).collect { case c: CountStat => c.count } mustEqual Seq(2L)
+        counts mustEqual Seq(CountKey -> Some(0L), slice -> Some(2L))
+        store.stats.getCount(sft) must beSome(2L)
+      } finally {
+        store.delete()
+        store.dispose()
+      }
+    }
+
+    "use the same slices in data stores with different cache settings" in {
+      import SimpleFeatureTypes.Configs.FeatureExpiration
+
+      val catalog = "test_stats_slice_clients"
+      val typeName = "testsliceclients"
+      val spec = "name:String:index=true,dtg:Date,*geom:Point:srid=4326"
+      val minute = 60000L
+
+      val (store, _) = interceptedStore(catalog)
+      def withOtherStore[T](fn: CassandraDataStore => T): T = {
+        withMetadataExpiry("1 minute") {
+          val (other, _) = interceptedStore(catalog)
+          try { fn(other) } finally { other.dispose() }
+        }
+      }
+      try {
+        store.createSchema(SimpleFeatureTypes.createType(typeName, s"$spec;$FeatureExpiration='dtg(1 hour)'"))
+        // the end of a 10 minute slice, 20 to 30 minutes from now
+        val end = (System.currentTimeMillis() / (10 * minute) + 3) * 10 * minute
+        def write(store: CassandraDataStore, id: Int, expires: Long): Unit = {
+          val sft = store.getSchema(typeName)
+          writeFeatures(store, sft, testFeatures(sft, id until id + 1).map { f =>
+            f.setAttribute("dtg", new java.util.Date(expires - 60 * minute))
+            f
+          })
+        }
+        def counts: Seq[(String, Option[Long])] =
+          statKeys(store, typeName).filter(_.startsWith(CountKey)).sorted.map(k => k -> storedRowCount(store, typeName, k))
+        val slice = CountKey + CassandraStatsSlices.suffix(end / 1000)
+
+        withOtherStore(write(_, 0, end - 7 * minute))
+        write(store, 1, end - minute)
+        counts mustEqual Seq(slice -> Some(2L))
+        // the feature is removed from the slice that the other store added it to
+        store.getFeatureSource(typeName).asInstanceOf[SimpleFeatureStore].removeFeatures(ECQL.toFilter("IN('0')"))
+        counts mustEqual Seq(slice -> Some(1L))
+        withOtherStore(s => s.stats.writer.analyze(s.getSchema(typeName)))
+        counts mustEqual Seq(CountKey -> Some(0L), slice -> Some(1L))
       } finally {
         store.delete()
         store.dispose()
@@ -2219,6 +2302,8 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
         val returned = new java.util.concurrent.atomic.AtomicBoolean(false)
         val writer = new Thread(() => { write(sft, 312 until 416); returned.set(true) })
         writer.start()
+        // wait for the failure first, as the merge also blocks for a short time when it reads the stored values
+        eventually(100, 100.millis)(inserts.get must beGreaterThanOrEqualTo(3))
         blockedIn(writer, "java.util.concurrent.CompletableFuture", "join") must beTrue
         returned.get must beFalse
         latch.countDown()
@@ -2469,17 +2554,26 @@ class CassandraDataStoreTest extends Specification with BeforeAfterAll {
    * can intercept statements
    *
    * @param catalog catalog table
+   * @param minSliceLength minimum length of the time slices for the stats of features that expire, in seconds
    * @return
    */
-  def interceptedStore(catalog: String): (CassandraDataStore, InterceptingSession) = {
+  def interceptedStore(
+      catalog: String,
+      minSliceLength: Long = CassandraStatsSlices.MinLength): (CassandraDataStore, InterceptingSession) = {
     val session = new InterceptingSession(ds.session)
     // note: don't share the audit writer, which is closed on dispose
-    (new CassandraDataStore(session.session, ds.config.copy(catalog = catalog, audit = None)), session)
+    val config = ds.config.copy(catalog = catalog, audit = None)
+    val store = if (minSliceLength == CassandraStatsSlices.MinLength) { new CassandraDataStore(session.session, config) } else {
+      new CassandraDataStore(session.session, config) {
+        override val stats: CassandraGeoMesaStats = CassandraGeoMesaStats(this, minSliceLength)
+      }
+    }
+    (store, session)
   }
 
   /**
-   * Runs a function with a different expiry for cached metadata, which is also the minimum length of the time slices
-   * for the stats of features that expire. Only affects data stores that are created by the function
+   * Runs a function with a different expiry for cached metadata. Only affects data stores that are created by the
+   * function
    *
    * @param expiry metadata expiry
    * @param fn function to run

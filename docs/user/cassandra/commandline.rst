@@ -82,8 +82,8 @@ slice is removed once all of the features in it have expired. A slice covers 1/3
 (e.g. one day for ``30 days``), but at least 10 minutes, so statistics may still include features that expired up to
 that long ago. Features that expire later than the configured time-to-live, i.e. if the expiration is based on an
 attribute with a date in the future, use longer slices. As with any other change, it may take up to 10 minutes until a
-data store that has already read a statistic returns the updated value. Both limits of 10 minutes can be changed
-through the system property ``geomesa.metadata.expiry``.
+data store that has already read a statistic returns the updated value. This can be changed through the system property
+``geomesa.metadata.expiry``, which doesn't affect the length of the slices.
 
 Statistics updated on ingest are approximate, as with the other data stores:
 

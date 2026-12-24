@@ -62,11 +62,14 @@ import scala.util.{Failure, Success, Try}
  * @param ds data store
  * @param metadata stats metadata
  * @param state stats state metadata, which holds the marker for complete stats
+ * @param minSliceLength minimum length of the time slices, in seconds - only intended to be changed for testing, as
+ *                       all the clients of a catalog have to use the same slices
  */
 class CassandraGeoMesaStats(
     ds: CassandraDataStore,
     val metadata: CassandraGeoMesaStats.CassandraStatsMetadata,
-    val state: CassandraGeoMesaStats.CassandraStatsStateMetadata
+    val state: CassandraGeoMesaStats.CassandraStatsStateMetadata,
+    minSliceLength: Long = CassandraStatsSlices.MinLength
   ) extends MetadataBackedStats(ds, metadata) {
 
   import CassandraGeoMesaStats._
@@ -125,7 +128,7 @@ class CassandraGeoMesaStats(
    * @return stats by slice
    */
   override protected def calculate(sft: SimpleFeatureType, query: String): Map[String, SeqStat] = {
-    CassandraStatsSlices(sft) match {
+    CassandraStatsSlices(sft, minSliceLength) match {
       case None => super.calculate(sft, query)
       case Some(slices) =>
         def create(): SeqStat = Stat(sft, query) match {
@@ -532,7 +535,7 @@ class CassandraGeoMesaStats(
             logger.debug(s"Not updating stats for schema '${sft.getTypeName}' until it has been analyzed")
             None
           } else {
-            CassandraStatsSlices(sft) match {
+            CassandraStatsSlices(sft, minSliceLength) match {
               case None => Some(new MetadataStatUpdater(sft))
               case Some(slices) => Some(new SlicedStatUpdater(sft, slices))
             }
@@ -687,10 +690,12 @@ object CassandraGeoMesaStats {
     }
   }
 
-  def apply(ds: CassandraDataStore): CassandraGeoMesaStats = {
+  def apply(
+      ds: CassandraDataStore,
+      minSliceLength: Long = CassandraStatsSlices.MinLength): CassandraGeoMesaStats = {
     val metadata = new CassandraStatsMetadata(ds.session, tableName(ds, "stats"), new StatsMetadataSerializer(ds))
     val state = new CassandraStatsStateMetadata(ds.session, tableName(ds, "stats_state"))
-    new CassandraGeoMesaStats(ds, metadata, state)
+    new CassandraGeoMesaStats(ds, metadata, state, minSliceLength)
   }
 
   // gets the name of a table for the catalog, truncated to the max table name length
