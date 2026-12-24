@@ -16,11 +16,14 @@ import com.datastax.oss.driver.api.querybuilder.relation.Relation
 import com.typesafe.scalalogging.{LazyLogging, StrictLogging}
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
 import org.geotools.api.filter.Filter
+import org.geotools.util.factory.Hints
+import org.geotools.util.factory.Hints.ClassKey
 import org.locationtech.geomesa.cassandra.{ColumnSelect, schemaStatement}
 import org.locationtech.geomesa.cassandra.data.CassandraIndexAdapter.CassandraIndexWriter
 import org.locationtech.geomesa.cassandra.data.CassandraQueryPlan.{EmptyPlan, StatementPlan}
 import org.locationtech.geomesa.cassandra.index.CassandraColumnMapper
 import org.locationtech.geomesa.cassandra.index.CassandraColumnMapper.{FeatureIdColumnName, SimpleFeatureColumnName}
+import org.locationtech.geomesa.cassandra.utils.CassandraBatchScan.TimedRow
 import org.locationtech.geomesa.features.SerializationOption
 import org.locationtech.geomesa.features.kryo.KryoFeatureSerializer
 import org.locationtech.geomesa.index.api.IndexAdapter.{BaseIndexWriter, RequiredVisibilityWriter}
@@ -106,9 +109,10 @@ class CassandraIndexAdapter(ds: CassandraDataStore) extends IndexAdapter[Cassand
       }
       val tables = strategy.index.getTablesForQuery(strategy.filter.filter)
       val ks = Option(ds.session.getKeyspace.orElse(null)).map(_.asInternal())
+      val expiration = CassandraIndexAdapter.includeExpiration(hints)
       val statements = tables.flatMap { table =>
         ranges.map { r =>
-          val statement = CassandraIndexAdapter.statement(ks, table, r.clauses, r.allowFiltering)
+          val statement = CassandraIndexAdapter.statement(ks, table, r.clauses, r.allowFiltering, expiration)
           // if not configured, the driver default consistency will be used
           ds.config.queries.consistency.fold(statement)(statement.setConsistencyLevel)
         }
@@ -147,6 +151,36 @@ object CassandraIndexAdapter extends LazyLogging {
    * Max time-to-live supported by Cassandra (20 years)
    */
   val MaxTimeToLive: Int = 20 * 365 * 24 * 60 * 60
+
+  /**
+   * Internal query hint to read when each feature expires, see `expires`
+   */
+  val IncludeExpiration = new ClassKey(classOf[java.lang.Boolean])
+
+  // user data key that holds the expiration of a feature
+  private val ExpirationKey = "geomesa.cassandra.expires"
+
+  // column alias for the time-to-live of a feature
+  private val TimeToLiveColumnName = "ttl"
+
+  /**
+   * Checks for the query hint to read when each feature expires
+   *
+   * @param hints query hints
+   * @return
+   */
+  def includeExpiration(hints: Hints): Boolean = hints.get(IncludeExpiration) == java.lang.Boolean.TRUE
+
+  /**
+   * Gets the time that a feature expires, as stored in Cassandra. Only available for features that were queried with
+   * the `IncludeExpiration` hint. Cassandra tracks expiration in whole seconds, based on the clock of the server, so
+   * this may be off by a second or more if the feature was written or read across a tick, or if the clocks differ
+   *
+   * @param feature feature
+   * @return expiration in millis since the java epoch, or None if the feature doesn't expire
+   */
+  def expires(feature: SimpleFeature): Option[Long] =
+    Option(feature.getUserData.get(ExpirationKey).asInstanceOf[java.lang.Long]).map(_.longValue)
 
   /**
    * Gets the table-level time-to-live for a feature type, based on its feature expiration. Ingest-time
@@ -211,12 +245,29 @@ object CassandraIndexAdapter extends LazyLogging {
   // matches the key ranges that GeoMesaFeatureIndex uses to identify full table scans
   private val FullTableKeyRange: Seq[ScanRange[_]] = Seq(UnboundedRange(null))
 
+  /**
+   * Creates a select statement
+   *
+   * @param keyspace keyspace
+   * @param table table
+   * @param criteria where clauses
+   * @param allowFiltering allow filtering
+   * @param includeExpiration include the time-to-live of each feature
+   * @return
+   */
   def statement(
       keyspace: Option[String],
       table: String,
       criteria: Seq[ColumnSelect],
-      allowFiltering: Boolean = false): SimpleStatement = {
-    val select = QueryBuilder.selectFrom(keyspace.orNull, table).all().where(
+      allowFiltering: Boolean = false,
+      includeExpiration: Boolean = false): SimpleStatement = {
+    val from = QueryBuilder.selectFrom(keyspace.orNull, table)
+    val columns = if (!includeExpiration) { from.all() } else {
+      // note: cql doesn't support selecting a function along with '*'. these are the only columns that we read
+      from.column(FeatureIdColumnName).column(SimpleFeatureColumnName)
+        .ttl(SimpleFeatureColumnName).as(TimeToLiveColumnName)
+    }
+    val select = columns.where(
       criteria.flatMap { c =>
         val column = Relation.column(c.column.name)
         if (c.start == null) {
@@ -252,6 +303,25 @@ object CassandraIndexAdapter extends LazyLogging {
       }: _*
     )
     if (allowFiltering) { select.allowFiltering().build() } else { select.build() }
+  }
+
+  /**
+   * Converts rows to features, and adds the time that each feature expires. Rows must be selected with the
+   * time-to-live, see `statement`
+   *
+   * @param toFeatures converts rows to features
+   */
+  class ExpirationToFeatures(toFeatures: Row => SimpleFeature) extends (TimedRow => SimpleFeature) {
+    override def apply(result: TimedRow): SimpleFeature = {
+      val feature = toFeatures(result.row)
+      if (!result.row.isNull(TimeToLiveColumnName)) {
+        // the time-to-live is relative to the current time in whole seconds, so drop the millis - otherwise, features
+        // would always seem to expire later than they do
+        val expires = (result.time / 1000 + result.row.getInt(TimeToLiveColumnName)) * 1000
+        feature.getUserData.put(ExpirationKey, Long.box(expires))
+      }
+      feature
+    }
   }
 
   class CassandraResultsToFeatures(_index: GeoMesaFeatureIndex[_, _], _sft: SimpleFeatureType)

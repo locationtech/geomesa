@@ -11,14 +11,18 @@ package org.locationtech.geomesa.cassandra.data
 import com.datastax.oss.driver.api.core.cql.{Row, SimpleStatement}
 import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException
 import com.datastax.oss.driver.api.core.{ConsistencyLevel, CqlSession, DriverTimeoutException}
+import com.datastax.oss.driver.api.querybuilder.QueryBuilder
+import org.geotools.api.data.{Query, Transaction}
 import org.geotools.api.feature.simple.{SimpleFeature, SimpleFeatureType}
+import org.geotools.api.filter.Filter
 import org.locationtech.geomesa.index.api.IndexAdapter
 import org.locationtech.geomesa.index.metadata.{MetadataSerializer, MetadataStringSerializer}
 import org.locationtech.geomesa.index.stats.GeoMesaStats.{GeoMesaStatWriter, StatUpdater}
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.{StatsMetadataSerializer, WritableStat}
+import org.locationtech.geomesa.index.stats.impl.{MinMax, SeqStat}
 import org.locationtech.geomesa.index.stats.{MetadataBackedStats, NoopStatUpdater, Stat}
 import org.locationtech.geomesa.utils.geotools.{GeoToolsDateFormat, SimpleFeatureTypes}
-import org.locationtech.geomesa.utils.io.CloseWithLogging
+import org.locationtech.geomesa.utils.io.{CloseWithLogging, WithClose}
 
 import java.nio.ByteBuffer
 import java.time.{Instant, ZoneOffset}
@@ -26,6 +30,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import java.util.concurrent.{CompletableFuture, CompletionException, CompletionStage, ConcurrentHashMap, ExecutionException, Semaphore}
 import java.util.concurrent.locks.ReentrantReadWriteLock
+import scala.collection.mutable
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
@@ -49,14 +54,22 @@ import scala.util.{Failure, Success, Try}
  * renames the schema or its attributes, or stops the ingest updates, but not if it keeps the existing attributes
  * (e.g. appends attributes or adds an index).
  *
+ * If the features of a schema expire, their stats are split into time slices, based on when each feature expires.
+ * Each slice is stored in separate rows that expire at the end of the slice, so the stats of expired features are
+ * removed along with them - see `CassandraStatsSlices`. The stats of features that never expire, e.g. as they were
+ * written before the expiration was configured, are stored without a slice. Reading a stat combines all of its rows.
+ *
  * @param ds data store
  * @param metadata stats metadata
  * @param state stats state metadata, which holds the marker for complete stats
+ * @param minSliceLength minimum length of the time slices, in seconds - only intended to be changed for testing, as
+ *                       all the clients of a catalog have to use the same slices
  */
 class CassandraGeoMesaStats(
     ds: CassandraDataStore,
     val metadata: CassandraGeoMesaStats.CassandraStatsMetadata,
-    val state: CassandraGeoMesaStats.CassandraStatsStateMetadata
+    val state: CassandraGeoMesaStats.CassandraStatsStateMetadata,
+    minSliceLength: Long = CassandraStatsSlices.MinLength
   ) extends MetadataBackedStats(ds, metadata) {
 
   import CassandraGeoMesaStats._
@@ -92,9 +105,7 @@ class CassandraGeoMesaStats(
     withLock(typeName) {
       writeCount(typeName).incrementAndGet()
       // note: keys are written one at a time - a single batch could exceed cassandra's batch size limit
-      try { metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap) } catch {
-        case NonFatal(e) => invalidate(typeName, stats); throw e
-      }
+      metadata.insert(typeName, stats.map(s => s.key -> s.stat).toMap)
     }
   }
 
@@ -102,6 +113,42 @@ class CassandraGeoMesaStats(
   // attribute rename, so that analyzing the schema can remove them
   override protected def storedKeys(typeName: String): Seq[String] =
     metadata.keysFromTable(typeName).getOrElse(Seq.empty)
+
+  // the end of the slice, for stats of features that expire
+  override protected def keySuffix(key: String): String =
+    CassandraStatsSlices.split(key)._2.fold("")(CassandraStatsSlices.suffix)
+
+  /**
+   * Calculates the stats for each slice, if the features of the schema expire. The slices are based on the
+   * time-to-live that is stored with each feature, as the ingest time of a feature isn't known otherwise, and as
+   * the expiration may have been added or changed after the feature was written
+   *
+   * @param sft simple feature type
+   * @param query stat string
+   * @return stats by slice
+   */
+  override protected def calculate(sft: SimpleFeatureType, query: String): Map[String, SeqStat] = {
+    CassandraStatsSlices(sft, minSliceLength) match {
+      case None => super.calculate(sft, query)
+      case Some(slices) =>
+        def create(): SeqStat = Stat(sft, query) match {
+          case s: SeqStat => s
+          case s => new SeqStat(sft, Seq(s))
+        }
+        // always write the stats of the features that never expire, even if there aren't any, so that the count is
+        // zero instead of unknown once all of the features have expired
+        val stats = mutable.Map[Option[Long], SeqStat](None -> create())
+        val q = new Query(sft.getTypeName, Filter.INCLUDE)
+        q.getHints.put(CassandraIndexAdapter.IncludeExpiration, java.lang.Boolean.TRUE)
+        WithClose(ds.getFeatureReader(q, Transaction.AUTO_COMMIT)) { reader =>
+          while (reader.hasNext) {
+            val feature = reader.next()
+            stats.getOrElseUpdate(slices.stored(feature), create()).observe(feature)
+          }
+        }
+        stats.map { case (slice, stat) => slice.fold("")(CassandraStatsSlices.suffix) -> stat }.toMap
+    }
+  }
 
   override protected def removeStats(typeName: String, keys: Seq[String]): Unit = {
     withLock(typeName) {
@@ -141,9 +188,7 @@ class CassandraGeoMesaStats(
           merge(typeName, stats)
         }
       } catch {
-        case NonFatal(e) =>
-          invalidate(typeName, stats)
-          logger.error(s"Error updating stats for schema '$typeName':", e)
+        case NonFatal(e) => logger.error(s"Error updating stats for schema '$typeName':", e)
       }
     }
   }
@@ -287,16 +332,6 @@ class CassandraGeoMesaStats(
       CloseWithLogging(state)
     }
   }
-
-  /**
-   * Removes stats from the cache, in case they weren't written. The values are inserted into the cache before writing,
-   * and the keys are written one at a time, so a failed write may leave cached values that weren't persisted
-   *
-   * @param typeName type name
-   * @param stats stats
-   */
-  private def invalidate(typeName: String, stats: Seq[WritableStat]): Unit =
-    stats.foreach(s => metadata.invalidateCache(typeName, s.key))
 
   /**
    * Checks if stats tracked with a writer's schema can be merged with the stored stats. The schema must still exist
@@ -500,7 +535,10 @@ class CassandraGeoMesaStats(
             logger.debug(s"Not updating stats for schema '${sft.getTypeName}' until it has been analyzed")
             None
           } else {
-            Some(new MetadataStatUpdater(sft))
+            CassandraStatsSlices(sft, minSliceLength) match {
+              case None => Some(new MetadataStatUpdater(sft))
+              case Some(slices) => Some(new SlicedStatUpdater(sft, slices))
+            }
           }
         }
       } catch {
@@ -511,11 +549,66 @@ class CassandraGeoMesaStats(
       }
     }
   }
+
+  /**
+   * Stat updater for features that expire, which tracks the stats of each slice separately
+   *
+   * @param sft simple feature type
+   * @param slices slices
+   */
+  private class SlicedStatUpdater(sft: SimpleFeatureType, slices: CassandraStatsSlices) extends StatUpdater {
+
+    private var query = buildStatsFor(sft, getMinMax(sft, _))
+
+    // stats by slice, or None for features that never expire
+    private val stats = mutable.Map.empty[Option[Long], Stat]
+
+    override def add(sf: SimpleFeature): Unit = {
+      val slice = slices.slice(sf)
+      // features that have already expired aren't written, so don't count them
+      if (slice.isDefined) {
+        tracked(slice).observe(sf)
+      }
+    }
+
+    // note: use the expiration that is stored with the feature, which may be different from the current one
+    override def remove(sf: SimpleFeature): Unit = tracked(slices.stored(sf)).unobserve(sf)
+
+    override def flush(): Unit = {
+      save()
+      if (stats.nonEmpty) {
+        // reload the trackers with the histogram ranges that we've seen so far, see `MetadataStatUpdater`
+        query = buildStatsFor(sft, bounds)
+        stats.clear()
+      }
+    }
+
+    override def close(): Unit = save()
+
+    private def tracked(slice: Option[Long]): Stat = stats.getOrElseUpdate(slice, Stat(sft, query))
+
+    // note: the slices are merged as a single update, so that they're read and written concurrently
+    private def save(): Unit = {
+      val updates = stats.toSeq.collect { case (slice, stat) if !stat.isEmpty =>
+        getStatsForWrite(stat, sft, merge = true, slice.fold("")(CassandraStatsSlices.suffix))
+      }
+      if (updates.nonEmpty) {
+        update(sft, updates.flatten)
+      }
+    }
+
+    private def bounds(attribute: String): Option[MinMax[Any]] = {
+      val all = stats.values.toSeq.collect { case s: SeqStat => s.stats }.flatten
+      Stat.combine(all.collect { case m: MinMax[Any] @unchecked if m.property == attribute => m })
+    }
+  }
 }
 
 object CassandraGeoMesaStats {
 
   import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
+
+  import scala.collection.JavaConverters._
 
   /**
    * Max number of concurrent reads or writes when merging a stats update
@@ -597,10 +690,12 @@ object CassandraGeoMesaStats {
     }
   }
 
-  def apply(ds: CassandraDataStore): CassandraGeoMesaStats = {
+  def apply(
+      ds: CassandraDataStore,
+      minSliceLength: Long = CassandraStatsSlices.MinLength): CassandraGeoMesaStats = {
     val metadata = new CassandraStatsMetadata(ds.session, tableName(ds, "stats"), new StatsMetadataSerializer(ds))
     val state = new CassandraStatsStateMetadata(ds.session, tableName(ds, "stats_state"))
-    new CassandraGeoMesaStats(ds, metadata, state)
+    new CassandraGeoMesaStats(ds, metadata, state, minSliceLength)
   }
 
   // gets the name of a table for the catalog, truncated to the max table name length
@@ -613,7 +708,11 @@ object CassandraGeoMesaStats {
 
   /**
    * Stats table. Values are stored as blobs, and reads and writes use `LOCAL_QUORUM`, independent of the
-   * configured query consistency. The table never expires rows, even if feature expiration is enabled
+   * configured query consistency.
+   *
+   * Rows only expire if their key has a slice. Reading a key without a slice combines the values of all its slices,
+   * while the methods that write, delete or list rows, or that read directly from the table asynchronously, only
+   * consider the row with the given key.
    *
    * @param session session
    * @param table table name
@@ -627,7 +726,42 @@ object CassandraGeoMesaStats {
 
     override protected def valueType: String = "blob"
 
-    override protected def tableOptions: String = " WITH default_time_to_live = 0"
+    // note: queries that list the stats of a schema also read any expired slices, until they are older than the grace
+    // period, and fail if there are too many of them. the default grace period of 10 days could retain more than 1000
+    // slices for each stat
+    override protected def tableOptions: String = " WITH default_time_to_live = 0 AND gc_grace_seconds = 86400"
+
+    override protected def timeToLive(key: String): Option[Int] = CassandraStatsSlices.timeToLive(key)
+
+    // note: this doesn't cache the values, as the cache holds the combined value of a stat
+    override def insert(typeName: String, kvPairs: Map[String, Stat]): Unit = {
+      ensureTableExists()
+      val rows = kvPairs.toSeq.map { case (k, v) => k -> serializer.serialize(typeName, v) }
+      // the rows are written one at a time, so if there's an error some of them may still have been written
+      try { write(typeName, rows) } finally { rows.foreach { case (k, _) => invalidateCache(typeName, k) } }
+    }
+
+    override def remove(typeName: String, keys: Seq[String]): Unit =
+      try { super.remove(typeName, keys) } finally { keys.foreach(invalidateCache(typeName, _)) }
+
+    override def invalidateCache(typeName: String, key: String): Unit =
+      super.invalidateCache(typeName, CassandraStatsSlices.split(key)._1)
+
+    override protected def scanValue(typeName: String, key: String): Option[Array[Byte]] = {
+      val (start, end) = CassandraStatsSlices.range(key)
+      val select = QueryBuilder.selectFrom(catalog).columns("key", "value")
+        .whereColumn("sft").isEqualTo(QueryBuilder.literal(typeName))
+        .whereColumn("key").isGreaterThanOrEqualTo(QueryBuilder.literal(start))
+        .whereColumn("key").isLessThan(QueryBuilder.literal(end))
+        .build()
+      val slices = session.execute(readStatement(select)).all().asScala.collect {
+        case row if CassandraStatsSlices.split(row.getString("key"))._1 == key => fromColumn(row)
+      }
+      val values = super.scanValue(typeName, key).toSeq ++ slices
+      if (values.lengthCompare(2) < 0) { values.headOption } else {
+        Stat.combine(values.map(serializer.deserialize(typeName, _))).map(serializer.serialize(typeName, _))
+      }
+    }
 
     override protected def toColumn(value: Array[Byte]): AnyRef = ByteBuffer.wrap(value)
 

@@ -8,6 +8,7 @@
 
 package org.locationtech.geomesa.index.stats
 
+import org.geotools.api.data.{Query, Transaction}
 import org.geotools.api.feature.simple.SimpleFeatureType
 import org.geotools.api.filter.Filter
 import org.geotools.data.collection.ListFeatureCollection
@@ -18,6 +19,8 @@ import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.index.{InMemoryMetadata, TestGeoMesaDataStore}
 import org.locationtech.geomesa.index.TestGeoMesaDataStore.TestStats
 import org.locationtech.geomesa.index.stats.MetadataBackedStats.WritableStat
+import org.locationtech.geomesa.index.stats.impl.SeqStat
+import org.locationtech.geomesa.utils.collection.CloseableIterator
 import org.locationtech.geomesa.utils.geotools.RichSimpleFeatureType.RichSimpleFeatureType
 import org.locationtech.geomesa.utils.geotools.SimpleFeatureTypes
 import org.specs2.mutable.Specification
@@ -141,6 +144,50 @@ class MetadataBackedStatsTest extends Specification {
       ds.stats.getFrequency[String](renamed, "trackId", 0, filter, exact = false).map(_.count("track-0")) must beSome(7L)
     }
 
+    "store groups of stats separately when analyzing and renaming" in {
+      import org.locationtech.geomesa.index.stats.impl.{CountStat, TopK}
+
+      val stored = new InMemoryMetadata[Stat]()
+      val ds = new TestGeoMesaDataStore(false) {
+        override val stats: GeoMesaStats = new GroupedStats(this, stored)
+      }
+      val features = Seq.tabulate(3) { i =>
+        val sf = ScalaSimpleFeature.create(sft, s"$i", s"track-$i", s"2018-01-0${i + 1}T00:00:00.000Z", s"POINT (4$i 5$i)")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      }
+      def keys(): Seq[String] = stored.scan(sft.getTypeName, "", cache = false).map(_._1)
+      def count(suffix: String): Option[Long] =
+        stored.read(sft.getTypeName, MetadataBackedStats.CountKey + suffix, cache = false).collect { case s: CountStat => s.count }
+
+      ds.createSchema(sft)
+      ds.getFeatureSource(sft.getTypeName).addFeatures(new ListFeatureCollection(sft, features: _*))
+      val schema = ds.getSchema(sft.getTypeName)
+
+      // the result combines the groups, which are stored separately
+      val result = ds.stats.writer.analyze(schema)
+      result.collect { case s: CountStat => s.count } mustEqual Seq(3L)
+      result.collect { case s: TopK[_] if s.property == "trackId" => s.topK(10).map(_._1).toSet } mustEqual
+          Seq(Set("track-0", "track-1", "track-2"))
+      count("") must beSome(2L)
+      count("#odd") must beSome(1L)
+
+      // renaming keeps the groups
+      val analyzed = keys()
+      val update = SimpleFeatureTypes.createType(sft.getTypeName, "track:String:index=true,dtg:Date,*geom:Point:srid=4326")
+      update.getUserData.putAll(schema.getUserData)
+      ds.updateSchema(sft.getTypeName, update)
+      keys() must containTheSameElementsAs(analyzed.map(_.replace("trackId", "track")))
+      count("") must beSome(2L)
+      count("#odd") must beSome(1L)
+
+      // groups without any data are removed
+      ds.getFeatureSource(sft.getTypeName).removeFeatures(ECQL.toFilter("IN('1')"))
+      ds.stats.writer.analyze(ds.getSchema(sft.getTypeName)).collect { case s: CountStat => s.count } mustEqual Seq(2L)
+      keys().filter(_.endsWith("#odd")) must beEmpty
+      count("") must beSome(2L)
+    }
+
     "not modify existing stats if analyze fails" in {
       val features = Seq.tabulate(3) { i =>
         val sf = ScalaSimpleFeature.create(sft, s"$i", s"track-$i", s"2018-01-0${i + 1}T00:00:00.000Z", s"POINT (4$i 5$i)")
@@ -186,6 +233,22 @@ class MetadataBackedStatsTest extends Specification {
    */
   class ClampingStats(ds: TestGeoMesaDataStore) extends TestStats(ds, new InMemoryMetadata[Stat]()) {
     def clamp(stat: Stat): Stat = nonNegative(stat)
+  }
+
+  /**
+   * Stats that store the features with odd ids in a separate group
+   */
+  class GroupedStats(ds: TestGeoMesaDataStore, metadata: InMemoryMetadata[Stat]) extends TestStats(ds, metadata) {
+    override protected def calculate(sft: SimpleFeatureType, query: String): Map[String, SeqStat] = {
+      val (odd, even) = CloseableIterator(ds.getFeatureReader(new Query(sft.getTypeName), Transaction.AUTO_COMMIT)).toList
+          .partition(_.getID.toInt % 2 == 1)
+      Map("" -> even, "#odd" -> odd).collect { case (suffix, features) if features.nonEmpty =>
+        val stat = Stat(sft, query).asInstanceOf[SeqStat]
+        features.foreach(stat.observe)
+        suffix -> stat
+      }
+    }
+    override protected def keySuffix(key: String): String = if (key.endsWith("#odd")) { "#odd" } else { "" }
   }
 
   /**
