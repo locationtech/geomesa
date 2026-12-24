@@ -96,9 +96,15 @@ Statistics updated on ingest are approximate, as with the other data stores:
   analyzed statistics don't expire, although features that were written with a time-to-live still do.
 * Updates are merged into the stored statistics by reading and re-writing them. Writes through one data store instance
   are serialized, but if several processes (e.g. GeoServer and the command-line tools) write to the same schema at the
-  same time, an update may occasionally be lost.
+  same time, an update may occasionally be lost. This is more likely if they are in different datacenters, as each of
+  them only sees the updates of the other once they have been replicated.
 * Running ``stats-analyze`` while features are being written may miss or double count the features written during
   the analysis. For exact values, run it while the schema isn't being written to.
+* Cassandra may take some time to apply changes to all replicas. With the default consistency level (``LOCAL_ONE``),
+  running ``stats-analyze`` right after writing or deleting features may miss new features or count deleted ones, and
+  deleting the same features twice in quick succession may subtract them twice. To avoid this within a datacenter, use
+  ``LOCAL_QUORUM`` for both reads and writes, through the default consistency level of the driver (see
+  :doc:`/user/cassandra/configuration`). Across datacenters, wait until the changes have been replicated.
 * Errors updating the statistics are logged, and don't fail the feature write. The update is not retried, and some
   of its values may already have been written. If the statistics table is lost, updates fail until ``stats-analyze``
   is run.
