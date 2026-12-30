@@ -19,6 +19,8 @@ Parameter                           Type   Description
                                            visibility enforcement. See :ref:`trino_install`.
 ``trino.schema``                    String Trino schema (default ``spatial``)
 ``trino.user``                      String Trino session user
+``trino.infer-schema``              Bool   Expose Iceberg tables that GeoMesa did not write (default ``false``). See
+                                           :ref:`trino_inferred_schemas`.
 ``geomesa.security.auths-secret``   String Shared secret presented to Trino as the 'secret' extra credential; must match the
                                            catalog's secret
 ``geomesa.security.*``                     See :ref:`trino_security`
@@ -44,6 +46,38 @@ methods, assuming that the GeoMesa code is on the classpath:
     parameters.put("trino.schema", "spatial");
     org.geotools.api.data.DataStore dataStore =
         org.geotools.api.data.DataStoreFinder.getDataStore(parameters);
+
+.. _trino_inferred_schemas:
+
+Tables Without GeoMesa Properties
+---------------------------------
+
+The data store reads a table's feature type from Iceberg table properties: ``geomesa.sft.name`` names the
+type, and each column has a ``geomesa.col.<column>.spec``. The GeoMesa file system data store writes these.
+By default a table without ``geomesa.sft.name`` is not listed.
+
+With ``trino.infer-schema=true`` such a table is listed under its table name, and each column without a spec
+becomes an attribute by its type:
+
+* A binary column that has a ``__<column>_bbox__``, ``__<column>_z2__`` or ``__<column>_xz2__`` companion
+  column is a geometry holding WKB, which is how the spatial connector itself recognizes one. Its binding is
+  ``Geometry``, since the subtype is recorded only in a spec. The first such column is the default geometry.
+* Strings, numbers, booleans, timestamps and binary columns map to the matching attribute types.
+* An array or map of scalars is a ``List`` or ``Map``. Nested data (a row, an array of rows, a variant) is a
+  JSON string.
+* A ``NOT NULL`` column is a required attribute.
+* ``__fid__`` is the feature ID and ``__vis__`` the visibility, as for any table. Other columns whose names
+  start with ``__`` are not attributes.
+
+A column that does have a spec keeps it, so a table may declare some columns and leave the rest to be inferred.
+
+Predicates are pushed to Trino the same way for an inferred schema as for a declared one: the spatial
+connector prunes partitions, files and rows from the SQL it is given and from the companion columns, not
+from the table properties. What an inferred schema lacks is what only a spec records: the geometry subtype,
+a default date, and user data such as ``geomesa.fid.uuid``.
+
+Every Iceberg table of the schema is listed, so point the data store at a schema that holds only the tables
+to expose. A type name declared by ``geomesa.sft.name`` takes precedence over a table of the same name.
 
 GeoMesa Filter Functions
 ------------------------
