@@ -83,6 +83,9 @@ public class TrinoDataStore extends ContentDataStore implements HasAuthorization
     private String groupsHeader;
     private String authsHeader;
 
+    /** Whether tables without GeoMesa table properties are exposed, with an inferred schema. */
+    private boolean inferSchema;
+
     private final Object typeNamesLock = new Object();
     private Map<String, String> cachedTypeNames;
     private long cachedTypeNamesExpiry = 0L;
@@ -121,6 +124,18 @@ public class TrinoDataStore extends ContentDataStore implements HasAuthorization
         delegation = enabled;
         delegationUrl = url == null ? String.format(JDBC_URL_FORMAT, host, port, catalog, trinoSchema) : url;
     }
+
+    /**
+     * Exposes Iceberg tables that carry no GeoMesa table properties. Such a table is listed under
+     * its table name, and its attributes are inferred from its columns
+     * (see {@link TrinoSchemaDiscovery}). Off by default: only tables written with a
+     * {@code geomesa.sft.name} property are listed.
+     */
+    void setInferSchema(boolean inferSchema) {
+        this.inferSchema = inferSchema;
+    }
+
+    boolean inferSchema() { return inferSchema; }
 
     private static String normalizeHeaderName(String name) {
         if (name == null || !name.matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+")) {
@@ -349,6 +364,10 @@ public class TrinoDataStore extends ContentDataStore implements HasAuthorization
                      ResultSet rs = stmt.executeQuery(selectTableProperties)) {
                     if (rs.next()) {
                         names.put(rs.getString(1), tableName);
+                    } else if (inferSchema) {
+                        // a table GeoMesa did not write: its own name is the only one it has. A type
+                        // name a GeoMesa table declares wins over a table that happens to be named so.
+                        names.putIfAbsent(tableName, tableName);
                     } else {
                         LOG.info("Suppressing table '{}' as it does not have expected property 'geomesa.sft.name'", tableName);
                     }

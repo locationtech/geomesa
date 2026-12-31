@@ -46,6 +46,12 @@ public class TrinoDataStoreFactory implements DataStoreFactorySpi {
     public static final Param SCHEMA =
         new Param("trino.schema", String.class, "Trino schema", false, "spatial");
     /** Namespace URI applied to type names (GeoServer-workspace support). */
+    public static final Param INFER_SCHEMA = new Param("trino.infer-schema", Boolean.class,
+        "Expose Iceberg tables that carry no GeoMesa table properties, under their table name, with "
+            + "attributes inferred from the column types: a column with a __<name>_bbox__, __<name>_z2__ or "
+            + "__<name>_xz2__ companion is a geometry, and a column that has a geomesa.col.<name>.spec keeps it",
+        false, Boolean.FALSE);
+
     public static final Param NAMESPACE =
         new Param("namespace", String.class, "Namespace URI", false);
     /** Trino connection user (service account); must hold the full auth set when Trino-layer
@@ -106,7 +112,7 @@ public class TrinoDataStoreFactory implements DataStoreFactorySpi {
      */
     @Override public Param[] getParametersInfo() {
         return new Param[]{HOST, PORT, CATALOG, SCHEMA, USER, AUTHS, SECRET, DELEGATION, DELEGATION_URL,
-            DELEGATION_USER_HEADER, DELEGATION_GROUPS_HEADER, DELEGATION_AUTHS_HEADER,
+            DELEGATION_USER_HEADER, DELEGATION_GROUPS_HEADER, DELEGATION_AUTHS_HEADER, INFER_SCHEMA,
             METRICS_REGISTRY_PARAM, METRICS_REGISTRY_CONFIG_PARAM, NAMESPACE};
     }
 
@@ -154,6 +160,7 @@ public class TrinoDataStoreFactory implements DataStoreFactorySpi {
         ds.configureDelegation(Boolean.TRUE.equals(DELEGATION.lookUp(params)), (String) DELEGATION_URL.lookUp(params),
             (String) DELEGATION_USER_HEADER.lookUp(params), (String) DELEGATION_GROUPS_HEADER.lookUp(params),
             (String) DELEGATION_AUTHS_HEADER.lookUp(params));
+        ds.setInferSchema(Boolean.TRUE.equals(INFER_SCHEMA.lookUp(params)));
         String namespace = (String) NAMESPACE.lookUp(params);
         if (namespace != null && !namespace.isBlank()) {
             ds.setNamespaceURI(namespace);
