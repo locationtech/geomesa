@@ -17,6 +17,7 @@ import org.geotools.util.factory.Hints
 import org.junit.runner.RunWith
 import org.locationtech.geomesa.features.ScalaSimpleFeature
 import org.locationtech.geomesa.fs.storage.core.Partition
+import org.locationtech.geomesa.fs.storage.core.parquet.schema.SortMetadata
 import org.locationtech.geomesa.security.SecurityUtils
 import org.locationtech.geomesa.utils.geotools.{FeatureUtils, SimpleFeatureTypes}
 import org.locationtech.geomesa.utils.io.WithClose
@@ -452,6 +453,21 @@ class StagingDataStoreTest extends Specification with BeforeAfterAll {
       val dates = read("sorteddate", partition("sorteddate", "2026-01-01")).map(_.getAttribute("dtg").asInstanceOf[java.util.Date].getTime)
       dates must haveLength(10)
       dates mustEqual dates.sorted
+
+      // the export order matches the order expected when compacting sorted files in the filesystem data store
+      val ordered = createType("sortedorder", userData = Map(StagingConfig.SortKey -> "name"))
+      // note: nulls are sorted last, and strings are sorted by code point - a char from U+E000 to U+FFFF sorts after a
+      // surrogate pair, but its code point sorts before it
+      val values = Seq("b", null, "a\uD83D\uDE00", "a", null, "a\uE000", "B")
+      write(ordered, values.zipWithIndex.map { case (name, i) =>
+        val sf = ScalaSimpleFeature.create(ordered, s"fid$i", name, Int.box(i), "2026-01-01T00:00:00.000Z", "POINT(0 0)")
+        sf.getUserData.put(Hints.USE_PROVIDED_FID, java.lang.Boolean.TRUE)
+        sf
+      })
+      ds.seal("sortedorder", partition("sortedorder", "2026-01-01")) must beSome
+      val exported = read("sortedorder", partition("sortedorder", "2026-01-01")).map(_.getAttribute("name"))
+      exported mustEqual Seq("B", "a", "a\uE000", "a\uD83D\uDE00", "b", null, null)
+      foreach(exported.sliding(2).toSeq) { case Seq(a, b) => SortMetadata.SortValueOrdering.compare(a, b) must beLessThanOrEqualTo(0) }
 
       val unsorted = createType("unsorted", userData = Map(StagingConfig.SortKey -> ""))
       write(unsorted, features(unsorted, 0 until 20))

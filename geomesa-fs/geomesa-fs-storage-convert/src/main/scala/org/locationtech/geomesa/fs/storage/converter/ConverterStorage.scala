@@ -13,6 +13,7 @@ import org.apache.iceberg.{DataFile, PartitionData, Table}
 import org.geotools.api.data.Query
 import org.geotools.api.feature.simple.SimpleFeature
 import org.geotools.api.filter.Filter
+import org.geotools.api.filter.expression.Expression
 import org.geotools.filter.text.ecql.ECQL
 import org.locationtech.geomesa.convert2.SimpleFeatureConverter
 import org.locationtech.geomesa.fs.storage.converter.pathfilter.PathFiltering
@@ -22,7 +23,7 @@ import org.locationtech.geomesa.fs.storage.core.FileSystemStorage.{FileSystemUpd
 import org.locationtech.geomesa.fs.storage.core.fs.ObjectStore
 import org.locationtech.geomesa.fs.storage.core.iceberg.SimpleFeatureIcebergSchema
 import org.locationtech.geomesa.fs.storage.core.utils.FileScan.FluentScan
-import org.locationtech.geomesa.fs.storage.core.{CacheDurationProperty, FileSystemStorage, Partition, StorageTransaction}
+import org.locationtech.geomesa.fs.storage.core.{CacheDurationProperty, CompactionOptions, CompactionResult, FileSystemStorage, Partition, StorageTransaction}
 import org.locationtech.geomesa.index.planning.QueryRunner
 import org.locationtech.geomesa.index.utils.SortingSimpleFeatureIterator
 import org.locationtech.geomesa.security.VisibilityUtils
@@ -97,7 +98,7 @@ class ConverterStorage(
   override def newTransaction(): StorageTransaction =
     throw new UnsupportedOperationException("Converter storage is read-only")
 
-  override def getWriter(partition: Partition, transaction: StorageTransaction): FileSystemWriter =
+  override def getWriter(partition: Partition, transaction: StorageTransaction, sortBy: Option[Expression]): FileSystemWriter =
     throw new UnsupportedOperationException("Converter storage is read-only")
 
   override def getUpdateWriter(filter: Filter, threads: Int, transaction: StorageTransaction): FileSystemUpdateWriter =
@@ -118,7 +119,7 @@ class ConverterStorage(
     override def register(id: String, files: Map[Partition, Seq[URI]]): Seq[DataFile] = ko
     override def register(id: String, files: Seq[URI]): Seq[DataFile] = ko
     override def compactManifests(): Unit = ko
-    override def compact(partition: Partition): Unit = ko
+    override def compact(partition: Partition, options: CompactionOptions): CompactionResult = ko
     override def partition(file: DataFile): Partition = ko
     override def partition(partition: Partition): PartitionData = ko
   }

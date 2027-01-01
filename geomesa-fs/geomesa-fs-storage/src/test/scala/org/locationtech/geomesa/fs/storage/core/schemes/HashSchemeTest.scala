@@ -98,5 +98,19 @@ class HashSchemeTest extends SpecificationWithJUnit {
       // the filter should match the feature
       filter.evaluate(sf1) must beTrue
     }
+
+    "calculate covering filters that match null values" in {
+      val ps = PartitionSchemeFactory.load(sft, "hash:buckets=8:attribute=name")
+      val nulls = ScalaSimpleFeature.create(sft, "1", null, null, null, null, null)
+      // null values go into the default partition
+      val partition = ps.getPartition(nulls)
+      partition.value mustEqual "0"
+      val filter = ps.getCoveringFilter(partition)
+      filter.evaluate(nulls) must beTrue
+      ECQL.toFilter(ECQL.toCQL(filter)).evaluate(nulls) must beTrue
+      // only the default partition matches nulls
+      val sf1 = ScalaSimpleFeature.create(sft, "1", "TestValue", 10, 1000000L, 3.2f, 9.99d)
+      ps.getCoveringFilter(ps.getPartition(sf1)).evaluate(nulls) must beFalse
+    }
   }
 }

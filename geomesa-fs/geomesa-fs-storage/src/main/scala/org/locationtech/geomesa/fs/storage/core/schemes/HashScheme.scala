@@ -52,11 +52,17 @@ case class HashScheme[T](attribute: String, index: Int, buckets: Int, hasher: Mu
 
   override def getCoveringFilter(partition: PartitionKey): Filter = {
     val fn = BucketHashFunction.Name.getFunctionName
-    ff.equals(ff.function(fn, ff.property(attribute), ff.literal(buckets)), ff.literal(partition.value.toInt))
+    val filter = ff.equals(ff.function(fn, ff.property(attribute), ff.literal(buckets)), ff.literal(partition.value.toInt))
+    // note: null values are written to the default partition
+    if (partition == default) { ff.or(ff.isNull(ff.property(attribute)), filter) } else { filter }
   }
 
-  override def getCoveringExpression(partition: PartitionKey): Expression =
-    Expressions.equal(Expressions.bucket[Integer](column, buckets), Integer.valueOf(partition.value))
+  override def getCoveringExpression(partition: PartitionKey): Expression = {
+    val expression = Expressions.equal(Expressions.bucket[Integer](column, buckets), Integer.valueOf(partition.value))
+    // note: null values are written to the default partition, but the values in the data file are still null,
+    // so we have to match on nulls to prevent the data file from being excluded based on its column stats
+    if (partition == default) { Expressions.or(Expressions.isNull(column), expression) } else { expression }
+  }
 
   override def spec(b: PartitionSpec.Builder): PartitionSpec.Builder = b.bucket(column, buckets)
 

@@ -30,13 +30,45 @@ import scala.util.{Random, Try}
   * In memory sorting of simple features, with optional spill to disk
   *
   * @param features unsorted feature iterator
-  * @param sortBy attributes to sort by, in the form: (name, reverse).
-  *               for sort by feature id (e.g. natural sort), use an empty string for name
+  * @param createOrdering creates the ordering to sort by, based on the type of the features being sorted
+  * @param threshold max memory to use before spilling to disk, in bytes - if not defined, always sorts in memory
   */
-class SortingSimpleFeatureIterator(features: CloseableIterator[SimpleFeature], sortBy: Seq[(String, Boolean)])
-    extends CloseableIterator[SimpleFeature] {
+class SortingSimpleFeatureIterator private (
+    features: CloseableIterator[SimpleFeature],
+    createOrdering: SimpleFeatureType => Ordering[SimpleFeature],
+    threshold: Option[Long]
+  ) extends CloseableIterator[SimpleFeature] {
 
   import SortingSimpleFeatureIterator.{sortInMemory, sortWithSpillover}
+
+  /**
+   * Sort by attributes
+   *
+   * @param features unsorted feature iterator
+   * @param sortBy attributes to sort by, in the form: (name, reverse).
+   *               for sort by feature id (e.g. natural sort), use an empty string for name
+   */
+  def this(features: CloseableIterator[SimpleFeature], sortBy: Seq[(String, Boolean)]) =
+    this(features, (sft: SimpleFeatureType) => SimpleFeatureOrdering(sft, sortBy), QueryProperties.SortMemoryThreshold.toBytes)
+
+  /**
+   * Sort by an arbitrary ordering
+   *
+   * @param features unsorted feature iterator
+   * @param ordering ordering to sort by
+   */
+  def this(features: CloseableIterator[SimpleFeature], ordering: Ordering[SimpleFeature]) =
+    this(features, (_: SimpleFeatureType) => ordering, QueryProperties.SortMemoryThreshold.toBytes)
+
+  /**
+   * Sort by an arbitrary ordering, with an explicit memory threshold
+   *
+   * @param features unsorted feature iterator
+   * @param ordering ordering to sort by
+   * @param threshold max memory to use before spilling to disk, in bytes - if not defined, always sorts in memory
+   */
+  def this(features: CloseableIterator[SimpleFeature], ordering: Ordering[SimpleFeature], threshold: Option[Long]) =
+    this(features, (_: SimpleFeatureType) => ordering, threshold)
 
   private val closed = new AtomicBoolean(false)
 
@@ -45,8 +77,8 @@ class SortingSimpleFeatureIterator(features: CloseableIterator[SimpleFeature], s
       if (closed.get || !features.hasNext) { CloseableIterator.empty } else {
         val head = features.next()
         if (!features.hasNext) { CloseableIterator.single(head) } else {
-          val ordering = SimpleFeatureOrdering(head.getFeatureType, sortBy)
-          QueryProperties.SortMemoryThreshold.toBytes match {
+          val ordering = createOrdering(head.getFeatureType)
+          threshold match {
             case None => sortInMemory(head, features, ordering, closed)
             case Some(threshold) => sortWithSpillover(head, features, ordering, closed, threshold)
           }
@@ -69,6 +101,16 @@ class SortingSimpleFeatureIterator(features: CloseableIterator[SimpleFeature], s
 }
 
 object SortingSimpleFeatureIterator extends LazyLogging {
+
+  /**
+   * Merge-sort iterators that are each already sorted
+   *
+   * @param sorted iterators to merge, each already sorted according to the ordering
+   * @param ordering ordering
+   * @return
+   */
+  def merge(sorted: Seq[CloseableIterator[SimpleFeature]], ordering: Ordering[SimpleFeature]): CloseableIterator[SimpleFeature] =
+    new MergeSortingIterator(sorted.toIndexedSeq, ordering)
 
   /**
    * Sorts the iterator in memory

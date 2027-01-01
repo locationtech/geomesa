@@ -143,7 +143,83 @@ class IcebergParquetScan(
     }
   }
 
-  private def readFile(task: FileScanTask, projection: Schema): CloseableIterator[StructLike] = {
+  private class TaskRunnable(tasks: Seq[FileScanTask]) extends Runnable {
+    override def run(): Unit = {
+      try {
+        tasks.foreach { task =>
+          if (!closed.get()) {
+            WithClose(IcebergParquetScan.read(table, schema, task))(_.foreach(queue.put))
+          }
+        }
+      } catch {
+        case e: Throwable =>
+          // submit captures all throwables in its Future. Publish even fatal failures to the reader so
+          // a failed task cannot appear to be an empty input (and cause compaction to discard its rows).
+          failure.compareAndSet(null, e)
+          if (NonFatal(e)) {
+            logger.error("Error running scan task:", e)
+          } else {
+            throw e
+          }
+      }
+    }
+  }
+}
+
+object IcebergParquetScan extends LazyLogging {
+
+  import scala.collection.JavaConverters._
+
+  /**
+   * Reads a single file on the calling thread, returning rows in the order they are stored in the file. Note that
+   * the returned feature is re-used for each row.
+   *
+   * @param table table
+   * @param schema read schema
+   * @param task file to read, generally from `planFiles` so that the file is not split up
+   * @return
+   */
+  def sequential(table: Table, schema: SimpleFeatureIcebergSchema, task: FileScanTask): CloseableIterator[SimpleFeature] = {
+    val row = StructSimpleFeature(schema)
+    read(table, schema, task).map { r => row.setRow(r); row }
+  }
+
+  /**
+   * Reads a file, applying any deletes and residual filters
+   *
+   * @param table table
+   * @param schema read schema
+   * @param task file task
+   * @return
+   */
+  private def read(table: Table, schema: SimpleFeatureIcebergSchema, task: FileScanTask): CloseableIterator[StructLike] = {
+    val deleteFilter = if (task.deletes().isEmpty) { None } else {
+      val filter = new GenericDeleteFilter(table.io(), task, table.schema(), schema.schema)
+      require(!filter.hasEqDeletes,
+        s"Only positional deletes are supported, but got equality deletes: ${task.deletes().asScala.map(_.location()).mkString(", ")}")
+      Some(filter).filter(_.hasPosDeletes)
+    }
+    val residual = task.residual()
+    // we sometimes get residuals that aren't part of the filter, e.g. due to partition spec changes - add them here
+    val projection = withResidualColumns(table, deleteFilter.fold(schema.schema)(_.requiredSchema()), residual)
+    val iter = readFile(table, task, projection)
+    try {
+      val withDeletes = deleteFilter.fold[CloseableIterator[StructLike]](iter) { deletes =>
+        val index = deletes.deletedRowPositions()
+        val position = projection.accessorForField(MetadataColumns.ROW_POSITION.fieldId())
+        iter.filterNot(r => index.isDeleted(position.get(r).asInstanceOf[java.lang.Long]))
+      }
+      if (residual == null || residual == Expressions.alwaysTrue()) { withDeletes } else {
+        val filter = new Evaluator(projection.asStruct(), residual, false)
+        val wrapper = new InternalRecordWrapper(projection.asStruct())
+        withDeletes.filter(r => filter.eval(wrapper.wrap(r)))
+      }
+    } catch {
+      case NonFatal(e) => CloseWithLogging(iter); throw e
+    }
+  }
+
+  private def readFile(table: Table, task: FileScanTask, projection: Schema): CloseableIterator[StructLike] = {
     logger.debug(s"Reading file ${task.file().location()} [${task.start()}:${task.length()}] with filter: ${task.residual()}")
     val inputFile = table.io().newInputFile(task.file())
     // we have to pass in the file path as a constant
@@ -161,7 +237,7 @@ class IcebergParquetScan(
     CloseableIterator(iter.asScala, CloseWithLogging(Seq(iter, reader)))
   }
 
-  private def withResidualColumns(projection: Schema, residual: Expression): Schema = {
+  private def withResidualColumns(table: Table, projection: Schema, residual: Expression): Schema = {
     if (residual == null) {
       return projection
     }
@@ -175,49 +251,6 @@ class IcebergParquetScan(
       projection
     } else {
       new Schema((columns ++ toAdd).asJava, projection.getAliases, projection.identifierFieldIds())
-    }
-  }
-
-  private class TaskRunnable(tasks: Seq[FileScanTask]) extends Runnable {
-    override def run(): Unit = {
-      try {
-        tasks.foreach { task =>
-          if (!closed.get()) {
-            val deleteFilter = if (task.deletes().isEmpty) { None } else {
-              val filter = new GenericDeleteFilter(table.io(), task, table.schema(), schema.schema)
-              require(!filter.hasEqDeletes,
-                s"Only positional deletes are supported, but got equality deletes: ${task.deletes().asScala.map(_.location()).mkString(", ")}")
-              Some(filter).filter(_.hasPosDeletes)
-            }
-            val residual = task.residual()
-            // we sometimes get residuals that aren't part of the filter, e.g. due to partition spec changes - add them here
-            val projection = withResidualColumns(deleteFilter.fold(schema.schema)(_.requiredSchema()), residual)
-            WithClose(readFile(task, projection)) { iter =>
-              val withDeletes = deleteFilter.fold(iter) { deletes =>
-                val index = deletes.deletedRowPositions()
-                val position = projection.accessorForField(MetadataColumns.ROW_POSITION.fieldId())
-                iter.filterNot(r => index.isDeleted(position.get(r).asInstanceOf[java.lang.Long]))
-              }
-              val filtered = if (residual == null || residual == Expressions.alwaysTrue()) { withDeletes } else {
-                val filter = new Evaluator(projection.asStruct(), residual, false)
-                val wrapper = new InternalRecordWrapper(projection.asStruct())
-                withDeletes.filter(r => filter.eval(wrapper.wrap(r)))
-              }
-              filtered.foreach(queue.put)
-            }
-          }
-        }
-      } catch {
-        case e: Throwable =>
-          // submit captures all throwables in its Future. Publish even fatal failures to the reader so
-          // a failed task cannot appear to be an empty input (and cause compaction to discard its rows).
-          failure.compareAndSet(null, e)
-          if (NonFatal(e)) {
-            logger.error("Error running scan task:", e)
-          } else {
-            throw e
-          }
-      }
     }
   }
 }

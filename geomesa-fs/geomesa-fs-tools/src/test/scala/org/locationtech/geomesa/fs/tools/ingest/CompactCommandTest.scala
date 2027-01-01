@@ -44,7 +44,8 @@ class CompactCommandTest extends SpecificationWithJUnit with FsContainerTest {
   sft.setScheme("daily")
 
   val numFeatures = 10000
-  val targetFileSize = 18000L // above the geometry footer overhead, but below the size margin of a full partition
+  val targetFileSize = 18000L // close to the size of a full partition, which is mostly the geometry footer overhead
+  val smallTargetFileSize = 9000L // less than half the size of a full partition
 
   val bucket = "geomesa"
 
@@ -128,14 +129,36 @@ class CompactCommandTest extends SpecificationWithJUnit with FsContainerTest {
       command.execute() must not(throwAn[Exception])
     }
 
-    "be multiple files per partition after compacting with target file size" in {
+    "not split files that are close to the target file size" in {
+      WithClose(DataStoreFinder.getDataStore(dsParams.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        val storage = ds.storage(sft.getTypeName)
+        // the files are a bit bigger than the target size, but not enough to be worth splitting
+        foreach(storage.metadata.files().scan().groupBy(_.partition).values) { partition =>
+          partition must haveLength(1)
+          partition.head.file().fileSizeInBytes() must beBetween(targetFileSize, (targetFileSize * 1.8).toLong)
+        }
+        ds.getFeatureSource(sft.getTypeName).getCount(Query.ALL) mustEqual numFeatures
+      }
+    }
+
+    "run successfully with a smaller target file size" in {
+      WithClose(DataStoreFinder.getDataStore(dsParams.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        Metadata.set(ds.storage(sft.getTypeName).table, Metadata.TargetFileSize, smallTargetFileSize.toString)
+      }
+      val command = new FsCompactCommand()
+      command.params.featureName = sft.getTypeName
+      // Container endpoints change between test executions while the S3 bucket name stays the same.
+      command.params.configuration = (configs + ("fs.s3a.impl.disable.cache" -> "true")).toList.asJava
+      command.execute() must not(throwAn[Exception])
+    }
+
+    "be multiple files per partition after compacting with a smaller target file size" in {
       WithClose(DataStoreFinder.getDataStore(dsParams.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
         val storage = ds.storage(sft.getTypeName)
         foreach(storage.metadata.files().scan().groupBy(_.partition).values) { partition =>
+          // note: the files are mostly overhead, so we can't check the sizes, but the features are split up between them
           partition.size must beGreaterThan(1)
-          val sizes = partition.map(_.file().fileSizeInBytes())
-          // hard to get very close with small files...
-          foreach(sizes)(_ must beCloseTo(targetFileSize, 2200))
+          foreach(partition)(_.file().recordCount() must beLessThan(numFeatures / 3L))
         }
 
         var count = 0
@@ -150,6 +173,20 @@ class CompactCommandTest extends SpecificationWithJUnit with FsContainerTest {
         }
         count mustEqual numFeatures
         fs.getCount(Query.ALL) mustEqual numFeatures
+      }
+    }
+
+    "not keep splitting files with the same target file size" in {
+      val files = WithClose(DataStoreFinder.getDataStore(dsParams.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        ds.storage(sft.getTypeName).metadata.files().scan().map(_.file().location()).toSet
+      }
+      val command = new FsCompactCommand()
+      command.params.featureName = sft.getTypeName
+      // Container endpoints change between test executions while the S3 bucket name stays the same.
+      command.params.configuration = (configs + ("fs.s3a.impl.disable.cache" -> "true")).toList.asJava
+      command.execute() must not(throwAn[Exception])
+      WithClose(DataStoreFinder.getDataStore(dsParams.asJava).asInstanceOf[FileSystemDataStore]) { ds =>
+        ds.storage(sft.getTypeName).metadata.files().scan().map(_.file().location()).toSet mustEqual files
       }
     }
   }

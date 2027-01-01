@@ -129,7 +129,7 @@ object SimpleFeatureParquetSchema extends LazyLogging {
       val metadata = Map(
         SftNameKey -> name,
         SftSpecKey -> spec,
-      ) ++ Option(conf.get(PartitionKey)).map(PartitionKey -> _)
+      )
       val parquet = schema(sft)
       val messageType = {
         val base = parquet.toMessageType(sft.getTypeName)

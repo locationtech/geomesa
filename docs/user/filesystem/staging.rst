@@ -386,6 +386,10 @@ Partitions are exported through methods on the ``StagingDataStore`` class:
 
 Multiple partitions can be exported in parallel.
 
+Since features are exported in sorted order, the sort expression can be declared when writing them to the FileSystem
+data store, so that the exported files do not need to be sorted again when they are compacted. See
+:ref:`fsds_sorting` for details.
+
 .. _fsds_staging_duplicates:
 
 Preventing Duplicate Exports

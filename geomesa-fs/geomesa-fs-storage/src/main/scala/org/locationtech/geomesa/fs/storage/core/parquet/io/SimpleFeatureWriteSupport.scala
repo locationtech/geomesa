@@ -25,6 +25,7 @@ import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeoParquetMetadat
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.GeometryEncoding.GeoParquetWkb
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.GeometrySchema.{GeometryColumnX, GeometryColumnY, GeometryEncoding}
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.SimpleFeatureParquetSchema
+import org.locationtech.geomesa.fs.storage.core.parquet.schema.SortMetadata.SortObserver
 import org.locationtech.geomesa.fs.storage.core.parquet.schema.VisibilityMetadata
 import org.locationtech.geomesa.fs.storage.core.schema.{BoundingBoxField, ColumnName, SimpleFeatureSchema, ZValueField}
 import org.locationtech.geomesa.utils.geotools.{ObjectType, RequiredAttributes}
@@ -42,6 +43,7 @@ class SimpleFeatureWriteSupport extends WriteSupport[SimpleFeature] {
   private var writer: SimpleFeatureWriteSupport.SimpleFeatureWriter = _
   private var consumer: RecordConsumer = _
   private var geoParquetObserver: GeoParquetObserver = _
+  private var sortObserver: Option[SortObserver] = None
   private var baseMetadata: java.util.Map[String, String] = _
   private var visibilityMetadata: VisibilityMetadata = _
 
@@ -54,14 +56,18 @@ class SimpleFeatureWriteSupport extends WriteSupport[SimpleFeature] {
     val schema = SimpleFeatureParquetSchema.apply(conf).getOrElse {
       throw new IllegalArgumentException("Could not extract SimpleFeatureType from write context")
     }
-    init(schema)
+    val fileKeys = Seq(SimpleFeatureSchema.PartitionKey, SimpleFeatureSchema.CompactionKey, SimpleFeatureSchema.CompactionSizeKey)
+    init(schema, fileKeys.flatMap(k => Option(conf.get(k)).map(k -> _)), Option(conf.get(SimpleFeatureSchema.SortKey)))
   }
 
-  private def init(schema: SimpleFeatureParquetSchema): WriteContext = {
+  private def init(schema: SimpleFeatureParquetSchema, fileMetadata: Seq[(String, String)], sort: Option[String]): WriteContext = {
     this.writer = new SimpleFeatureWriteSupport.SimpleFeatureWriter(schema)
     this.geoParquetObserver = new GeoParquetObserver(schema)
     this.baseMetadata = new java.util.HashMap[String, String](schema.metadata)
     this.baseMetadata.remove(VisibilityMetadata.MetadataKey)
+    // note: the partition, sort, etc describe the file being written, they're not part of the schema
+    fileMetadata.foreach { case (k, v) => this.baseMetadata.put(k, v) }
+    this.sortObserver = sort.map(new SortObserver(_))
     val visibility = schema.messageType.getFields.get(schema.messageType.getFieldIndex(SimpleFeatureSchema.VisibilitiesField))
     this.visibilityMetadata = new VisibilityMetadata(Option(visibility.getId).map(_.intValue()).getOrElse(-1))
     new WriteContext(schema.messageType, baseMetadata)
@@ -75,6 +81,7 @@ class SimpleFeatureWriteSupport extends WriteSupport[SimpleFeature] {
     writer.write(consumer, record)
     visibilityMetadata.observe(record.getUserData.get("geomesa.feature.visibility").asInstanceOf[String])
     geoParquetObserver(record)
+    sortObserver.foreach(_.apply(record))
   }
 
   // called once at the end
@@ -83,6 +90,7 @@ class SimpleFeatureWriteSupport extends WriteSupport[SimpleFeature] {
       val metadata = new java.util.HashMap[String, String]()
       metadata.putAll(baseMetadata)
       metadata.putAll(geoParquetObserver.metadata())
+      sortObserver.foreach(o => metadata.putAll(o.metadata()))
       // Never retain a summary supplied in base metadata from an earlier file.
       metadata.remove(VisibilityMetadata.MetadataKey)
       visibilityMetadata.metadata.foreach(metadata.put(VisibilityMetadata.MetadataKey, _))

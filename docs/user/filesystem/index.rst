@@ -23,6 +23,8 @@ directory structures.
     index_config
     transactions
     partition_schemes
+    compactions
+    sorting
     metadata
     converter_fsds
     staging

@@ -8,7 +8,7 @@
 
 package org.locationtech.geomesa.fs.storage.core.utils
 
-import org.apache.iceberg.expressions.Expressions
+import org.apache.iceberg.expressions.{Expression, Expressions}
 import org.apache.iceberg.{FileScanTask, Table, TableScan}
 import org.geotools.api.filter.Filter
 import org.locationtech.geomesa.fs.storage.core.Partition
@@ -76,9 +76,23 @@ object FileScan {
      * @param partition partition
      * @return
      */
-    def forPartition(partition: Partition): T = {
-      val filters = schemes.zip(partition.values).map { case (s, p) => s.getCoveringExpression(p) }
-      filterStep(tableScan.filter(filters.reduce(Expressions.and)))
+    def forPartition(partition: Partition): T =
+      filterStep(FileScan.partitionFilter(schemes, partition).foldLeft(tableScan)(_.filter(_)))
+  }
+
+  /**
+   * Gets a filter that covers a partition. Note that the filter may match files from other partitions.
+   *
+   * @param schemes partition schemes
+   * @param partition partition
+   * @return filter, if the table is partitioned
+   */
+  def partitionFilter(schemes: Seq[PartitionScheme], partition: Partition): Option[Expression] = {
+    if (schemes.lengthCompare(partition.values.length) != 0) {
+      // the partition doesn't correspond to the partition schemes, so it won't match any files
+      Some(Expressions.alwaysFalse())
+    } else {
+      schemes.zip(partition.values).map { case (s, p) => s.getCoveringExpression(p) }.reduceOption(Expressions.and)
     }
   }
 
